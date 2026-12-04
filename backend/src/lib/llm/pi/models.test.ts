@@ -3,6 +3,7 @@ import { createPiAdapter } from "./models";
 import { conversation } from "./messages";
 import { resetModelRegistryCache } from "../registry";
 import * as vertexAuth from "../vertexAuth";
+import * as mcpClient from "../../mcp/client";
 import type { StreamChatParams, UserApiKeys } from "../types";
 
 afterEach(() => {
@@ -241,6 +242,23 @@ describe("Pi requests use the selected provider protocol and account", () => {
     expect(new Headers(http.mock.calls[0][1]?.headers).get("authorization")).toBeNull();
     expect(body).toMatchObject({ model: "local-name", max_completion_tokens: 1500 });
     expect(body.max_tokens).toBeUndefined();
+  });
+
+  it("sends a saved custom endpoint only through the public-address guard", async () => {
+    const plainFetch = captureHttp();
+    const guarded = vi.spyOn(mcpClient, "guardedFetch").mockImplementation(async () =>
+      Response.json({ error: { message: "Fixture" } }, { status: 401 }),
+    );
+    const { body } = await request("custom/model", {
+      custom: "custom-fixture",
+      providerSettings: { custom: { baseUrl: "https://llm.example.com/v1" } },
+    });
+    expect(guarded).toHaveBeenCalledOnce();
+    const [url, init] = guarded.mock.calls[0];
+    expect(String(url)).toBe("https://llm.example.com/v1/chat/completions");
+    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer custom-fixture");
+    expect(body.model).toBe("model");
+    expect(plainFetch).not.toHaveBeenCalled();
   });
 
   it("rejects unsupported OpenCode models before transport", async () => {
