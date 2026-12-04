@@ -1,6 +1,6 @@
 # Desktop model-layer comparison
 
-Mode **live** · darwin-arm64 · model `gpt-6-luna` · 10 alternating rounds per layer · 2026-12-04T18:01:22.380Z
+Mode **live** · darwin-arm64 · model `gpt-6-luna` · 10 alternating rounds per layer · 2026-12-04T18:21:12.844Z
 
 Host Apple M3 Max, kernel 25.6.0. Packaged model code and dependency lock SHA-256 `0d4bd149e359414b44ad81a0d02a1692177464f1f288c47d9cd62db9c9ee8da5`.
 
@@ -8,35 +8,35 @@ Each round runs the same synthetic session in two persistent packaged Electron b
 
 | Scenario | Layer | Passes | First text p50/p90 | Total p50/p90 | Step p50/p90 | Input p50/p90 | Output p50/p90 | Cache read/write p50/p90 | USD p50/p90 | Errors / retries |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| short | pi | 10/10 | 388.6/736.5 | 502.3/838.6 | 502.2/838.5 | 35/35 | 7/7 | 0/0 · 0/0 | 0.000007/0.000007 | 0 / 0 |
-| short | ai-sdk | 10/10 | 547.5/795.5 | 626.8/869.5 | 626.4/869.3 | 35/35 | 7/7 | 0/0 · 0/0 | 0.000007/0.000007 | 0 / 0 |
-| long | pi | 6/10 | 492/531.5 | 9538.6/11166.1 | 9538.3/11165 | 46/46 | 1121/1268 | 0/0 · 0/0 | 0.000565/0.000639 | 0 / 0 |
-| long | ai-sdk | 5/10 | 522.2/601.7 | 10145/10641 | 10144.2/10640.7 | 46/46 | 1185/1272 | 0/0 · 0/0 | 0.000597/0.00064 | 0 / 0 |
-| reasoning | pi | 10/10 | 2179/3734.6 | 2242.9/3950.6 | 2242.8/3950.6 | 39/39 | 37/46 | 0/0 · 0/0 | 0.000022/0.000027 | 0 / 0 |
-| reasoning | ai-sdk | 10/10 | 2285.1/3213.1 | 2416.4/3223.5 | 2415.9/3222.8 | 39/39 | 44/50 | 0/0 · 0/0 | 0.000026/0.000029 | 0 / 0 |
-| one tool | pi | 10/10 | 937.6/1267.8 | 995.6/1277.5 | 493.4/729.7 | 356/356 | 25/25 | 0/0 · 0/0 | 0.000048/0.000048 | 0 / 0 |
-| one tool | ai-sdk | 10/10 | 889.4/1031.7 | 951.5/1096.2 | 485.8/562.8 | 192/192 | 25/25 | 0/0 · 0/0 | 0.000032/0.000032 | 0 / 0 |
-| multi-step | pi | 10/10 | 2164.8/2629.7 | 2214.3/2741.1 | 537.8/745.6 | 924/924 | 61/61 | 0/0 · 0/0 | 0.000123/0.000123 | 0 / 0 |
-| multi-step | ai-sdk | 10/10 | 1927.2/2243.2 | 2054.3/2302.1 | 479.5/668.4 | 596/596 | 61/61 | 0/0 · 0/0 | 0.00009/0.00009 | 0 / 0 |
-| document citation | pi | 10/10 | 1388.4/1573.5 | 1531.7/1619.6 | 513.8/550.9 | 743/743 | 67/67 | 0/0 · 0/0 | 0.000108/0.000108 | 0 / 0 |
-| document citation | ai-sdk | 10/10 | 1506.2/1591 | 1594/1721.4 | 527.7/617.3 | 497/497 | 67/67 | 0/0 · 0/0 | 0.000083/0.000083 | 0 / 0 |
-| web search | pi | 0/10 | –/– | 993.7/1176 | –/– | 0/0 | 0/0 | 0/0 · 0/0 | –/– | 10 / 0 |
-| web search | ai-sdk | 10/10 | 3498.4/3775.5 | 3792.3/4143.2 | 3792/4142.4 | 8602/8692 | 67/74 | 0/0 · 4478/4478 | 0.001006/0.001015 | 0 / 0 |
-| 20 turns | pi | 10/10 | 522.7/1762 | 18386.3/26015.6 | 665.9/1864.5 | 39960/39960 | 100/100 | 37658/37658 · 2242/2242 | 0.000713/0.000713 | 0 / 0 |
-| 20 turns | ai-sdk | 10/10 | 679.3/6141.3 | 15703.4/34538.3 | 589.8/1610.7 | 39960/39960 | 100/100 | 37658/37658 · 2242/2242 | 0.000713/0.000713 | 0 / 0 |
+| short | pi | 10/10 | 499.6/706.3 | 532.1/781.2 | 532.1/781.1 | 35/35 | 7/7 | 0/0 · 0/0 | 0.000007/0.000007 | 0 / 0 |
+| short | ai-sdk | 10/10 | 428.8/927.7 | 518.6/1610.7 | 518.3/1583.2 | 35/35 | 7/7 | 0/0 · 0/0 | 0.000007/0.000007 | 0 / 0 |
+| long | pi | 3/10 | 466.8/642.1 | 9882/10470.2 | 9873.7/10469.2 | 46/46 | 1189/1251 | 0/0 · 0/0 | 0.000599/0.00063 | 0 / 0 |
+| long | ai-sdk | 4/10 | 482/586.9 | 9965.3/10679.5 | 9964.8/10679.1 | 46/46 | 1193/1234 | 0/0 · 0/0 | 0.000601/0.000622 | 0 / 0 |
+| reasoning | pi | 10/10 | 2092.3/2619.8 | 2144.9/2675.2 | 2144.8/2675.2 | 39/39 | 32/55 | 0/0 · 0/0 | 0.00002/0.000032 | 0 / 0 |
+| reasoning | ai-sdk | 10/10 | 2273.1/3031.5 | 2331.1/3101.6 | 2330.9/3101 | 39/39 | 46/67 | 0/0 · 0/0 | 0.000027/0.000038 | 0 / 0 |
+| one tool | pi | 10/10 | 960.2/5755.5 | 1020.8/5827.3 | 528.3/2824.7 | 356/356 | 25/25 | 0/0 · 0/0 | 0.000048/0.000048 | 0 / 0 |
+| one tool | ai-sdk | 10/10 | 795.6/1078.3 | 942.6/1123 | 462/629.2 | 192/192 | 25/25 | 0/0 · 0/0 | 0.000032/0.000032 | 0 / 0 |
+| multi-step | pi | 10/10 | 2114.9/2335 | 2188.9/2391.8 | 543.4/685.9 | 924/924 | 61/61 | 0/0 · 0/0 | 0.000123/0.000123 | 0 / 0 |
+| multi-step | ai-sdk | 10/10 | 1909.1/4619 | 2041.1/4628.2 | 501.5/1205.2 | 596/596 | 61/61 | 0/0 · 0/0 | 0.00009/0.00009 | 0 / 0 |
+| document citation | pi | 10/10 | 1428.6/1744.9 | 1581.9/1926.9 | 515.8/673.2 | 743/743 | 67/67 | 0/0 · 0/0 | 0.000108/0.000108 | 0 / 0 |
+| document citation | ai-sdk | 10/10 | 1565/1859.4 | 1656.3/1969.7 | 537.5/629.8 | 497/497 | 67/67 | 0/0 · 0/0 | 0.000083/0.000083 | 0 / 0 |
+| web search | pi | 0/10 | 3224.6/3545.7 | 3359.6/3713 | 1047.9/1779.7 | 662/664 | 70/73 | 0/0 · 0/0 | 0.000101/0.000103 | 0 / 0 |
+| web search | ai-sdk | 10/10 | 3079.6/4517.3 | 3326.1/4936.7 | 3325.8/4936.3 | 8610/8688 | 66/72 | 0/0 · 4478/4478 | 0.001005/0.001013 | 0 / 0 |
+| 20 turns | pi | 10/10 | 555.6/2957.3 | 14226.8/30667 | 626.2/1719.8 | 39960/39960 | 100/100 | 37658/37658 · 2242/2242 | 0.000713/0.000713 | 0 / 0 |
+| 20 turns | ai-sdk | 10/10 | 521.7/823.8 | 13842.9/22120.6 | 600.1/1352.5 | 39960/39960 | 100/100 | 37658/37658 · 2242/2242 | 0.000713/0.000713 | 0 / 0 |
 
 ## Paired total time
 
 Paired two-sided sign tests use one total time per layer per round. A p-value of 0.05 or higher means this sample cannot distinguish a consistent direction from run-to-run noise. Differences are descriptive, with no correction for multiple scenarios.
 
-- **short** · Pi median -19.9% · direction is unresolved at this sample size · paired sign-test p=0.754.
-- **long** · Pi median -6.0% · direction is unresolved at this sample size · paired sign-test p=0.344 · failed quality checks limit interpretation.
-- **reasoning** · Pi median -7.2% · direction is unresolved at this sample size · paired sign-test p=0.344.
-- **one tool** · Pi median +4.6% · direction is unresolved at this sample size · paired sign-test p=1.000.
-- **multi-step** · Pi median +7.8% · direction is unresolved at this sample size · paired sign-test p=0.754.
-- **document citation** · Pi median -3.9% · direction is unresolved at this sample size · paired sign-test p=0.109.
-- **web search** · Pi median -73.8% · paired sign-test p=0.002 · failed quality checks limit interpretation.
-- **20 turns** · Pi median +17.1% · exceeds 10% slower threshold · direction is unresolved at this sample size · paired sign-test p=0.754.
+- **short** · Pi median +2.6% · direction is unresolved at this sample size · paired sign-test p=1.000.
+- **long** · Pi median -0.8% · direction is unresolved at this sample size · paired sign-test p=1.000 · failed quality checks limit interpretation.
+- **reasoning** · Pi median -8.0% · direction is unresolved at this sample size · paired sign-test p=0.754.
+- **one tool** · Pi median +8.3% · direction is unresolved at this sample size · paired sign-test p=0.109.
+- **multi-step** · Pi median +7.2% · direction is unresolved at this sample size · paired sign-test p=0.344.
+- **document citation** · Pi median -4.5% · direction is unresolved at this sample size · paired sign-test p=0.754.
+- **web search** · Pi median +1.0% · direction is unresolved at this sample size · paired sign-test p=1.000 · failed quality checks limit interpretation.
+- **20 turns** · Pi median +2.8% · direction is unresolved at this sample size · paired sign-test p=1.000.
 
 ## Search and answer quality
 
@@ -48,8 +48,8 @@ Search passes require an official source in a search result or citation event an
 
 | Layer | HTTP ready ms | Model preload ready ms | RSS after startup MiB | RSS after session MiB | Source lines | Direct / transitive packages | Dependency MiB | Exclusive MiB |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| pi | 586.2 | 586.3 | 213.3 | 190.3 | 1436 | 1 / 199 | 95.9 | 0.0 |
-| ai-sdk | 563.0 | 563.1 | 194.3 | 198.0 | 1856 | 11 / 50 | 46.3 | 27.5 |
+| pi | 721.1 | 721.2 | 208.5 | 191.7 | 1436 | 1 / 199 | 95.9 | 0.0 |
+| ai-sdk | 768.0 | 768.1 | 194.0 | 199.5 | 1856 | 11 / 50 | 46.3 | 27.5 |
 
 HTTP readiness is elapsed process time to the first successful /health response (10 ms polling). Preload readiness additionally waits for the selected layer’s ordinary startup preload, which is a no-op for the AI SDK. RSS is sampled in that same backend after preload and at the end of its final round. Source lines exclude shared code and tests. Transitive size counts installed package files; exclusive size excludes packages used by the other layer or by any other direct backend dependency.
 
