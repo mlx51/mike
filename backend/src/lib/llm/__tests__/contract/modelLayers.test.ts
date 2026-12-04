@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { okRunTools, TOOLS } from "../mockLanguageModel";
 import type { StreamChatParams } from "../../types";
+import { piDriver } from "./piDriver";
 import { aiSdkDriver } from "./modelDriver";
 
 const base: StreamChatParams = {
@@ -11,7 +12,7 @@ const call = (id: string) => ({ id, name: "read_document", args: { doc_id: id } 
 
 afterEach(() => vi.unstubAllEnvs());
 
-describe.each([["AI SDK", aiSdkDriver]] as const)("%s chat contract", (_, driver) => {
+describe.each([["AI SDK", aiSdkDriver], ["Pi", piDriver]] as const)("%s chat contract", (_, driver) => {
   it.each([undefined, "Thought"])("streams visible text and closes reasoning (%s)", async (reasoning) => {
     const model = await driver([{ reasoning, text: "Answer" }]);
     const events: string[] = [];
@@ -111,6 +112,15 @@ describe.each([["AI SDK", aiSdkDriver]] as const)("%s chat contract", (_, driver
     const chunks: string[] = [];
     await expect(model.stream({ ...base, callbacks: { onContentDelta: s => chunks.push(s) } })).rejects.toThrow(/Fixture provider unavailable/);
     expect(chunks.join("")).toBe(text);
+    expect(model.requests()).toHaveLength(1);
+  });
+
+  it("reports a tool cancellation as a failure when the user did not cancel", async () => {
+    const model = await driver([{ calls: [call("a")] }]);
+    const cause = new DOMException("tool transport reset", "AbortError");
+    await expect(model.stream({ ...base, runTools: async () => { throw cause; } })).rejects.toMatchObject({
+      name: "Error", cause, message: "tool transport reset",
+    });
     expect(model.requests()).toHaveLength(1);
   });
 
