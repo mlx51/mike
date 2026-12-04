@@ -217,6 +217,9 @@ jobs:
       - name: Preview chat history from the full desktop workspace
         run: npm run e2e:pi-preview --prefix desktop
 
+      - name: Verify the app signature after workspace use
+        run: codesign --verify --deep --strict desktop/dist/mac*/Mike.app
+
       - name: Upload e2e artifacts (screenshots, summary)
         if: always()
         uses: actions/upload-artifact@v7
