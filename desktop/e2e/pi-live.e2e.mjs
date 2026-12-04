@@ -19,6 +19,14 @@ import {
 } from "./pi-workspace.mjs";
 import { textPdf } from "./text-pdf.mjs";
 
+// npm run e2e:pi-live -- --provider <slug> uses the corresponding
+// MIKE_E2E_<SLUG>_KEY, _MODEL_ID and optional _SETTINGS JSON.
+if (process.argv.includes("--provider")) {
+  const { checkLiveProvider } = await import("./pi-live-provider.mjs");
+  await checkLiveProvider(process.argv[process.argv.indexOf("--provider") + 1]);
+  process.exit(0);
+}
+
 const key = process.env.MIKE_E2E_OPENAI_KEY;
 if (!key) {
   console.log("Skipped: set MIKE_E2E_OPENAI_KEY to run the live OpenAI suite.");
@@ -113,21 +121,23 @@ try {
   await screenshot(page, "live-05-workspace-workflows");
   console.log("The model named workflows installed in this workspace.");
 
-  // 5. Web search with a source.
-  await page.goto(`${ORIGIN}/settings/features`);
-  const webSearch = page.getByRole("switch", { name: "Enable web search" });
-  await webSearch.waitFor(deadline);
-  if ((await webSearch.getAttribute("aria-checked")) !== "true") await webSearch.click();
-  await page.getByRole("button", { name: "OpenAI models" }).filter({ hasText: "OpenAI Search" }).waitFor(deadline);
-  await screenshot(page, "live-06-web-search-setting");
+  // 5. Search and cite from a fresh install, with no settings changes.
   await newChat();
   const sent = Date.now();
   await send(page, "Search the web for the official website of the UK Supreme Court and give me its address with a source link.");
   await page.waitForURL(/\/assistant\/chat\/[^/]+$/, deadline);
-  await conversation().getByRole("link").first().waitFor(live);
+  // Completed tool steps collapse under the answer's timeline.
+  const steps = conversation().getByRole("button", { name: /^Completed in \d+ steps?/ }).first();
+  await steps.waitFor(live);
   await turnFinished(page);
   timings.push({ name: "web search", completeMs: Date.now() - sent });
-  assert.match(await conversation().getByRole("link").first().getAttribute("href"), /^https?:\/\//);
+  if ((await steps.getAttribute("aria-expanded")) !== "true") await steps.click();
+  const searched = conversation().getByRole("button", { name: /Searched the web/ }).first();
+  await searched.waitFor(live);
+  if ((await searched.getAttribute("aria-expanded")) !== "true") await searched.click();
+  const courtLink = conversation().getByRole("link").filter({ hasText: /supreme court/i }).first();
+  await courtLink.waitFor(live);
+  assert.match(await courtLink.getAttribute("href"), /^https?:\/\//);
   await screenshot(page, "live-07-web-search-answer");
   console.log("Web search returned an answer with a source link.");
 

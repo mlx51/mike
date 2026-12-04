@@ -9,14 +9,24 @@ deployment. Existing local accounts, documents, settings and conversations
 use their original data paths. **Use Mike Cloud** and the firm-server link
 connect to the selected deployment as before.
 
-The bundled backend uses Pi for streaming OpenAI Responses and local Ollama
-chat completions. Select the model and configure credentials through Mike’s
-existing controls. Other provider adapters retain their existing behavior.
+The bundled backend uses Pi for model calls, including assistant turns and
+one-shot tasks such as chat titles. Select a model and configure provider
+credentials through Mike’s existing controls. Web deployments use the AI SDK.
 For regular Assistant turns, Pi Durable records the reserved message and its
 terminal result before the backend updates the chat history in Postgres. On
 restart Mike can repair an interrupted write in the original conversation.
 If generation was interrupted before a result existed, the chat shows that
 it was interrupted and lets you continue.
+
+Web search starts enabled in local workspaces. When a model calls the search
+tool, Mike sends its query to DuckDuckGo from the Mac. Search results can
+supply source links in the conversation. If DuckDuckGo blocks a request,
+Mike tries a saved Brave or Tavily key for that workspace, when available,
+or shows the search failure. To change sources or turn search off, open
+**Settings → Features → Web Search**. Search-failure monitoring runs in CI.
+The daily canary and the signed local release build both run three fixed public
+queries with `node backend/scripts/duckduckgo-canary.cjs` from the repository
+root. A failed request or zero results makes the check fail.
 
 ### Build and test
 
@@ -53,12 +63,42 @@ MIKE_E2E_OPENAI_KEY=sk-... npm run e2e:pi-live --prefix desktop
 ```
 
 The key is typed into Settings and stored only in the run's temporary
-workspace. All packaged suites write screenshots to `desktop/e2e/artifacts/`.
+workspace. Screenshots from the packaged UI suites go to `desktop/e2e/artifacts/`.
+
+To check an individual credentialed provider, use its Mike slug and model ID,
+for example `npm run e2e:pi-live --prefix desktop -- --provider azure`.
+Supply `MIKE_E2E_AZURE_KEY`, `MIKE_E2E_AZURE_MODEL_ID` (such as
+`azure/my-deployment`), and `MIKE_E2E_AZURE_SETTINGS` (such as
+`{"endpoint":"my-azure-resource"}`) in the environment. Other providers use
+the same variable names with their own upper-case slug, replacing hyphens
+with underscores. Only providers that require an endpoint, region or
+location need the settings JSON. The run checks a plain answer, an installed
+workflow returned by a tool call, a reasoning question and a rejected key.
+The run reports whether it saw reasoning text separately because providers differ in
+the reasoning output they expose.
 
 `dist:shell` builds the portable shell; `dist:win` targets Windows x64.
 `e2e:pi` exercises the standalone chat in that smaller package. On the full
 Mac build, users with history from the earlier standalone Pi preview can
 open it from **Mike → Open Preview Chats**.
+
+### Compare the desktop model layers
+
+After packaging, run the comparison from the repository root. The fixture
+uses a loopback model. The live run uses the OpenAI account identified by
+`MIKE_E2E_OPENAI_KEY` and incurs provider charges.
+
+```sh
+npm run e2e:pi-compare --prefix desktop -- --fixture
+npm run e2e:pi-compare --prefix desktop -- --live
+```
+
+Each run alternates which layer goes first across ten paired rounds on the
+same packaged backend. The harness sets `MIKE_DESKTOP_MODEL_LAYER=ai-sdk` for
+the comparison process. Its Markdown summary and raw JSON measurements land
+in `desktop/e2e/artifacts/comparison/`. The reports include median and p90
+latency, per-step usage, cost, retries, and answer checks. Live web search
+compares DuckDuckGo with OpenAI search. Fixture search uses a synthetic search result.
 
 ## Full local workspace on Apple Silicon
 
