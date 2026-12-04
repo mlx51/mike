@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { _electron as electron } from "playwright-core";
+import { answerTitleRequest } from "./pi-response-fixture.mjs";
 import { LAUNCH_ARGS, completeOnboardingIfRequired, dismissFirstRunOverlay, packagedAppBinary } from "./helpers.mjs";
 
 const model = "local-fixture";
@@ -20,14 +21,6 @@ let expectedAnswer;
 let fixtureFailure;
 
 function modelResponse(body, response) {
-  if (!body.stream) {
-    response.writeHead(200, { "Content-Type": "application/json" });
-    response.end(JSON.stringify({
-      id: "title", object: "chat.completion", created: 1, model,
-      choices: [{ index: 0, message: { role: "assistant", content: "Workspace workflows" }, finish_reason: "stop" }],
-    }));
-    return;
-  }
   response.writeHead(200, { "Content-Type": "text/event-stream" });
   const chunk = (delta, finish = null) => response.write(`data: ${JSON.stringify({
     id: "turn", object: "chat.completion.chunk", created: 1, model,
@@ -60,6 +53,7 @@ const modelServer = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks));
+    if (answerTitleRequest(body, response, model, "Workspace workflows")) return;
     if (body.stream) streamedRequests.push(request.headers["user-agent"]);
     modelResponse(body, response);
   } catch (error) {

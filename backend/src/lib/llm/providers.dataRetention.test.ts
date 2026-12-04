@@ -66,17 +66,20 @@ function responsesToolCallStream(model: string): Response {
       output_index: 1,
       item: { ...call, status: "completed" },
     },
-    { type: "response.completed", response: { usage: responsesUsage } },
+    { type: "response.completed", response: { id: "resp_1", model, status: "completed", output: [reasoning, call], usage: responsesUsage } },
   ]);
 }
 
 function responsesTextStream(model: string): Response {
+  const message = { type: "message", id: "msg_2", role: "assistant", content: [] };
+  const text = { type: "output_text", text: "Done.", annotations: [] };
+  const completed = { ...message, status: "completed", content: [text] };
   return sse([
     { type: "response.created", response: { id: "resp_2", created_at: 2, model } },
     {
       type: "response.output_item.added",
       output_index: 0,
-      item: { type: "message", id: "msg_2" },
+      item: { ...message, status: "in_progress" },
     },
     {
       type: "response.output_text.delta",
@@ -88,9 +91,9 @@ function responsesTextStream(model: string): Response {
     {
       type: "response.output_item.done",
       output_index: 0,
-      item: { type: "message", id: "msg_2" },
+      item: completed,
     },
-    { type: "response.completed", response: { usage: responsesUsage } },
+    { type: "response.completed", response: { id: "resp_2", model, status: "completed", output: [completed], usage: responsesUsage } },
   ]);
 }
 
@@ -181,7 +184,7 @@ describe("OpenAI Responses requests ask OpenAI not to store them", () => {
   });
 
   it.each(["server", "desktop"])("carries reasoning into the next tool step through the %s transport", async (runtime) => {
-    vi.stubEnv("MIKE_DESKTOP_PI_JOURNAL_DIR", runtime === "desktop" ? "/desktop/profile/pi" : "");
+    vi.stubEnv("MIKE_DESKTOP_BACKEND", runtime === "desktop" ? "1" : "");
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(responsesToolCallStream("gpt-6.1-sol"))
@@ -277,7 +280,7 @@ describe("OpenAI Responses requests ask OpenAI not to store them", () => {
 
 describe("desktop Ollama transport", () => {
   it("streams from the selected model and preserves the endpoint's keyless request", async () => {
-    vi.stubEnv("MIKE_DESKTOP_PI_JOURNAL_DIR", "/desktop/profile/pi");
+    vi.stubEnv("MIKE_DESKTOP_BACKEND", "1");
     vi.stubEnv("OLLAMA_BASE_URL", "http://127.0.0.1:12345/v1");
     vi.stubEnv("OLLAMA_API_KEY", "");
     const fetchMock = vi.fn().mockResolvedValueOnce(chatCompletionsStream("Reviewed."));

@@ -6,6 +6,7 @@ import { mkdir } from "node:fs/promises";
 import { createServer } from "node:http";
 import path from "node:path";
 import { _electron as electron } from "playwright-core";
+import { answerTitleRequest } from "./pi-response-fixture.mjs";
 import { LAUNCH_ARGS, completeOnboardingIfRequired, dismissFirstRunOverlay, packagedAppBinary } from "./helpers.mjs";
 
 export const ORIGIN = "http://localhost:42815";
@@ -119,13 +120,7 @@ export async function startModelFixture(model = "local-fixture") {
       const chunks = [];
       for await (const chunk of request) chunks.push(chunk);
       const body = JSON.parse(Buffer.concat(chunks));
-      if (!body.stream) {
-        response.writeHead(200, { "Content-Type": "application/json" });
-        return response.end(JSON.stringify({
-          id: "title", object: "chat.completion", created: 1, model,
-          choices: [{ index: 0, message: { role: "assistant", content: "Fixture chat" }, finish_reason: "stop" }],
-        }));
-      }
+      if (answerTitleRequest(body, response, model, "Fixture chat")) return;
       fixture.streamed.push({ userAgent: request.headers["user-agent"], body });
       const turn = fixture.turns.shift();
       if (!turn) throw new Error("The model fixture received a turn the test did not script");
