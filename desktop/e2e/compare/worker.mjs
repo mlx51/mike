@@ -2,7 +2,10 @@ import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { join } from "node:path";
-import { CLAUSE, COURT, DOCUMENT, SCENARIOS, codeAt, inputs, isCourtWebsite, quality } from "./session.mjs";
+import {
+  CLAUSE, COURT, DOCUMENT, SCENARIOS, codeAt, comparisonSearchResult, countWords, inputs,
+  isCourtWebsite, quality,
+} from "./session.mjs";
 
 const [backend, mode] = process.argv.slice(2);
 const requireBackend = createRequire(join(backend, "package.json"));
@@ -51,7 +54,9 @@ const { streamWithProvider } = requireBackend("./dist/lib/llm/providers.js");
 const { verifyQuoteAgainstSource } = requireBackend(
   "./dist/modules/chat/engine/verifyCitations.js",
 );
-const { searchWeb } = requireBackend("./dist/lib/webSearch/search.js");
+const { createWebTurnState, runWebToolCall } = requireBackend(
+  "./dist/modules/chat/engine/tools/webSearchTools.js",
+);
 const { defaultWebSearchSettings } = requireBackend("./dist/lib/webSearch/settings.js");
 const { webSearchPlanFor, webSearchAccountFor } = requireBackend("./dist/lib/webSearch/plan.js");
 
@@ -70,6 +75,8 @@ async function sample(name) {
       name === "web search" && mode === "live"
         ? webSearchPlanFor(defaultWebSearchSettings(), model, apiKeys)
         : null;
+    const signal = AbortSignal.timeout(180_000);
+    let searchContext;
     const facts = {
       tools: [],
       slots: [],
@@ -85,6 +92,7 @@ async function sample(name) {
     attempts = requestStarts;
     let passed = false;
     let failure;
+    let wordCount;
     try {
       const { fullText } = await streamWithProvider({
         model,
@@ -96,7 +104,7 @@ async function sample(name) {
         tools: plan === "provider" ? [] : tools,
         maxIterations: 8,
         providerWebSearch: plan === "provider" ? { maxSearches: 1 } : null,
-        abortSignal: AbortSignal.timeout(180_000),
+        abortSignal: signal,
         callbacks: {
           onContentDelta(text) {
             if (text) firstTextMs ??= performance.now() - start;
@@ -132,21 +140,29 @@ async function sample(name) {
                   verifyQuoteAgainstSource(DOCUMENT, quote).verified;
                 value = { verified: facts.citationVerified, ref: 1 };
               } else if (call.name === "web_search") {
-                const results =
-                  mode === "fixture"
-                    ? [{ title: "UK Supreme Court", url: COURT }]
-                    : await searchWeb(call.input.query, {
-                        account: webSearchAccountFor(plan, apiKeys),
-                        signal: AbortSignal.timeout(30_000),
-                      });
-                facts.officialResult ||= results.some((s) => isCourtWebsite(s.url));
-                value = results;
+                if (mode === "fixture") {
+                  const results = [{ title: "UK Supreme Court", url: COURT }];
+                  return comparisonSearchResult(call.id, {
+                    content: JSON.stringify(results),
+                    event: { results },
+                  }, facts);
+                }
+                searchContext ??= {
+                  state: createWebTurnState(prompt),
+                  account: webSearchAccountFor(plan, apiKeys),
+                  nonce: randomUUID(),
+                  signal,
+                  write() {},
+                };
+                const result = await runWebToolCall(call, searchContext);
+                return comparisonSearchResult(call.id, result, facts);
               } else throw new Error("Unexpected tool");
               return { tool_use_id: call.id, content: JSON.stringify(value) };
             }),
           ),
       });
       messages.push({ role: "assistant", content: fullText });
+      if (name === "long") wordCount = countWords(fullText);
       passed = quality(name, fullText, facts, turn);
     } catch (error) {
       // Avoid retaining arbitrary text or HTTP bodies from a failed live turn.
@@ -161,9 +177,11 @@ async function sample(name) {
         failure,
         requests: requestStarts.length,
         reasoningEmitted: facts.reasoning,
+        ...(wordCount !== undefined && { wordCount }),
         ...(name === "web search" && {
           officialSource: facts.officialResult,
           searchSource: mode === "fixture" ? "fixture" : plan,
+          ...(facts.searchErrorCode && { searchErrorCode: facts.searchErrorCode }),
         }),
         ...(name === "document citation" && { verifiedCitation: facts.citationVerified }),
       });

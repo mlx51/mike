@@ -95,12 +95,25 @@ export function codeAt(slot) {
   return { code: ["RED-42", "GREEN-17", "BLUE-63"][slot - 1], next: slot < 3 ? slot + 1 : null };
 }
 
+export function comparisonSearchResult(callId, { content, event }, facts) {
+  facts.officialResult ||= event.results.some((source) => isCourtWebsite(source.url));
+  if (event.error_code) facts.searchErrorCode = event.error_code;
+  return { tool_use_id: callId, content };
+}
+
+export function countWords(text) {
+  const trimmed = text.trim();
+  return trimmed ? trimmed.split(/\s+/).length : 0;
+}
+
 export function quality(name, text, facts, turn) {
   switch (name) {
     case "short":
       return /^PINEAPPLE[.!]?$/i.test(text.trim());
-    case "long":
-      return text.trim().split(/\s+/).length >= 650 && text.trim().split(/\s+/).length <= 950;
+    case "long": {
+      const words = countWords(text);
+      return words >= 650 && words <= 950;
+    }
     case "reasoning":
       return /\b391\b/.test(text);
     case "one tool":

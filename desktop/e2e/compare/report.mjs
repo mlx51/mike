@@ -136,7 +136,12 @@ function requestCost(step, rates) {
 
 function summarize(s, rates) {
   const steps = s.turns.flatMap((t) => t.steps);
-  const tokens = (key) => sum(steps.map((x) => x[key] ?? 0));
+  const tokens = (key) => steps.length ? sum(steps.map((x) => x[key] ?? 0)) : null;
+  // An HTTP attempt can fail before the model reports usage. The request
+  // counter alone cannot establish how many tokens that attempt consumed.
+  const completeUsage = steps.length > 0 && s.turns.every(
+    (turn) => !turn.failure && turn.steps.length > 0 && turn.steps.length === turn.requests,
+  );
   const input = tokens("inputTokens"),
     cached = tokens("cacheReadTokens"),
     written = tokens("cacheWriteTokens"),
@@ -149,7 +154,8 @@ function summarize(s, rates) {
     cached,
     written,
     output,
-    cost: rates && s.turns.length && s.turns.every((turn) => !turn.failure && turn.steps.length)
+    completeUsage,
+    cost: rates && completeUsage
       ? sum(steps.map((step) => requestCost(step, rates)))
       : null,
     errors: s.turns.filter((t) => t.failure).length,
@@ -190,6 +196,7 @@ export function report(run) {
   ];
   const names = run.sessions[0].scenarios.map((s) => s.name);
   const deltas = [];
+  const usageNotes = [];
   const summary = {};
   for (const name of names) {
     const results = {};
@@ -217,7 +224,14 @@ export function report(run) {
       const errors = sum(rows.map((r) => r.errors)),
         retries = sum(rows.map((r) => r.retries)),
         passes = rows.filter((r) => r.passed).length;
-      const row = { passes, errors, retries, ...pct };
+      const complete = rows.filter((r) => r.completeUsage).length;
+      const missing = rows.filter((r) => r.input === null).length;
+      const partial = rows.length - complete - missing;
+      const usageRounds = { complete, partial, missing };
+      const row = { passes, errors, retries, ...pct, usageRounds };
+      if (partial || missing) {
+        usageNotes.push(`- **${name}, ${layer}** · ${complete} complete, ${partial} partial, ${missing} missing.`);
+      }
       (summary[name] ??= {})[layer] = row;
       results[layer] = rows;
       lines.push(
@@ -231,6 +245,13 @@ export function report(run) {
     const invalid = [...results.pi, ...results["ai-sdk"]].some((r) => !r.passed);
     deltas.push(
       `- **${name}** · Pi median ${delta >= 0 ? "+" : ""}${delta.toFixed(1)}%${delta > 10 ? " · exceeds 10% slower threshold" : ""}${uncertainty >= 0.05 ? " · direction is unresolved at this sample size" : ""} · paired sign-test p=${uncertainty.toFixed(3)}${invalid ? " · failed quality checks limit interpretation" : ""}.`,
+    );
+  }
+  if (usageNotes.length) {
+    lines.push(
+      "", "## Token measurements", "",
+      "Token percentiles include the reported subtotals for partial rounds. Rounds with no reported steps are omitted. Cost percentiles include only completed rounds with a usage record for every observed model request.",
+      "", ...usageNotes,
     );
   }
   lines.push(

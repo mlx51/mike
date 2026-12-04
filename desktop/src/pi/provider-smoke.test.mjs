@@ -2,7 +2,7 @@
 // synthetic HTTP event streams. No provider credentials or packaged app needed.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { quality } from "../../e2e/compare/session.mjs";
+import { comparisonSearchResult, countWords, quality } from "../../e2e/compare/session.mjs";
 import { verifyProviderInWorkspace } from "../../e2e/pi-live-provider.mjs";
 
 const profile = { provider: "azure", model: "azure/demo", key: "fixture-key", settings: { endpoint: "demo" } };
@@ -68,4 +68,26 @@ it("requires a court URL in both the retrieved sources and the answer", () => {
   assert.equal(passes("See https://supremecourt.uk.example.org"), false);
   assert.equal(passes("[https://supremecourt.uk](https://example.org)"), false);
   assert.equal(passes("See https://supremecourt.uk", false), false);
+});
+
+it("returns a failed desktop search to the model without crediting an unverified URL", () => {
+  const facts = { officialResult: false };
+  const content = JSON.stringify({ error_code: "failed", retryable: true });
+  const call = { id: "c1", name: "web_search", input: { query: "fixture query" } };
+  const result = comparisonSearchResult(call.id, {
+    content,
+    event: { type: "web_search", error_code: "failed", query: call.input.query, results: [] },
+  }, facts);
+  assert.deepEqual(result, { tool_use_id: "c1", content });
+  assert.deepEqual(facts, { officialResult: false, searchErrorCode: "failed" });
+  assert.equal(quality("web search", "https://supremecourt.uk", facts), false);
+});
+
+it("records the same word count used by the long-answer quality gate", () => {
+  assert.equal(countWords("  \n "), 0);
+  for (const n of [649, 650, 950, 951]) {
+    const text = " word\n".repeat(n);
+    assert.equal(countWords(text), n);
+    assert.equal(quality("long", text, {}), n >= 650 && n <= 950);
+  }
 });
