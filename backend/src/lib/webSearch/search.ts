@@ -30,20 +30,20 @@ export function createWebSearch(deps: Deps) {
     const nextSlotAt = new Map<string, number>();
 
     async function waitForSlot(
-        apiKey: string,
+        accountId: string,
         spacingMs: number,
         signal?: AbortSignal,
     ) {
         const now = deps.now();
-        const slot = Math.max(now, nextSlotAt.get(apiKey) ?? now);
+        const slot = Math.max(now, nextSlotAt.get(accountId) ?? now);
         if (slot - now > MAX_QUEUE_WAIT_MS) {
             throw new WebSearchUnavailableError("failed");
         }
-        nextSlotAt.set(apiKey, slot + spacingMs);
+        nextSlotAt.set(accountId, slot + spacingMs);
         if (slot > now) await deps.sleep(slot - now, signal);
     }
 
-    return async function searchWeb(
+    async function searchWeb(
         query: string,
         options: { account: WebSearchAccount | null; signal?: AbortSignal },
     ): Promise<WebSearchResult[]> {
@@ -52,17 +52,22 @@ export function createWebSearch(deps: Deps) {
         const { apiKey } = account;
         const service = SEARCH_SERVICES[account.backend];
 
-        if (service.requestSpacingMs) {
-            await waitForSlot(apiKey, service.requestSpacingMs, signal);
-        }
         try {
-            return await service.search(
-                query.slice(0, service.maxQueryChars),
-                apiKey,
-                { fetch: deps.fetch, signal },
-            );
+            if (service.requestSpacingMs) {
+                await waitForSlot(`${account.backend}:${apiKey ?? ""}`, service.requestSpacingMs, signal);
+            }
+            signal?.throwIfAborted();
+            const term = query.slice(0, service.maxQueryChars);
+            const request = { fetch: deps.fetch, signal };
+            return account.backend === "duckduckgo"
+                ? await SEARCH_SERVICES.duckduckgo.search(term, undefined, request)
+                : await SEARCH_SERVICES[account.backend].search(term, account.apiKey, request);
         } catch (error) {
             if (signal?.aborted) throw error;
+            if (account.backend === "duckduckgo" && account.fallback) {
+                return searchWeb(query, { account: account.fallback, signal });
+            }
+            if (error instanceof WebSearchUnavailableError) throw error;
             const rejected =
                 error instanceof SearchApiError &&
                 service.rejectedStatuses.includes(error.status);
@@ -70,7 +75,8 @@ export function createWebSearch(deps: Deps) {
                 cause: error,
             });
         }
-    };
+    }
+    return searchWeb;
 }
 
 export const searchWeb = createWebSearch({

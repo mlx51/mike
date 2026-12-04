@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_WEB_SEARCH_SETTINGS } from "../../../lib/webSearch";
 import {
     loadWebSearchSettings,
@@ -39,6 +39,18 @@ describe("validateWebSearchPayload", () => {
 });
 
 describe("web search settings storage", () => {
+    afterEach(() => vi.unstubAllEnvs());
+    it("stores a desktop opt-out even when the rest of the profile uses defaults", async () => {
+        vi.stubEnv("MIKE_DESKTOP_BACKEND", "1");
+        const client = db({ data: { enabled: false }, error: null });
+        await expect(saveWebSearchSettings(client, "user-1", { enabled: false })).resolves.toMatchObject({
+            ok: true, data: { enabled: false, other: "duckduckgo", desktopSearch: "pi" },
+        });
+        expect(rpcOf(client)).toHaveBeenCalledWith("merge_user_web_search", {
+            p_user_id: "user-1", p_patch: { enabled: false },
+        });
+    });
+
     it("reads as the default when nothing is stored, else the stored choices", async () => {
         await expect(
             loadWebSearchSettings(db({ data: null, error: null }), "u"),

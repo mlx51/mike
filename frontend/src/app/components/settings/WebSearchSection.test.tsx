@@ -71,6 +71,20 @@ describe("WebSearchSection", () => {
     expect(screen.queryByLabelText("Brave Search API Key")).toBeNull();
   });
 
+  it("shows the backend's desktop default and offers only Mike search services", async () => {
+    vi.mocked(getWebSearchSettings).mockResolvedValue({
+      enabled: true, desktopSearch: "pi", claude: "duckduckgo", openai: "duckduckgo", other: "duckduckgo",
+    });
+    render(<WebSearchSection />);
+    await waitFor(() => expect(toggle()).toHaveAttribute("aria-checked", "true"));
+    expect(trigger("Claude models")).toHaveTextContent("DuckDuckGo");
+    expect(trigger("Other models")).toHaveTextContent("DuckDuckGo");
+    fireEvent.keyDown(trigger("Claude models"), { key: "ArrowDown" });
+    expect(await screen.findByRole("menuitemradio", { name: "DuckDuckGo" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.queryByRole("menuitemradio", { name: "Anthropic Search" })).toBeNull();
+    expect(screen.getByRole("menuitemradio", { name: "Tavily" })).toBeInTheDocument();
+  });
+
   it("asks for a key for each search service chosen", async () => {
     vi.mocked(getWebSearchSettings).mockResolvedValue({
       ...OFF,

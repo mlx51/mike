@@ -17,7 +17,7 @@ import { normalizeReasoningLevel } from "./modelSelection";
 import { teamOrgIdOf } from "./personalOrgs";
 import type { Db } from "./supabase";
 import {
-    DEFAULT_WEB_SEARCH_SETTINGS,
+    defaultWebSearchSettings,
     webSearchSettingsFromStored,
     type WebSearchSettings,
 } from "./webSearch/settings";
@@ -59,7 +59,7 @@ export const DEFAULT_ORG_PREFERENCES: OrgPreferences = {
     subagent_reasoning: null,
     quick_actions_visible: true,
     response_details_visible: false,
-    web_search: DEFAULT_WEB_SEARCH_SETTINGS,
+    web_search: defaultWebSearchSettings(),
 };
 
 function optionalString(value: unknown): string | null {

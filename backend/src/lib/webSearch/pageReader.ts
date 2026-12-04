@@ -188,7 +188,7 @@ async function readThroughSearchService(
     { signal, account }: ReadOptions,
 ): Promise<WebPage | null> {
     const service = account ? SEARCH_SERVICES[account.backend] : null;
-    if (!account || !service?.read) return null;
+    if (!account?.apiKey || !service?.read) return null;
     // A private or internal address must not reach a third-party reader,
     // which would otherwise fetch or log it.
     await assertPublicAddress(url);
