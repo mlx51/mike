@@ -115,6 +115,10 @@ Workflow assets ship with the application, so the initial workspace requires no
 runtime catalog download. Local Ollama models appear in the existing model picker
 when Ollama is running. Provider keys can be configured in Mike’s Settings.
 
+Some small Ollama models occasionally print a JSON object describing a tool call.
+Mike displays bare JSON as an answer so users can request code or documentation
+examples. Tool execution requires a structured call or recognized tool-call markup.
+
 Run `npm test --prefix desktop` for the environment/catalog/gateway checks and
 the schema-upgrade test, and `npm run e2e:local --prefix desktop` for the
 packaged first-run flow followed by a returning-user relaunch (see "Tests"

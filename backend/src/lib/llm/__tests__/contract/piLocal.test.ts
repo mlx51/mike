@@ -46,6 +46,22 @@ describe("Pi compatible model tolerance", () => {
     expect(runTools).toHaveBeenCalledExactlyOnceWith([{ name: "read_document", id: "native", input: { doc_id: "Doc" } }]);
   });
 
+  it("keeps an explicitly requested JSON tool-call example as the user's answer", async () => {
+    const example = '{"name":"read_document","arguments":{"doc_id":"Doc"}}';
+    const { adapter, requests } = await scriptedPi([{ text: example }], tolerant);
+    const runTools = vi.fn(okRunTools);
+    const chunks: string[] = [];
+    const result = await streamPi({
+      ...params, requireTools: true, runTools,
+      messages: [{ role: "user", content: "Show an example tool call as a JSON object." }],
+      callbacks: { onContentDelta: text => chunks.push(text) },
+    }, adapter);
+    expect(result.fullText).toBe(example);
+    expect(chunks.join("")).toBe(example);
+    expect(runTools).not.toHaveBeenCalled();
+    expect(requests).toHaveLength(1);
+  });
+
   it("surfaces a malformed textual call without running a tool", async () => {
     const { adapter } = await scriptedPi([{ text: "<tool_call>{???}</tool_call>" }], tolerant);
     const runTools = vi.fn(okRunTools);
