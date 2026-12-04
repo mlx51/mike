@@ -54,6 +54,13 @@ export async function readPiStep(
   let refused = false;
   let promptBlocked = false;
 
+  function isFiltered(reason?: string): boolean {
+    // Pi appends OpenRouter's upstream native_finish_reason to its normalized
+    // finish_reason, for example "content_filter.SAFETY".
+    return promptBlocked || FILTERED_REASONS.has(reason ?? "") ||
+      (adapter.provider === "openrouter" && reason?.startsWith("content_filter.") === true);
+  }
+
   function filtered(message: AssistantMessage): PiStepMessage {
     for (const _index of openReasoning) callbacks?.onReasoningBlockEnd?.();
     // Retain any streamed text and reported usage. A rejected turn cannot
@@ -155,8 +162,7 @@ export async function readPiStep(
       }
       case "done":
         if (
-          FILTERED_REASONS.has(event.message.rawStopReason ?? "") ||
-          promptBlocked ||
+          isFiltered(event.message.rawStopReason) ||
           (refused && event.reason === "stop")
         ) {
           return filtered(event.message);
@@ -171,7 +177,7 @@ export async function readPiStep(
           event.reason !== "length" && options.toolChoice !== "none" && Boolean(context.tools?.length),
         );
       case "error": {
-        if (promptBlocked || FILTERED_REASONS.has(event.error.rawStopReason ?? ""))
+        if (isFiltered(event.error.rawStopReason))
           return filtered(event.error);
         throw new Error(event.error.errorMessage || "Model stream failed.");
       }

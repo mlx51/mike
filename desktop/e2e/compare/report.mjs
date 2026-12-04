@@ -1,31 +1,35 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { join, dirname } from "node:path";
+import { calculateCost } from "@earendil-works/pi-ai/models";
 
 const readJson = (filename) => JSON.parse(readFileSync(filename, "utf8"));
 const layerNames = ["pi", "ai-sdk"];
 
-export async function modelRates(backend, mode, model, override) {
-  if (mode === "fixture") return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+async function catalogRates(backend, model) {
   const pkg = join(backend, "node_modules/@earendil-works/pi-ai");
   const entry = readJson(join(pkg, "package.json")).exports["./providers/*"].import.replace(
     "*",
     "openai",
   );
   const { openaiProvider } = await import(pathToFileURL(join(pkg, entry)));
-  const rates = override
-    ? JSON.parse(override)
-    : openaiProvider()
-        .getModels()
-        .find((item) => item.id === model)?.cost;
+  return openaiProvider().getModels().find((item) => item.id === model)?.cost;
+}
+
+export async function modelRates(backend, mode, model, override) {
+  if (mode === "fixture") return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const rates = override ? JSON.parse(override) : await catalogRates(backend, model);
+  const validRates = (row) => ["input", "output", "cacheRead", "cacheWrite"].every(
+    (key) => Number.isFinite(row?.[key]) && row[key] >= 0,
+  );
   if (
-    !rates ||
-    !["input", "output", "cacheRead", "cacheWrite"].every(
-      (k) => Number.isFinite(rates[k]) && rates[k] >= 0,
-    )
+    !validRates(rates) ||
+    (rates.tiers !== undefined && !(Array.isArray(rates.tiers) && rates.tiers.every(
+      (tier) => validRates(tier) && Number.isSafeInteger(tier.inputTokensAbove) && tier.inputTokensAbove >= 0,
+    )))
   ) {
     throw Error(
-      "Specify valid per-million-token MIKE_COMPARE_RATES for this model (input, output, cacheRead, cacheWrite)",
+      "Specify valid per-million-token MIKE_COMPARE_RATES for this model and each input tier (input, output, cacheRead, cacheWrite)",
     );
   }
   return rates;
@@ -117,6 +121,19 @@ function percentile(samples, pct) {
 }
 const sum = (values) => values.reduce((a, b) => a + b, 0);
 
+function requestCost(step, rates) {
+  const cacheRead = step.cacheReadTokens ?? 0;
+  const cacheWrite = step.cacheWriteTokens ?? 0;
+  const usage = {
+    input: step.inputTokens - cacheRead - cacheWrite,
+    output: step.outputTokens,
+    cacheRead,
+    cacheWrite,
+    cost: {},
+  };
+  return calculateCost({ cost: rates }, usage).total;
+}
+
 function summarize(s, rates) {
   const steps = s.turns.flatMap((t) => t.steps);
   const tokens = (key) => sum(steps.map((x) => x[key] ?? 0));
@@ -132,12 +149,8 @@ function summarize(s, rates) {
     cached,
     written,
     output,
-    cost: rates
-      ? ((input - cached - written) * rates.input +
-          cached * rates.cacheRead +
-          written * rates.cacheWrite +
-          output * rates.output) /
-        1e6
+    cost: rates && s.turns.length && s.turns.every((turn) => !turn.failure && turn.steps.length)
+      ? sum(steps.map((step) => requestCost(step, rates)))
       : null,
     errors: s.turns.filter((t) => t.failure).length,
     retries: sum(

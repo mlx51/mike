@@ -70,6 +70,31 @@ it("keeps a Bedrock ARN in the request path and sends it to the configured crede
   expect(hostname).toBe("bedrock-runtime.eu-west-2.amazonaws.com");
 });
 
+it("uses the AWS request retry budget once for a transient Bedrock failure", async () => {
+  vi.stubEnv("MIKE_DESKTOP_BACKEND", "1");
+  vi.stubEnv("AWS_MAX_ATTEMPTS", "3");
+  vi.spyOn(Math, "random").mockReturnValue(0);
+  const http = vi.spyOn(NodeHttp2Handler.prototype, "handle").mockImplementation(async () => ({
+    response: {
+      statusCode: 503,
+      headers: {
+        "content-type": "application/json",
+        "x-amzn-errortype": "ServiceUnavailableException",
+        "retry-after-ms": "1",
+      },
+      body: Readable.from([Buffer.from('{"message":"Service unavailable"}')]),
+    },
+  }));
+  const error = await streamWithProvider({
+    model: "bedrock/us.anthropic.claude-opus-5-5",
+    systemPrompt: "Fixture",
+    messages: [{ role: "user", content: "Fixture" }],
+    apiKeys: { bedrock: "chosen-key", providerSettings: { bedrock: { region: "eu-west-2" } } },
+  }).catch((error) => error);
+  expect(providerFailureStatus(error)).toBe(503);
+  expect(http).toHaveBeenCalledTimes(3);
+});
+
 it.each([
   ["invalid_grant", "Invalid JWT Signature.", true],
   ["invalid_grant", "Invalid JWT: Token must be a short-lived token.", false],

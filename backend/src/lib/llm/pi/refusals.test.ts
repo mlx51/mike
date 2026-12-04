@@ -93,6 +93,17 @@ describe.each(["ai-sdk", "pi"])("%s content-filter contract over HTTP 200", (lay
       "",
     ],
     [
+      "OpenRouter content filter with an upstream finish reason",
+      "openrouter/openai/gpt-4o",
+      () =>
+        sse([{
+          id: "c", object: "chat.completion.chunk", created: 0, model: "openai/gpt-4o",
+          choices: [{ index: 0, delta: { content: "Partial" }, finish_reason: "content_filter", native_finish_reason: "SAFETY" }],
+          usage: { prompt_tokens: 4, completion_tokens: 3, total_tokens: 7 },
+        }]),
+      "Partial",
+    ],
+    [
       "compatible content filter",
       "ollama/test",
       () =>
@@ -121,7 +132,7 @@ describe.each(["ai-sdk", "pi"])("%s content-filter contract over HTTP 200", (lay
       model,
       systemPrompt: "Fixture",
       messages: [{ role: "user", content: "Fixture" }],
-      apiKeys: { openai: "fixture", gemini: "fixture" },
+      apiKeys: { openai: "fixture", gemini: "fixture", openrouter: "fixture" },
       callbacks: { onUsage: usage },
       followUp,
     });

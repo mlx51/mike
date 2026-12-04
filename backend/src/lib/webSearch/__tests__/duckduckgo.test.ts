@@ -155,4 +155,63 @@ describe("keyless DuckDuckGo requests", () => {
         expect(sleep).not.toHaveBeenCalled();
         expect(scrape).toHaveBeenCalledTimes(1);
     });
+
+    it("releases queued searches when the user stops the turn", async () => {
+        let now = 1_000_000;
+        const fetch = vi.fn<typeof globalThis.fetch>()
+            .mockResolvedValue(Response.json({ results: [item] }));
+        const turn = new AbortController();
+        let notifyWaiting!: () => void;
+        const waiting = new Promise<void>((resolve) => { notifyWaiting = resolve; });
+        const sleep = vi.fn(async (ms: number, signal?: AbortSignal) => {
+            if (signal) {
+                notifyWaiting();
+                return new Promise<void>((_resolve, reject) => {
+                    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+                });
+            }
+            now += ms;
+        });
+        const search = createWebSearch({ fetch, now: () => now, sleep });
+        vi.mocked(scrape).mockResolvedValue(results());
+        await search("first", { account });
+        const pending = Promise.allSettled(Array.from({ length: 5 }, () =>
+            search("queued", { account, signal: turn.signal })));
+        await waiting;
+        turn.abort();
+        for (const result of await pending) {
+            expect(result).toMatchObject({ status: "rejected", reason: { name: "AbortError" } });
+        }
+
+        await expect(search("new turn", {
+            account: { ...account, fallback: { backend: "tavily", apiKey: "saved" } },
+        })).resolves.toHaveLength(1);
+        expect(fetch).not.toHaveBeenCalled();
+        expect(now).toBe(1_002_000);
+        expect(scrape).toHaveBeenCalledTimes(2);
+    });
+
+    it("spaces the next search from the actual start when a waiting timer wakes late", async () => {
+        let now = 0;
+        let wake!: () => void;
+        const waits: number[] = [];
+        const sleep = (ms: number) => new Promise<void>((resolve) => {
+            waits.push(ms);
+            wake = resolve;
+        });
+        const search = createWebSearch({ fetch: vi.fn(), now: () => now, sleep });
+        vi.mocked(scrape).mockResolvedValue(results());
+        await search("first", { account });
+        const second = search("second", { account });
+        await vi.waitFor(() => expect(waits).toEqual([2_000]));
+        now = 10_000;
+        wake();
+        await second;
+        const third = search("third", { account });
+        await vi.waitFor(() => expect(waits).toEqual([2_000, 2_000]));
+        now += 2_000;
+        wake();
+        await third;
+        expect(scrape).toHaveBeenCalledTimes(3);
+    });
 });

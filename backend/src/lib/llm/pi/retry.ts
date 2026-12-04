@@ -27,14 +27,16 @@ export async function* retryPiStream(
       if (event.type === "error") {
         const failure = transport.failure(event.error.errorMessage);
         if (failure) {
+          // Smithy's Bedrock client applies its own AWS retry budget before
+          // it exposes an error to Pi. Starting a new stream repeats that budget.
+          if (provider === "bedrock" || started || attempt >= 2) throw failure;
           const status = providerFailureStatus(failure);
           const temporary =
             status === 408 ||
             status === 409 ||
             status === 429 ||
             providerFailureKind(failure) === "chat.provider_unavailable";
-          if (started || attempt >= 2 || !temporary || isDeterministicProviderQuota(failure))
-            throw failure;
+          if (!temporary || isDeterministicProviderQuota(failure)) throw failure;
           retry = true;
           break;
         }

@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 
+import { abortable } from "../abortable";
 import { AppError } from "../appError";
 import { SearchApiError } from "./http";
 import { SEARCH_SERVICES } from "./services";
@@ -27,7 +28,7 @@ type Deps = {
 };
 
 export function createWebSearch(deps: Deps) {
-    const nextSlotAt = new Map<string, number>();
+    const queues = new Map<string, { nextStart: number; waiting: number; tail: Promise<void> }>();
 
     async function waitForSlot(
         accountId: string,
@@ -35,12 +36,28 @@ export function createWebSearch(deps: Deps) {
         signal?: AbortSignal,
     ) {
         const now = deps.now();
-        const slot = Math.max(now, nextSlotAt.get(accountId) ?? now);
-        if (slot - now > MAX_QUEUE_WAIT_MS) {
+        const queue = queues.get(accountId) ?? { nextStart: now, waiting: 0, tail: Promise.resolve() };
+        const waitMs = Math.max(0, queue.nextStart - now) + queue.waiting * spacingMs;
+        if (waitMs > MAX_QUEUE_WAIT_MS) {
             throw new WebSearchUnavailableError("failed");
         }
-        nextSlotAt.set(accountId, slot + spacingMs);
-        if (slot > now) await deps.sleep(slot - now, signal);
+        queues.set(accountId, queue);
+        queue.waiting++;
+        // Serialize request starts only. A canceled waiter leaves the line
+        // immediately and never consumes a slot or sends its query.
+        const turn = queue.tail.then(async () => {
+            signal?.throwIfAborted();
+            const delay = queue.nextStart - deps.now();
+            if (delay > 0) await deps.sleep(delay, signal);
+            signal?.throwIfAborted();
+            queue.nextStart = deps.now() + spacingMs;
+        });
+        queue.tail = turn.catch(() => {});
+        try {
+            await (signal ? abortable(turn, signal) : turn);
+        } finally {
+            queue.waiting--;
+        }
     }
 
     async function searchWeb(

@@ -100,6 +100,37 @@ in `desktop/e2e/artifacts/comparison/`. The reports include median and p90
 latency, per-step usage, cost, retries, and answer checks. Live web search
 compares DuckDuckGo with OpenAI search. Fixture search uses a synthetic search result.
 
+### Maintaining the desktop model layer
+
+The local supervisor sets `MIKE_DESKTOP_BACKEND=1` on the bundled backend.
+Both chat and one-shot completions enter through `backend/src/lib/llm/providers.ts`.
+It loads the Pi adapter on the Mac and the AI SDK adapter on the server.
+For a local comparison, start the app with `MIKE_DESKTOP_MODEL_LAYER=ai-sdk`
+and restart it after clearing the override to return to Pi.
+
+- **Change a provider** in `backend/src/lib/llm/pi/models.ts` (model ID,
+  endpoint and credentials) or `pi/options.ts` (outbound request options).
+  Shared policy lives in `modelPolicy.ts`. Add a fixture that captures the
+  outbound HTTP payload. For a credential change, exercise two accounts
+  concurrently. Verify a valid account with the provider-specific live command
+  above before recording live support.
+- **Change streaming or tools** in `pi/events.ts` and `pi/loop.ts`. The
+  named tests under `backend/src/lib/llm/__tests__/contract/` exercise both
+  adapters. Run `npm test --prefix backend -- modelLayers piTurnBoundaries piLocal desktopMode`
+  to check callback order, tool dispatch and runtime import isolation. Run the
+  packaged recovery suite after changes to cancellation or terminal events.
+- **Change search** in `backend/src/lib/webSearch/`. Run
+  `npm test --prefix backend -- duckduckgo webSearch`, then run the real
+  three-query canary before signing. The scheduled workflow runs at 08:37 UTC
+  once installed on the default branch with Actions enabled. An upstream
+  challenge can break fresh-install search even when fixture tests pass.
+- **Upgrade Pi** by updating the exact backend and desktop pins and both
+  lockfiles together. Rebuild the package, run the four workspace suites above
+  one at a time (they share ports 42810–42815), then run the fixture comparison.
+  The live comparison estimates model-token cost per request using catalog
+  pricing tiers. Tool fees and negotiated account pricing require provider
+  billing data. A live smoke run that reports a missing credential is a skip.
+
 ## Full local workspace on Apple Silicon
 
 The self-contained build includes the web app, backend, database, authentication,
