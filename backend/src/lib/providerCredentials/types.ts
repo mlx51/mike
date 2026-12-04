@@ -1,5 +1,5 @@
 import type { ProviderSettings } from "../llm";
-import type { WebSearchBackend } from "../webSearch";
+import type { KeyedWebSearchBackend } from "../webSearch";
 export type ApiKeyProvider =
     | "claude"
     | "gemini"
@@ -15,7 +15,7 @@ export type ApiKeyProvider =
     | "xai"
     | "custom"
     | "courtlistener"
-    | WebSearchBackend;
+    | KeyedWebSearchBackend;
 export type ApiKeySource = "user" | "org" | "env" | null;
 /**
  * Whose key a row is. A person's keys and an organization's keys have the

@@ -6,7 +6,7 @@ import path from "node:path";
 import { app } from "./app";
 import { createServerSupabase } from "./lib/supabase";
 import { preloadDesktopJournal, recoverDesktopChatTurns } from "./modules/chat/chat.service";
-import { preloadDesktopModelTransport } from "./lib/llm/desktopPiFetch";
+import { isDesktopBackend, preloadDesktopModelTransport } from "./lib/llm/desktopMode";
 import { enforceDocumentLifecycleMigration } from "./lib/dbq/lifecycleGuard";
 import { manifestPublicKey } from "./lib/manifestSigning";
 import {
@@ -163,7 +163,7 @@ async function main(): Promise<void> {
       }
       // WORKERS_MODE === "none": a standalone worker process owns background
       // work (node dist/worker.js).
-      if (process.env.MIKE_DESKTOP_PI_JOURNAL_DIR) {
+      if (isDesktopBackend()) {
         // Best effort: a turn loads these itself if this has not finished.
         void Promise.all([preloadDesktopModelTransport(), preloadDesktopJournal()]).catch(() => {});
       }

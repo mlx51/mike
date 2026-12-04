@@ -78,11 +78,14 @@ async function waitFor(name, probe, { timeoutMs = 60_000, intervalMs = 400 } = {
   let lastErr;
   while (Date.now() < deadline) {
     throwIfAborted();
+    let ready = false;
     try {
-      if (await probe()) return;
+      ready = await probe();
     } catch (err) {
       lastErr = err;
     }
+    throwIfAborted();
+    if (ready) return;
     // A crashed child never becomes healthy — fail fast with its name so the
     // error page can point at the right log file.
     const dead = children.find((c) => hasExited(c.proc));
@@ -359,6 +362,9 @@ async function startLocalStack(app, status = () => {}) {
         SUPABASE_SECRET_KEY: secrets.serviceRoleKey,
         STORAGE_DRIVER: "fs",
         STORAGE_FS_ROOT: dirs.storage,
+        AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: "true",
+        MIKE_DESKTOP_BACKEND: "1",
+        ...(process.env.MIKE_DESKTOP_MODEL_LAYER === "ai-sdk" ? { MIKE_DESKTOP_MODEL_LAYER: "ai-sdk" } : {}),
         MIKE_DESKTOP_PI_JOURNAL_DIR: path.join(dirs.root, "pi-turn-journal"),
         BACKEND_PUBLIC_URL: BACKEND_URL,
         DOWNLOAD_SIGNING_SECRET: secrets.downloadSigningSecret,

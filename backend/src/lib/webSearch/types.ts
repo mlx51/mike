@@ -1,4 +1,4 @@
-import type { WebSearchBackend } from "./settings";
+import type { KeyedWebSearchBackend } from "./settings";
 
 export type WebSearchResult = { url: string; title: string; snippet: string };
 
@@ -8,15 +8,19 @@ export type WebPage = {
     text: string;
 };
 
-/** The search service Mike uses for a turn, with the key it runs on. */
-export type WebSearchAccount = { backend: WebSearchBackend; apiKey: string };
+type KeyedAccount = { backend: KeyedWebSearchBackend; apiKey: string };
+
+/** A per-turn account. Only DuckDuckGo can run without credentials. */
+export type WebSearchAccount =
+    | KeyedAccount
+    | { backend: "duckduckgo"; apiKey?: never; fallback?: KeyedAccount };
 
 export type SearchApiDeps = {
     fetch: typeof fetch;
     signal?: AbortSignal;
 };
 
-export type SearchService = {
+export type SearchService<Key extends string | undefined = string> = {
     /** The longest query the service accepts. */
     maxQueryChars: number;
     /** HTTP statuses that mean the key or its plan was refused. */
@@ -25,7 +29,7 @@ export type SearchService = {
     requestSpacingMs?: number;
     search(
         query: string,
-        apiKey: string,
+        apiKey: Key,
         deps: SearchApiDeps,
     ): Promise<WebSearchResult[]>;
     /** Reads a page on the search service's servers instead of Mike's. */

@@ -43,6 +43,8 @@ const nextConfig: NextConfig = {
         root: REPO_ROOT,
     },
     experimental: {
+        // A running Mac app must keep its signed resources byte-for-byte intact.
+        ...(process.env.MIKE_DESKTOP_BUILD === "1" ? { isrFlushToDisk: false } : {}),
         // Webpack builds (`next build --webpack`, used for the desktop app's
         // standalone server) transpile only files under this directory unless
         // told otherwise; the shared packages live one level up.

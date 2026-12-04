@@ -1,9 +1,23 @@
+import type { Provider } from "./types";
 import type { ErrorKind } from "../appError";
 import { UserFacingError } from "../userFacingError";
 import { asInvalidApiKeyError, InvalidApiKeyError, isInvalidApiKeyError } from "./apiKeyErrors";
 
 /** An actionable setup instruction authored at the provider configuration boundary. */
 export class ProviderConfigurationError extends UserFacingError {}
+
+/** HTTP metadata retained before Pi normalizes a failed step into a string. */
+export class PiHttpError extends Error {
+  constructor(
+    readonly provider: Provider,
+    readonly statusCode: number,
+    readonly responseBody: string,
+    message?: string,
+  ) {
+    super(message || `Model provider returned HTTP ${statusCode}`);
+    this.name = "PiHttpError";
+  }
+}
 
 /**
  * Whose key a model call sent: the user's own, their organization's, or the
@@ -167,7 +181,10 @@ const GATEWAY_ERROR = Symbol.for("vercel.ai.gateway.error");
  */
 function gatewayRefusalReason(error: ApiCallErrorLike): string | null {
   if (error.statusCode !== 403) return null;
-  if ((error as unknown as Record<symbol, unknown>)[GATEWAY_ERROR] !== true) return null;
+  const gateway = error instanceof PiHttpError
+    ? error.provider === "vercel"
+    : (error as unknown as Record<symbol, unknown>)[GATEWAY_ERROR] === true;
+  if (!gateway) return null;
   if (isInvalidApiKeyError(error) || isModelAccessRefusal(error)) return null;
   try {
     const parsed = JSON.parse(responseBodyOf(error)) as { error?: { message?: unknown } };

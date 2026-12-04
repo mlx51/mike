@@ -25,7 +25,7 @@ import {
     normalizeCustomBaseUrl,
     normalizeVertexLocation,
 } from "../llm/cloudProviders";
-import { WEB_SEARCH_BACKENDS } from "../webSearch";
+import { KEYED_WEB_SEARCH_BACKENDS } from "../webSearch";
 import {
     type ConnectorOwner,
     personalConnectorOwner,
@@ -70,7 +70,7 @@ const PROVIDERS: ApiKeyProvider[] = [
     "xai",
     "custom",
     "courtlistener",
-    ...WEB_SEARCH_BACKENDS,
+    ...KEYED_WEB_SEARCH_BACKENDS,
 ];
 
 const SETTINGS_PROVIDERS: readonly SettingsApiKeyProvider[] = [

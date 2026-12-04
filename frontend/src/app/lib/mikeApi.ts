@@ -1074,15 +1074,17 @@ export async function updateResponseStyle(
 }
 
 /** Mirrors backend/src/lib/webSearch/settings.ts. */
-export const WEB_SEARCH_BACKENDS = ["brave", "tavily", "deepseek"] as const;
+export const KEYED_WEB_SEARCH_BACKENDS = ["brave", "tavily", "deepseek"] as const;
 
-export type WebSearchBackend = (typeof WEB_SEARCH_BACKENDS)[number];
+export type KeyedWebSearchBackend = (typeof KEYED_WEB_SEARCH_BACKENDS)[number];
+export type WebSearchBackend = KeyedWebSearchBackend | "duckduckgo";
 
 export type ProviderFamilyChoice = "provider" | WebSearchBackend | "off";
 
 export type OtherFamilyChoice = WebSearchBackend | "off";
 
 export type WebSearchSettings = {
+    desktopSearch?: "pi" | "ai-sdk";
     enabled: boolean;
     claude: ProviderFamilyChoice;
     openai: ProviderFamilyChoice;
@@ -1146,7 +1148,7 @@ export type ApiKeyProvider =
     | "xai"
     | "custom"
     | "courtlistener"
-    | WebSearchBackend;
+    | KeyedWebSearchBackend;
 /**
  * Whose key a provider runs on: the person's own, their organization's, or
  * the deployment's. "org" only ever appears in an organization's status.

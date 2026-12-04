@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 
+import { abortable } from "../abortable";
 import { AppError } from "../appError";
 import { SearchApiError } from "./http";
 import { SEARCH_SERVICES } from "./services";
@@ -27,42 +28,64 @@ type Deps = {
 };
 
 export function createWebSearch(deps: Deps) {
-    const nextSlotAt = new Map<string, number>();
+    const queues = new Map<string, { nextStart: number; waiting: number; tail: Promise<void> }>();
 
     async function waitForSlot(
-        apiKey: string,
+        accountId: string,
         spacingMs: number,
         signal?: AbortSignal,
     ) {
         const now = deps.now();
-        const slot = Math.max(now, nextSlotAt.get(apiKey) ?? now);
-        if (slot - now > MAX_QUEUE_WAIT_MS) {
+        const queue = queues.get(accountId) ?? { nextStart: now, waiting: 0, tail: Promise.resolve() };
+        const waitMs = Math.max(0, queue.nextStart - now) + queue.waiting * spacingMs;
+        if (waitMs > MAX_QUEUE_WAIT_MS) {
             throw new WebSearchUnavailableError("failed");
         }
-        nextSlotAt.set(apiKey, slot + spacingMs);
-        if (slot > now) await deps.sleep(slot - now, signal);
+        queues.set(accountId, queue);
+        queue.waiting++;
+        // Serialize request starts only. A canceled waiter leaves the line
+        // immediately and never consumes a slot or sends its query.
+        const turn = queue.tail.then(async () => {
+            signal?.throwIfAborted();
+            const delay = queue.nextStart - deps.now();
+            if (delay > 0) await deps.sleep(delay, signal);
+            signal?.throwIfAborted();
+            queue.nextStart = deps.now() + spacingMs;
+        });
+        queue.tail = turn.catch(() => {});
+        try {
+            await (signal ? abortable(turn, signal) : turn);
+        } finally {
+            queue.waiting--;
+        }
     }
 
-    return async function searchWeb(
+    async function searchWeb(
         query: string,
         options: { account: WebSearchAccount | null; signal?: AbortSignal },
     ): Promise<WebSearchResult[]> {
         const { account, signal } = options;
+        signal?.throwIfAborted();
         if (!account) throw new WebSearchUnavailableError("not_configured");
         const { apiKey } = account;
         const service = SEARCH_SERVICES[account.backend];
 
-        if (service.requestSpacingMs) {
-            await waitForSlot(apiKey, service.requestSpacingMs, signal);
-        }
         try {
-            return await service.search(
-                query.slice(0, service.maxQueryChars),
-                apiKey,
-                { fetch: deps.fetch, signal },
-            );
+            if (service.requestSpacingMs) {
+                await waitForSlot(`${account.backend}:${apiKey ?? ""}`, service.requestSpacingMs, signal);
+            }
+            signal?.throwIfAborted();
+            const term = query.slice(0, service.maxQueryChars);
+            const request = { fetch: deps.fetch, signal };
+            return account.backend === "duckduckgo"
+                ? await SEARCH_SERVICES.duckduckgo.search(term, undefined, request)
+                : await SEARCH_SERVICES[account.backend].search(term, account.apiKey, request);
         } catch (error) {
             if (signal?.aborted) throw error;
+            if (account.backend === "duckduckgo" && account.fallback) {
+                return searchWeb(query, { account: account.fallback, signal });
+            }
+            if (error instanceof WebSearchUnavailableError) throw error;
             const rejected =
                 error instanceof SearchApiError &&
                 service.rejectedStatuses.includes(error.status);
@@ -70,7 +93,8 @@ export function createWebSearch(deps: Deps) {
                 cause: error,
             });
         }
-    };
+    }
+    return searchWeb;
 }
 
 export const searchWeb = createWebSearch({

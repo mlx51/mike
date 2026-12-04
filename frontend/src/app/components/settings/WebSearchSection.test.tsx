@@ -57,6 +57,21 @@ describe("WebSearchSection", () => {
     vi.mocked(getWebSearchSettings).mockResolvedValue(OFF);
   });
 
+  it("waits for enabled settings before showing family controls, including after Retry", async () => {
+    vi.mocked(getWebSearchSettings).mockRejectedValueOnce(new Error("Unavailable"));
+    render(<WebSearchSection />);
+
+    const family = () => screen.queryByRole("button", { name: "Claude models" });
+    expect(family()).toBeNull();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load");
+    expect(family()).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(family()).toBeNull();
+    await waitFor(() => expect(toggle()).toHaveAttribute("aria-checked", "false"));
+    expect(family()).toBeNull();
+  });
+
   it("offers a choice for each kind of model the user has set up", async () => {
     vi.mocked(updateWebSearchSettings).mockResolvedValue({ ...OFF, enabled: true });
     render(<WebSearchSection />);
@@ -69,6 +84,20 @@ describe("WebSearchSection", () => {
     expect(trigger("Other models")).toHaveTextContent("Off");
     expect(screen.queryByRole("button", { name: "OpenAI models" })).toBeNull();
     expect(screen.queryByLabelText("Brave Search API Key")).toBeNull();
+  });
+
+  it("shows the backend's desktop default and offers only Mike search services", async () => {
+    vi.mocked(getWebSearchSettings).mockResolvedValue({
+      enabled: true, desktopSearch: "pi", claude: "duckduckgo", openai: "duckduckgo", other: "duckduckgo",
+    });
+    render(<WebSearchSection />);
+    await waitFor(() => expect(toggle()).toHaveAttribute("aria-checked", "true"));
+    expect(trigger("Claude models")).toHaveTextContent("DuckDuckGo");
+    expect(trigger("Other models")).toHaveTextContent("DuckDuckGo");
+    fireEvent.keyDown(trigger("Claude models"), { key: "ArrowDown" });
+    expect(await screen.findByRole("menuitemradio", { name: "DuckDuckGo" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.queryByRole("menuitemradio", { name: "Anthropic Search" })).toBeNull();
+    expect(screen.getByRole("menuitemradio", { name: "Tavily" })).toBeInTheDocument();
   });
 
   it("asks for a key for each search service chosen", async () => {

@@ -23,17 +23,17 @@ import {
   getWebSearchSettings,
   saveOrgApiKey,
   updateWebSearchSettings,
-  WEB_SEARCH_BACKENDS,
+  KEYED_WEB_SEARCH_BACKENDS,
   type ApiKeyState,
   type OrgPreferences,
   type OrgPreferencesUpdate,
-  type WebSearchBackend,
+  type KeyedWebSearchBackend,
   type WebSearchSettings,
 } from "@/app/lib/mikeApi";
 import { notifyError } from "@/app/lib/userFacingError";
 
 const SEARCH_SERVICES: Record<
-  WebSearchBackend,
+  KeyedWebSearchBackend,
   { label: string; description: string; keyLabel: string }
 > = {
   brave: {
@@ -53,14 +53,20 @@ const SEARCH_SERVICES: Record<
   },
 };
 
-const SEARCH_SERVICE_OPTIONS: SettingsSelectOption[] = WEB_SEARCH_BACKENDS.map(
+const SEARCH_SERVICE_OPTIONS: SettingsSelectOption[] = KEYED_WEB_SEARCH_BACKENDS.map(
   (backend) => {
     const { label, description } = SEARCH_SERVICES[backend];
     return { value: backend, label, description };
   },
 );
 
-type Field = keyof WebSearchSettings;
+const DUCKDUCKGO_OPTION: SettingsSelectOption = {
+  value: "duckduckgo",
+  label: "DuckDuckGo",
+  description: "Mike searches DuckDuckGo from this device. No API key is needed.",
+};
+
+type Field = Exclude<keyof WebSearchSettings, "desktopSearch">;
 
 type Family = Exclude<Field, "enabled">;
 
@@ -90,8 +96,8 @@ export interface WebSearchStore {
   save: (update: Partial<WebSearchSettings>) => Promise<WebSearchSettings>;
   /** The keys that decide which model families can search; unknown while loading. */
   apiKeys: ApiKeyState | undefined;
-  hasSavedKey: (service: WebSearchBackend) => boolean;
-  saveKey: (service: WebSearchBackend, value: string | null) => Promise<boolean>;
+  hasSavedKey: (service: KeyedWebSearchBackend) => boolean;
+  saveKey: (service: KeyedWebSearchBackend, value: string | null) => Promise<boolean>;
   /** Whose keys a search is billed to, and whose settings these are. */
   owner: "your" | "the organization's";
 }
@@ -220,18 +226,21 @@ function WebSearchCard({ store }: { store: WebSearchStore }) {
     setSaving(false);
   };
 
+  const services = settings?.desktopSearch
+    ? [DUCKDUCKGO_OPTION, ...SEARCH_SERVICE_OPTIONS]
+    : SEARCH_SERVICE_OPTIONS;
   const providerFamilies = PROVIDER_FAMILIES.filter(
     ({ family }) => apiKeys && isProviderAvailable(family, apiKeys),
   ).map(({ family, label, provider }) => ({
     family,
     label,
     options: [
-      {
+      ...(settings?.desktopSearch === "pi" ? [] : [{
         value: "provider",
         label: provider.label,
         description: `${provider.runs} runs the search. Billed to ${store.owner} ${provider.key} API key.`,
-      },
-      ...SEARCH_SERVICE_OPTIONS,
+      }]),
+      ...services,
       OFF_OPTION,
     ],
   }));
@@ -244,12 +253,12 @@ function WebSearchCard({ store }: { store: WebSearchStore }) {
     {
       family: "other",
       label: providerFamilies.length > 0 ? "Other models" : "All models",
-      options: [...SEARCH_SERVICE_OPTIONS, OFF_OPTION],
+      options: [...services, OFF_OPTION],
     },
   ];
   const chosenServices =
     settings?.enabled && apiKeys
-      ? WEB_SEARCH_BACKENDS.filter((backend) =>
+      ? KEYED_WEB_SEARCH_BACKENDS.filter((backend) =>
           families.some(({ family }) => settings[family] === backend),
         )
       : [];

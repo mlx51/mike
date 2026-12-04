@@ -21,12 +21,14 @@
     "dist:local": "electron-builder --mac --config electron-builder.local.json",
     "dist:signed": "node scripts/package-desktop.mjs --signed",
     "dist:shell:signed": "electron-builder --mac --config electron-builder.release.json",
+    "predist:local:signed": "node ../backend/scripts/duckduckgo-canary.cjs",
     "dist:local:signed": "node scripts/make-signed-local-config.mjs && electron-builder --mac --config electron-builder.release.local.json",
     "e2e": "node e2e/app.e2e.mjs",
     "e2e:workspace-pi": "node e2e/workspace-pi.e2e.mjs",
     "e2e:pi": "node e2e/pi.e2e.mjs",
     "e2e:pi-recovery": "node e2e/pi-recovery.e2e.mjs",
     "e2e:pi-preview": "node e2e/pi-preview.e2e.mjs",
+    "e2e:pi-compare": "node e2e/pi-compare.e2e.mjs",
     "e2e:pi-live": "node e2e/pi-live.e2e.mjs",
     "e2e:flows": "node e2e/flows.e2e.mjs",
     "e2e:local": "node e2e/local.e2e.mjs",
@@ -39,9 +41,9 @@
     "playwright-core": "^1.61.1"
   },
   "dependencies": {
-    "@earendil-works/chord": "1.7.0",
-    "@earendil-works/pi-ai": "1.7.0",
-    "@earendil-works/pi-durable": "1.7.0",
+    "@earendil-works/chord": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-durable": "1.8.0",
     "pg": "^8.23.0"
   }
 }
