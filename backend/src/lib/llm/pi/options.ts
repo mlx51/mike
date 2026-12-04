@@ -25,6 +25,11 @@ function addExtractionBreakpoint(body: Payload, prefix: [string, string], bedroc
       ];
 }
 
+const VERTEX_LLAMA_OUTPUT_LIMITS = new Set([
+  "meta/llama-4-maverick-17b-128e-instruct-maas",
+  "meta/llama-4-scout-17b-16e-instruct-maas",
+]);
+
 export function piOptions(
   provider: Provider,
   model: Model<Protocol>,
@@ -38,7 +43,7 @@ export function piOptions(
   const reasoning = supportsReasoning && params.reasoning !== "none" ? params.reasoning : undefined;
   return {
     reasoning,
-    maxTokens: maxOutputTokensFor(provider),
+    maxTokens: maxOutputTokensFor(provider, provider === "vertex" && VERTEX_LLAMA_OUTPUT_LIMITS.has(model.id) ? 8192 : undefined),
     cacheRetention: wantsCache && cacheSupported ? "short" : "none",
     disableContinuation: true,
     sessionId: params.conversationId || undefined,

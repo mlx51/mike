@@ -103,8 +103,9 @@ async function vertexTarget(model: string, keys?: UserApiKeys): Promise<Target> 
       "Set GOOGLE_VERTEX_CREDENTIALS_JSON and GOOGLE_VERTEX_LOCATION.",
     );
   const { project, location } = credentials;
-  const host =
-    location === "global" ? "aiplatform.googleapis.com" : `${location}-aiplatform.googleapis.com`;
+  let host = `${location}-aiplatform.googleapis.com`;
+  if (location === "global") host = "aiplatform.googleapis.com";
+  if (location === "eu" || location === "us") host = `aiplatform.${location}.rep.googleapis.com`;
   const root = `https://${host}/v1/projects/${project}/locations/${location}`;
   const id = vertexModelId(model);
   const protocol = vertexModelProtocol(model);

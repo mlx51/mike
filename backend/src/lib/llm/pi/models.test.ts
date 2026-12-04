@@ -153,6 +153,7 @@ describe("Pi requests use the selected provider protocol and account", () => {
     ["gemini-3.8-flash", "publishers/google/models/gemini-3.8-flash:streamGenerateContent?alt=sse"],
     ["anthropic:claude-opus-5-5", "publishers/anthropic/models/claude-opus-5-5:streamRawPredict"],
     ["openai:meta/llama", "endpoints/openapi/chat/completions"],
+    ["meta/llama-4-maverick-17b-128e-instruct-maas", "endpoints/openapi/chat/completions"],
   ])("authenticates Vertex %s with the chosen service account", async (id, path) => {
     const http = captureHttp();
     const auth = { getAccessToken: vi.fn().mockResolvedValue({ token: "project-token" }) };
@@ -167,10 +168,29 @@ describe("Pi requests use the selected provider protocol and account", () => {
     );
     expect(new Headers(init?.headers).get("authorization")).toBe("Bearer project-token");
     expect(new Headers(init?.headers).get("x-goog-api-key")).toBeNull();
+    if (id === "meta/llama-4-maverick-17b-128e-instruct-maas") expect(body.max_tokens).toBe(8192);
     if (id.startsWith("anthropic:")) {
       expect(body.anthropic_version).toBe("vertex-2023-10-16");
       expect(body.model).toBeUndefined();
     }
+  });
+
+  it.each([
+    ["eu", "aiplatform.eu.rep.googleapis.com"],
+    ["us", "aiplatform.us.rep.googleapis.com"],
+    ["global", "aiplatform.googleapis.com"],
+  ])("uses the %s Vertex hostname for Gemini", async (location, host) => {
+    const http = captureHttp();
+    const auth = { getAccessToken: vi.fn().mockResolvedValue({ token: "project-token" }) };
+    vi.spyOn(vertexAuth, "vertexAuthClient").mockResolvedValue(
+      auth as unknown as Awaited<ReturnType<typeof vertexAuth.vertexAuthClient>>,
+    );
+    await request("vertex/gemini-3.8-flash", {
+      ...keys, providerSettings: { vertex: { location } },
+    });
+    expect(String(http.mock.calls[0][0])).toBe(
+      `https://${host}/v1/projects/fixture-project/locations/${location}/publishers/google/models/gemini-3.8-flash:streamGenerateContent?alt=sse`,
+    );
   });
 
   it("keeps simultaneous Azure keys with their own resource, even with ambient credentials", async () => {
@@ -303,6 +323,23 @@ describe("Pi provider payload options", () => {
       expect(turn.content).toBe("Answer");
     },
   );
+
+  it("retains the Bedrock routing ARN and Vertex release id with the underlying Claude output cap", async () => {
+    const arn = "arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-opus-5-5";
+    const { body: bedrock } = await request("bedrock/" + arn, keys, { reasoning: "high" });
+    expect(bedrock).toMatchObject({ modelId: arn, inferenceConfig: { maxTokens: 128000 } });
+    const haiku = await request("bedrock/us.anthropic.claude-haiku-4-5", keys, { reasoning: "none" });
+    expect(haiku.body.inferenceConfig.maxTokens).toBe(64000);
+
+    const http = captureHttp();
+    vi.spyOn(vertexAuth, "vertexAuthClient").mockResolvedValue({
+      getAccessToken: vi.fn().mockResolvedValue({ token: "project-token" }),
+    } as unknown as Awaited<ReturnType<typeof vertexAuth.vertexAuthClient>>);
+    const id = "claude-opus-5-5@20260101";
+    const { body: vertex } = await request("vertex/" + id, keys, { reasoning: "high" });
+    expect(vertex.max_tokens).toBe(128000);
+    expect(http.mock.calls[0][0]).toContain("/publishers/anthropic/models/" + id + ":streamRawPredict");
+  });
 
   it("places Anthropic and supported Bedrock cache points at the extraction prefix", async () => {
     captureHttp();

@@ -46,9 +46,27 @@ export async function piProtocol(api: Protocol, provider: string, id: string) {
     protocols[api](),
   ]);
   const builtin = catalog.getBuiltinProviders().find((name) => name === provider);
-  const model =
-    builtin &&
-    (catalog.getBuiltinModels(builtin) as Model<Protocol>[]).find((entry) => entry.id === id);
+  const entries: Model<Protocol>[] = builtin ? catalog.getBuiltinModels(builtin) : [];
+  let model = entries.find(entry => entry.id === id);
+  if (!model && provider === "anthropic" && /@\d{8}$/.test(id)) {
+    // Vertex pins an Anthropic release with @YYYYMMDD. Older direct Claude
+    // catalogs put the date after a dash, newer ones list the family id.
+    const versioned = id.replace("@", "-");
+    model = entries.find(entry => entry.id === versioned) ??
+      entries.find(entry => entry.id === id.slice(0, -9));
+  }
+  if (!model && provider === "amazon-bedrock") {
+    // Inference-profile ARNs and geographic prefixes select routing while the
+    // underlying Claude model determines output limits and thinking budgets.
+    const leaf = id.split("/").at(-1)!;
+    const family = leaf.replace(/^(?:[a-z]+(?:-[a-z]+)*\.)?(?=anthropic\.claude-)/, "");
+    if (family.startsWith("anthropic.claude-")) {
+      model = entries.find(entry => entry.id === leaf) ??
+        entries.find(entry => entry.id === family) ??
+        entries.find(entry => entry.id.startsWith(family + "-") &&
+          /^-\d{8}-v\d+:\d+$/.test(entry.id.slice(family.length)));
+    }
+  }
   // Each module's API is narrower than ProviderStreams. The caller pairs it
   // with a model whose api is the same key used above.
   return { model, normalizeContext, implementation: implementation as ProviderStreams };
