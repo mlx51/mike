@@ -1,0 +1,59 @@
+[
+ {
+  "menu": "Mike",
+  "items": [
+   "About Mike",
+   "Settings…  (CmdOrCtrl+,)",
+   "Files and Startup…",
+   "Change Server…  (CmdOrCtrl+Shift+,)",
+   "Services",
+   "Hide Mike",
+   "Hide Others",
+   "Show All",
+   "Quit Mike"
+  ]
+ },
+ {
+  "menu": "File",
+  "items": [
+   "New Chat  (CmdOrCtrl+N)",
+   "Assistant  (CmdOrCtrl+1)",
+   "Projects  (CmdOrCtrl+2)",
+   "Library  (CmdOrCtrl+3)",
+   "Tabular Review  (CmdOrCtrl+4)",
+   "Workflows  (CmdOrCtrl+5)",
+   "History  (CmdOrCtrl+6)",
+   "Close Window"
+  ]
+ },
+ {
+  "menu": "Edit",
+  "items": [
+   "Undo",
+   "Redo",
+   "Cut",
+   "Copy",
+   "Paste",
+   "Paste and Match Style",
+   "Delete",
+   "Select All",
+   "Substitutions",
+   "Speech"
+  ]
+ },
+ {
+  "menu": "View",
+  "items": [
+   "Home  (CmdOrCtrl+Shift+H)",
+   "Back  (CmdOrCtrl+[)",
+   "Forward  (CmdOrCtrl+])",
+   "Reload",
+   "Force Reload",
+   "Actual Size",
+   "Zoom In",
+   "Zoom Out",
+   "Toggle Full Screen",
+   "Toggle Developer Tools"
+  ]
+ }
+]
