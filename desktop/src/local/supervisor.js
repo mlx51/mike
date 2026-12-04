@@ -78,11 +78,14 @@ async function waitFor(name, probe, { timeoutMs = 60_000, intervalMs = 400 } = {
   let lastErr;
   while (Date.now() < deadline) {
     throwIfAborted();
+    let ready = false;
     try {
-      if (await probe()) return;
+      ready = await probe();
     } catch (err) {
       lastErr = err;
     }
+    throwIfAborted();
+    if (ready) return;
     // A crashed child never becomes healthy — fail fast with its name so the
     // error page can point at the right log file.
     const dead = children.find((c) => hasExited(c.proc));

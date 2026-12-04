@@ -97,15 +97,21 @@ export function webSearchSettingsFromStored(stored: unknown): WebSearchSettings 
     };
 }
 
-/** The stored form of `settings`: only the choices that differ from the default. */
+/** Update only the submitted fields. Other saved choices may belong to a different model layer. */
 export function webSearchSettingsToStored(
-    settings: WebSearchSettings,
+    update: Partial<WebSearchSettings>,
+    previous: unknown = {},
 ): Record<string, unknown> {
     const defaults = defaultWebSearchSettings();
-    const stored: Record<string, unknown> = {};
+    const stored: Record<string, unknown> =
+        previous && typeof previous === "object" && !Array.isArray(previous)
+            ? { ...previous }
+            : {};
     for (const field of WEB_SEARCH_FIELDS) {
-        if (settings[field] !== defaults[field])
-            stored[field] = settings[field];
+        const value = update[field];
+        if (value === undefined) continue;
+        if (value === defaults[field]) delete stored[field];
+        else stored[field] = value;
     }
     return stored;
 }

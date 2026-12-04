@@ -58,13 +58,12 @@ test("a stop during boot ends the boot and leaves nothing running", {
   const app = { isPackaged: true, getPath: () => userData };
 
   const statuses = [];
-  const booting = startLocalStack(app, (msg) => statuses.push(msg));
+  const stopped = assert.rejects(startLocalStack(app, (msg) => statuses.push(msg)), /stopped during boot/);
   const deadline = Date.now() + 5_000;
   while (!statuses.includes("Starting database…") && Date.now() < deadline) await sleep(20);
   assert.equal(localStackActive(), true, "a booting stack must count as active");
 
-  await stopLocalStack();
-  await assert.rejects(booting, /stopped during boot/);
+  await Promise.all([stopped, stopLocalStack()]);
   assert.equal(localStackActive(), false);
   assert.ok(!statuses.includes("Starting auth…"), "no service starts after the stop");
 });

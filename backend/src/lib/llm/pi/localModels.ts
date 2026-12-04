@@ -40,13 +40,13 @@ export class LocalModelOutput {
     this.callbacks?.onContentDelta?.(text);
   }
 
-  finish(message: AssistantMessage, iteration: number): AssistantMessage {
+  finish(message: AssistantMessage, iteration: number, allowTools: boolean): AssistantMessage {
     this.emit(this.think.flush());
     this.emitVisible(this.markup.flush());
     if (this.reasoning) this.callbacks?.onReasoningBlockEnd?.();
     const native = message.content.filter((part) => part.type !== "text");
     let calls: ToolCall[] = [];
-    if (!native.some((part) => part.type === "toolCall")) {
+    if (allowTools && !native.some((part) => part.type === "toolCall")) {
       calls = collapseTrademarkOwnerCalls(parseTextToolCalls(this.prose, iteration)).map(
         (call) => ({
           id: call.id,
@@ -64,7 +64,7 @@ export class LocalModelOutput {
         thinkingSignature: "reasoning_content",
       });
     if (this.visible) content.push({ type: "text", text: this.visible });
-    content.push(...native.filter((part) => part.type === "toolCall"), ...calls);
+    if (allowTools) content.push(...native.filter((part) => part.type === "toolCall"), ...calls);
     return { ...message, content, stopReason: calls.length ? "toolUse" : message.stopReason };
   }
 }

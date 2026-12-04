@@ -202,6 +202,29 @@ describe("updateOrgPreferences", () => {
         });
     });
 
+    it("preserves another desktop layer's explicit search choice when toggling search", async () => {
+        mocks.role = "admin";
+        vi.stubEnv("MIKE_DESKTOP_BACKEND", "1");
+        try {
+            vi.stubEnv("MIKE_DESKTOP_MODEL_LAYER", "ai-sdk");
+            const { db, row } = fakeDb({ web_search: {} });
+            await update(db, { web_search: { openai: "duckduckgo" } });
+            expect(row?.web_search).toEqual({ openai: "duckduckgo" });
+
+            vi.stubEnv("MIKE_DESKTOP_MODEL_LAYER", "pi");
+            await update(db, { web_search: { enabled: false } });
+
+            vi.stubEnv("MIKE_DESKTOP_MODEL_LAYER", "ai-sdk");
+            const result = await getOrgPreferences(db, { userId: "u1", orgId: "org-1" });
+            expect(result).toMatchObject({
+                ok: true,
+                preferences: { web_search: { enabled: false, openai: "duckduckgo" } },
+            });
+        } finally {
+            vi.unstubAllEnvs();
+        }
+    });
+
     it("answers a conflict when web search keeps changing underneath", async () => {
         mocks.role = "admin";
         let n = 0;

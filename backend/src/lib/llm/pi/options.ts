@@ -54,7 +54,16 @@ export function piOptions(
       const allowRetention = providerDataRetentionAllowed();
       if (provider === "openai" || provider === "azure" || provider === "xai") {
         if (allowRetention) delete body.store;
-        else body.store = false;
+        else {
+          body.store = false;
+          // Even without an explicit effort, always-reasoning models can emit
+          // reasoning that the next tool step must replay without stored IDs.
+          if (model.reasoning || provider === "xai") {
+            const include = Array.isArray(body.include) ? body.include : [];
+            if (!include.includes("reasoning.encrypted_content"))
+              body.include = [...include, "reasoning.encrypted_content"];
+          }
+        }
       } else if (provider === "openrouter") {
         if (!allowRetention) body.provider = { ...record(body.provider), data_collection: "deny" };
         body.reasoning = { ...record(body.reasoning), effort: params.reasoning ?? "none" };

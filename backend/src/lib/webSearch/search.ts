@@ -48,6 +48,7 @@ export function createWebSearch(deps: Deps) {
         options: { account: WebSearchAccount | null; signal?: AbortSignal },
     ): Promise<WebSearchResult[]> {
         const { account, signal } = options;
+        signal?.throwIfAborted();
         if (!account) throw new WebSearchUnavailableError("not_configured");
         const { apiKey } = account;
         const service = SEARCH_SERVICES[account.backend];

@@ -295,6 +295,37 @@ describe("Pi provider payload options", () => {
     expect((await request(model)).body).not.toHaveProperty(field);
   });
 
+  it.each(["gpt-6.1-sol", "azure/gpt-6.1-sol"])(
+    "requests encrypted reasoning for stateless tool replay on %s with default effort",
+    async (id) => {
+      captureHttp();
+      const { body } = await request(id);
+      expect(body.store).toBe(false);
+      expect(body.include).toContain("reasoning.encrypted_content");
+    },
+  );
+
+  it.each(["azure/gpt-4o", "azure/gpt-4.1-nano", "azure/gpt-5-chat-latest"])(
+    "omits unsupported reasoning fields for %s",
+    async (id) => {
+      captureHttp();
+      const { adapter, body } = await request(id, keys, { reasoning: "high" });
+      expect(adapter.supportsReasoning).toBe(false);
+      expect(body).not.toHaveProperty("reasoning");
+      expect(body).not.toHaveProperty("include");
+    },
+  );
+
+  it.each(["xai/grok-4.20-0309-reasoning", "xai/grok-4.20-non-reasoning"])(
+    "leaves %s at its fixed effort and requests encrypted content for stateless replay",
+    async (id) => {
+      captureHttp();
+      const { body } = await request(id, keys, { reasoning: "high" });
+      expect(body).not.toHaveProperty("reasoning");
+      expect(body.include).toEqual(["reasoning.encrypted_content"]);
+    },
+  );
+
   it("sends the selected reasoning level on Claude, Gemini and Mistral", async () => {
     const http = captureHttp();
     const high = { reasoning: "high" } as const;

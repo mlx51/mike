@@ -17,6 +17,7 @@ import {
   ARTIFACTS, ORIGIN, chooseModel, deadline, launchWorkspace, modelReady, openAssistant,
   screenshot, send, turnFinished,
 } from "./pi-workspace.mjs";
+import { isCourtWebsite } from "./compare/session.mjs";
 import { textPdf } from "./text-pdf.mjs";
 
 // npm run e2e:pi-live -- --provider <slug> uses the corresponding
@@ -76,7 +77,7 @@ async function saveOpenAiKey(value) {
     await add.waitFor(deadline);
   }
   await add.click();
-  await dialog.getByRole("textbox", { name: "OpenAI API Key" }).fill(value);
+  await dialog.getByLabel("OpenAI API Key", { exact: true }).fill(value);
   await dialog.getByRole("button", { name: "Save", exact: true }).click();
   await dialog.getByRole("button", { name: "Clear", exact: true }).waitFor(deadline);
 }
@@ -131,13 +132,17 @@ try {
   await steps.waitFor(live);
   await turnFinished(page);
   timings.push({ name: "web search", completeMs: Date.now() - sent });
+  const answerLinks = conversation().locator("[data-excerpt-source]").getByRole("link");
+  const hrefs = links => links.evaluateAll(anchors => anchors.map(anchor => anchor.href));
+  await answerLinks.first().waitFor(live);
+  assert.ok((await hrefs(answerLinks)).some(isCourtWebsite), "The final answer must link to the official court website");
   if ((await steps.getAttribute("aria-expanded")) !== "true") await steps.click();
   const searched = conversation().getByRole("button", { name: /Searched the web/ }).first();
   await searched.waitFor(live);
   if ((await searched.getAttribute("aria-expanded")) !== "true") await searched.click();
-  const courtLink = conversation().getByRole("link").filter({ hasText: /supreme court/i }).first();
-  await courtLink.waitFor(live);
-  assert.match(await courtLink.getAttribute("href"), /^https?:\/\//);
+  const resultLinks = conversation().getByRole("region", { name: "Assistant activity" }).getByRole("link");
+  await resultLinks.first().waitFor(live);
+  assert.ok((await hrefs(resultLinks)).some(isCourtWebsite), "The search activity must contain an official result");
   await screenshot(page, "live-07-web-search-answer");
   console.log("Web search returned an answer with a source link.");
 

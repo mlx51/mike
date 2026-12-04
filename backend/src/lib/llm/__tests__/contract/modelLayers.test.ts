@@ -124,6 +124,36 @@ describe.each([["AI SDK", aiSdkDriver], ["Pi", piDriver]] as const)("%s chat con
     expect(model.requests()).toHaveLength(1);
   });
 
+  it("stops waiting for an uncooperative tool when the caller cancels", async () => {
+    const abort = new AbortController();
+    let entered!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const model = await driver([{ calls: [call("a")] }]);
+    const answer = model.stream({ ...base, abortSignal: abort.signal, runTools: async calls => {
+      entered();
+      await blocked;
+      return okRunTools(calls);
+    } });
+    await started;
+    abort.abort();
+    try {
+      await expect(answer).rejects.toMatchObject({ name: "AbortError" });
+    } finally {
+      release();
+    }
+    expect(model.requests()).toHaveLength(1);
+  });
+
+  it("preserves a tool error when the executor aborts the caller and rejects", async () => {
+    const abort = new AbortController(), error = new Error("document lookup failed");
+    const model = await driver([{ calls: [call("a")] }]);
+    await expect(model.stream({ ...base, abortSignal: abort.signal, runTools: async () => {
+      abort.abort();
+      throw error;
+    } })).rejects.toBe(error);
+  });
+
   it("stops an active turn when its caller aborts", async () => {
     const abort = new AbortController();
     const model = await driver([{ text: "Partial" }, { text: "Unreached" }]);

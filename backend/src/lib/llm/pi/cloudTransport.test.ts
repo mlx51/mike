@@ -49,6 +49,27 @@ it("sends a Bedrock key only to its selected AWS region through Smithy's signed 
   expect(providerFailureLevel(error)).toBe("warning");
 });
 
+it("keeps a Bedrock ARN in the request path and sends it to the configured credential region", async () => {
+  vi.stubEnv("MIKE_DESKTOP_BACKEND", "1");
+  const arn = "arn:aws:bedrock:us-west-2:123456789012:inference-profile/us.anthropic.claude-opus-5-5";
+  const http = vi.spyOn(NodeHttp2Handler.prototype, "handle").mockResolvedValue({
+    response: {
+      statusCode: 403, headers: { "content-type": "application/json" },
+      body: Readable.from([Buffer.from('{"message":"fixture refusal"}')]),
+    },
+  });
+  await expect(streamWithProvider({
+    model: "bedrock/" + arn,
+    systemPrompt: "Fixture",
+    messages: [{ role: "user", content: "Fixture" }],
+    apiKeys: { bedrock: "chosen-key", providerSettings: { bedrock: { region: "eu-west-2" } } },
+  })).rejects.toThrow();
+  expect(http).toHaveBeenCalledOnce();
+  const [{ hostname, path }] = http.mock.calls[0];
+  expect(decodeURIComponent(path)).toBe("/model/" + arn + "/converse-stream");
+  expect(hostname).toBe("bedrock-runtime.eu-west-2.amazonaws.com");
+});
+
 it.each([
   ["invalid_grant", "Invalid JWT Signature.", true],
   ["invalid_grant", "Invalid JWT: Token must be a short-lived token.", false],

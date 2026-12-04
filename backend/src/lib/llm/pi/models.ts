@@ -204,15 +204,20 @@ async function selectTarget(
         key: requiredKey("Mistral", "MISTRAL_API_KEY", keys?.mistral),
         baseUrl: "https://api.mistral.ai",
       };
-    case "xai":
+    case "xai": {
+      const id = xaiModelId(model);
       return {
         api: "openai-responses",
         catalog: "xai",
-        id: xaiModelId(model),
+        id,
+        // Grok 4.20 exposes separate reasoning and non-reasoning deployments.
+        // Neither variant accepts a per-request effort.
+        reasoning: /^grok-4\.20(?:-\d{4})?-(?:non-)?reasoning$/.test(id) ? false : undefined,
         label: "xAI",
         key: requiredKey("xAI", "XAI_API_KEY", keys?.xai),
         baseUrl: "https://api.x.ai/v1",
       };
+    }
     case "openrouter":
       return {
         api: "openai-completions",
@@ -287,7 +292,6 @@ async function selectTarget(
         label: "Azure OpenAI",
         key: config.apiKey,
         baseUrl,
-        reasoning: /^(?:gpt-|o\d)/.test(id),
         env: {
           AZURE_OPENAI_BASE_URL: baseUrl,
           AZURE_OPENAI_API_VERSION: "v1",
@@ -380,14 +384,23 @@ export async function createPiAdapter(id: string, keys?: UserApiKeys): Promise<P
   } = await piProtocol(target.api, target.catalog, target.id);
   const compatible = target.api === "openai-completions";
   const bedrockClaude = provider === "bedrock" && bedrockModelSupportsCachePoint(target.id);
-  const reasoning = target.reasoning ?? published?.reasoning ?? true;
+  // Pi uses a model ARN as a region override when constructing its AWS client.
+  // Use the resource name for model capabilities, then send the complete ARN
+  // in ConverseStream so requests still go to the region paired with the key.
+  const bedrockArn = provider === "bedrock" && target.id.startsWith("arn:") ? target.id : undefined;
+  // Azure catalog entries describe model capabilities. For a deployment name
+  // outside the catalog, use the same reasoning families as the Responses SDK.
+  const reasoning = target.reasoning ?? published?.reasoning ?? (
+    provider !== "azure" ||
+    /^(?:o\d+(?:-|$)|gpt-(?:[5-9]|\d{2,})(?!-chat)(?:[.-]|$))/.test(target.id)
+  );
   const model: Model<Protocol> = {
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 0,
     maxTokens: 4096,
     input: ["text"],
     ...published,
-    id: target.id,
+    id: bedrockArn?.split("/").at(-1) ?? target.id,
     name: published?.name || target.id,
     api: target.api,
     reasoning,
@@ -449,6 +462,8 @@ export async function createPiAdapter(id: string, keys?: UserApiKeys): Promise<P
         ...options,
         ...(provider !== "bedrock" && { fetch: options.fetch ?? baseFetch }),
         onPayload: (payload, targetModel) => {
+          if (bedrockArn && payload && typeof payload === "object" && "modelId" in payload)
+            payload.modelId = bedrockArn;
           if (options.maxTokens === undefined)
             omitDefaultOutputLimit(payload, target.api, bedrockClaude);
           return options.onPayload?.(payload, targetModel) ?? payload;

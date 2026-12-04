@@ -2,7 +2,6 @@ import type {
   AssistantMessage,
   Context,
   SimpleStreamOptions,
-  ToolCall,
 } from "@earendil-works/pi-ai" with { "resolution-mode": "import" };
 import { modelFetch } from "../modelFetch";
 import type { StreamCallbacks, StreamChatParams } from "../types";
@@ -35,10 +34,23 @@ export async function readPiStep(
   options: SimpleStreamOptions,
   callbacks?: StreamCallbacks,
   selectedTool?: string,
-  onTool?: (tool: ToolCall) => void,
 ): Promise<PiStepMessage> {
   const local = adapter.tolerateTextToolCalls ? new LocalModelOutput(callbacks) : undefined;
   const openReasoning = new Set<number>();
+  const sent = new Map<number, string>();
+  function emitText(text: string) {
+    if (local) local.feed(text);
+    else callbacks?.onContentDelta?.(text);
+  }
+  // Responses may supply the full block in output_item.done after zero or
+  // more deltas. Forward only a suffix we can append to the emitted prefix.
+  function finishBlock(index: number, content: string, emit?: (text: string) => void) {
+    const prefix = sent.get(index) ?? "";
+    sent.delete(index);
+    if (content.length > prefix.length && content.startsWith(prefix)) {
+      emit?.(content.slice(prefix.length));
+    }
+  }
   let refused = false;
   let promptBlocked = false;
 
@@ -46,6 +58,7 @@ export async function readPiStep(
     for (const _index of openReasoning) callbacks?.onReasoningBlockEnd?.();
     // Retain any streamed text and reported usage. A rejected turn cannot
     // request another tool step, including a locally repaired prose call.
+    if (local) message = local.finish(message, iteration, false);
     return {
       ...message,
       filtered: true,
@@ -69,6 +82,12 @@ export async function readPiStep(
                 (raw.type === "response.refusal.delta" || raw.type === "response.refusal.done")
               )
                 refused = true;
+              if ("type" in raw && raw.type === "response.output_item.done" && "item" in raw) {
+                const item = raw.item;
+                if (item && typeof item === "object" && "content" in item && Array.isArray(item.content)) {
+                  refused ||= item.content.some((part) => part?.type === "refusal");
+                }
+              }
               if (
                 (model.api === "google-generative-ai" || model.api === "google-vertex") &&
                 "promptFeedback" in raw
@@ -101,22 +120,31 @@ export async function readPiStep(
     params.abortSignal?.throwIfAborted();
     switch (event.type) {
       case "text_delta":
-        if (local) local.feed(event.delta);
-        else callbacks?.onContentDelta?.(event.delta);
+        sent.set(event.contentIndex, (sent.get(event.contentIndex) ?? "") + event.delta);
+        emitText(event.delta);
+        break;
+      case "text_end":
+        finishBlock(event.contentIndex, event.content, emitText);
         break;
       case "thinking_start":
         openReasoning.add(event.contentIndex);
         break;
       case "thinking_delta":
         openReasoning.add(event.contentIndex);
+        sent.set(event.contentIndex, (sent.get(event.contentIndex) ?? "") + event.delta);
         callbacks?.onReasoningDelta?.(event.delta);
         break;
-      case "thinking_end":
+      case "thinking_end": {
+        const block = event.partial.content[event.contentIndex];
+        const visible = block?.type === "thinking" && !block.redacted;
+        finishBlock(event.contentIndex, event.content, visible ? callbacks?.onReasoningDelta : undefined);
         if (openReasoning.delete(event.contentIndex)) callbacks?.onReasoningBlockEnd?.();
         break;
+      }
       case "toolcall_start": {
         const block = event.partial.content[event.contentIndex];
         if (
+          options.toolChoice !== "none" &&
           block?.type === "toolCall" &&
           block.name &&
           (!selectedTool || selectedTool === block.name)
@@ -125,9 +153,6 @@ export async function readPiStep(
         }
         break;
       }
-      case "toolcall_end":
-        if (!selectedTool || selectedTool === event.toolCall.name) onTool?.(event.toolCall);
-        break;
       case "done":
         if (
           FILTERED_REASONS.has(event.message.rawStopReason ?? "") ||
@@ -139,7 +164,12 @@ export async function readPiStep(
         if (event.reason === "deferred")
           throw new Error("Model unexpectedly deferred this request.");
         for (const _index of openReasoning) callbacks?.onReasoningBlockEnd?.();
-        return local ? local.finish(event.message, iteration) : event.message;
+        if (!local) return event.message;
+        return local.finish(
+          event.message,
+          iteration,
+          event.reason !== "length" && options.toolChoice !== "none" && Boolean(context.tools?.length),
+        );
       case "error": {
         if (promptBlocked || FILTERED_REASONS.has(event.error.rawStopReason ?? ""))
           return filtered(event.error);

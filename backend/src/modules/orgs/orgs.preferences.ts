@@ -188,10 +188,10 @@ export async function updateOrgPreferences(
         previous = orgPreferencesFromRow(before);
         const write: Record<string, unknown> = { ...parsed.update.columns };
         if (parsed.update.webSearch)
-            write.web_search = webSearchSettingsToStored({
-                ...previous.web_search,
-                ...parsed.update.webSearch,
-            });
+            write.web_search = webSearchSettingsToStored(
+                parsed.update.webSearch,
+                before.web_search,
+            );
         let query = db
             .from("organizations")
             .update({ ...write, updated_at: new Date().toISOString() })

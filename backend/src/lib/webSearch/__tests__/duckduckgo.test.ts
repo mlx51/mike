@@ -105,6 +105,30 @@ describe("keyless DuckDuckGo requests", () => {
         expect(results).toEqual([{ url: "https://court.test", title: "Act", snippet: "About." }]);
         expect(fetch).toHaveBeenCalledOnce();
     });
+    it("starts the saved fallback when the scraper's deadline expires in an active turn", async () => {
+        const { search, fetch } = harness();
+        const turn = new AbortController();
+        const deadline = new AbortController();
+        const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+        try {
+            vi.mocked(scrape).mockImplementationOnce(async (_term, _options, request) => {
+                deadline.abort(new DOMException("Search timed out", "TimeoutError"));
+                request.signal.throwIfAborted();
+                return results();
+            });
+            fetch.mockResolvedValue(Response.json({ results: [item] }));
+            await expect(search("Act", {
+                signal: turn.signal,
+                account: { ...account, fallback: { backend: "tavily", apiKey: "saved" } },
+            })).resolves.toHaveLength(1);
+            expect(timeout).toHaveBeenNthCalledWith(1, 15_000);
+            expect(fetch).toHaveBeenCalledOnce();
+            expect(fetch.mock.calls[0][1]?.signal?.aborted).toBe(false);
+            expect(turn.signal.aborted).toBe(false);
+        } finally {
+            timeout.mockRestore();
+        }
+    });
     it("cancels in-flight HTTP and skips the fallback when a turn stops", async () => {
         const { search, fetch } = harness();
         const controller = new AbortController();
@@ -117,5 +141,18 @@ describe("keyless DuckDuckGo requests", () => {
             signal: controller.signal, account: { ...account, fallback: { backend: "brave", apiKey: "saved" } },
         })).rejects.toMatchObject({ name: "AbortError" });
         expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it("does not reserve future device search slots for an already stopped turn", async () => {
+        const { search, sleep } = harness();
+        const signal = AbortSignal.abort();
+        const stopped = Array.from({ length: 8 }, () => search("stopped", { account, signal }));
+        for (const settled of await Promise.allSettled(stopped)) {
+            expect(settled).toMatchObject({ status: "rejected", reason: { name: "AbortError" } });
+        }
+        vi.mocked(scrape).mockResolvedValue(results());
+        await expect(search("next turn", { account })).resolves.toHaveLength(1);
+        expect(sleep).not.toHaveBeenCalled();
+        expect(scrape).toHaveBeenCalledTimes(1);
     });
 });

@@ -3,6 +3,16 @@ export const CLAUSE =
   "The supplier shall give the customer sixty days of written notice before termination.";
 export const DOCUMENT = "Sample services agreement\n1. Fees are payable monthly.\n2. " + CLAUSE;
 export const COURT = "https://supremecourt.uk";
+export function isCourtWebsite(href) {
+  try {
+    const url = new URL(href);
+    return ["http:", "https:"].includes(url.protocol) &&
+      ["supremecourt.uk", "www.supremecourt.uk"].includes(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
 export const SCENARIOS = [
   "short",
   "long",
@@ -109,7 +119,12 @@ export function quality(name, text, facts, turn) {
         text.includes(CLAUSE)
       );
     case "web search":
-      return facts.officialResult && /https?:\/\/(www\.)?supremecourt\.uk\b/i.test(text);
+      // Evaluate Markdown destinations and bare URLs as a reader would.
+      // The label of a link may itself look like a different URL.
+      return facts.officialResult && (
+        text.replace(/\[[^\]\n]*\]\(([^)\s]+)\)/g, " $1 ")
+          .match(/https?:\/\/[^\s<>()\[\]"`]+/gi) ?? []
+      ).some((href) => isCourtWebsite(href.replace(/[.,;:!?]+$/, "")));
     case "20 turns":
       return new RegExp(`^\\s*${turn}[.!]?\\s*$`).test(text);
     default:

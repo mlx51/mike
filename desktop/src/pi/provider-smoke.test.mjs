@@ -2,6 +2,7 @@
 // synthetic HTTP event streams. No provider credentials or packaged app needed.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { quality } from "../../e2e/compare/session.mjs";
 import { verifyProviderInWorkspace } from "../../e2e/pi-live-provider.mjs";
 
 const profile = { provider: "azure", model: "azure/demo", key: "fixture-key", settings: { endpoint: "demo" } };
@@ -58,4 +59,13 @@ describe("live provider smoke assertions against fixture streams", () => {
     const { page } = harness(t, { 3: [{ type: "error", message: "Service unavailable" }] });
     await assert.rejects(verifyProviderInWorkspace(page, profile), /bad-key error/);
   });
+});
+
+it("requires a court URL in both the retrieved sources and the answer", () => {
+  const passes = (text, officialResult = true) => quality("web search", text, { officialResult });
+  assert.ok(passes("[Official website](https://www.supremecourt.uk/cases)"));
+  assert.ok(passes("See https://supremecourt.uk."));
+  assert.equal(passes("See https://supremecourt.uk.example.org"), false);
+  assert.equal(passes("[https://supremecourt.uk](https://example.org)"), false);
+  assert.equal(passes("See https://supremecourt.uk", false), false);
 });

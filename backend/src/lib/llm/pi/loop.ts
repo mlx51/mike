@@ -45,22 +45,58 @@ function checkTool(tool: ToolCall, checks: ToolChecks): CheckedCall {
   };
 }
 
+/** The executor owns stopping its work. The turn must also stop waiting if
+ * the executor ignores its caller. Give a simultaneous tool failure precedence
+ * so a user-input pause or a concrete tool error retains its identity. */
+async function runBatch(
+  calls: NormalizedToolCall[],
+  run: NonNullable<StreamChatParams["runTools"]>,
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  const pending = run(calls);
+  if (!signal) return pending;
+  let rejectAbort!: (reason: unknown) => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    rejectAbort = reject;
+  });
+  const abort = () => queueMicrotask(() => rejectAbort(signal.reason));
+  if (signal.aborted) abort();
+  else signal.addEventListener("abort", abort, { once: true });
+  try {
+    return await Promise.race([pending, cancelled]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
 async function executeCalls(
   calls: ToolCall[],
   params: StreamChatParams,
-  checked: Map<string, CheckedCall>,
+  checks: ToolChecks,
 ): Promise<ToolResultMessage[]> {
   const valid: NormalizedToolCall[] = [];
   const byId = new Map<string, ToolResultMessage>();
   const run = params.runTools;
+  // Tool results and delegated runs are correlated by id. A provider can
+  // emit malformed framing; reject the whole ambiguous batch before starting it.
+  const ids = new Set<string>();
   for (const tool of calls) {
-    const item = checked.get(tool.id)!;
+    if (!tool.id || ids.has(tool.id)) {
+      throw new Error("The model returned an empty or duplicate tool-call id.");
+    }
+    ids.add(tool.id);
+  }
+  for (const tool of calls) {
+    params.abortSignal?.throwIfAborted();
+    const item = checkTool(tool, checks);
+    params.callbacks?.onToolCallStart?.(item.call);
     if (item.error) byId.set(tool.id, toolResult(tool, item.error, true));
     else valid.push(item.call);
   }
   if (run && valid.length) {
-    params.abortSignal?.throwIfAborted();
-    const results = new Map((await run(valid)).map((r) => [r.tool_use_id, r.content]));
+    const batch = await runBatch(valid, run, params.abortSignal);
+    const results = new Map(batch.map((r) => [r.tool_use_id, r.content]));
     for (const tool of calls) {
       if (byId.has(tool.id)) continue;
       const result = results.get(tool.id);
@@ -117,13 +153,6 @@ export async function runPiLoop(params: StreamChatParams, adapter: PiAdapter) {
   ) {
     const options = adapter.options(params);
     const iteration = step++;
-    const checked = new Map<string, CheckedCall>();
-    const accept = (tool: ToolCall) => {
-      if (checked.has(tool.id)) return;
-      const item = checkTool(tool, checks);
-      checked.set(tool.id, item);
-      params.callbacks?.onToolCallStart?.(item.call);
-    };
     try {
       const result = await readPiStep(
         adapter,
@@ -141,15 +170,14 @@ export async function runPiLoop(params: StreamChatParams, adapter: PiAdapter) {
         },
         visible,
         selectedTool,
-        accept,
       );
-      // Tolerant local models can yield calls that only exist after text recovery.
-      const calls = result.content.filter(
-        (part): part is ToolCall =>
-          part.type === "toolCall" && (!selectedTool || part.name === selectedTool),
-      );
-      for (const tool of calls) accept(tool);
-      return { result, calls, checked };
+      // onToolCallStart can immediately start a delegated run. Publish completed
+      // calls only after the provider has accepted the whole step.
+      const calls = !result.filtered && result.stopReason !== "length" && overrides.toolChoice !== "none"
+        ? result.content.filter((part): part is ToolCall =>
+            part.type === "toolCall" && (!selectedTool || part.name === selectedTool))
+        : [];
+      return { result, calls };
     } catch (error) {
       params.abortSignal?.throwIfAborted();
       throw toProviderStreamError(error, adapter);
@@ -159,7 +187,7 @@ export async function runPiLoop(params: StreamChatParams, adapter: PiAdapter) {
   try {
     while (step < max) {
       const forbid = params.finishWithoutToolsOnLastStep && step === max - 1;
-      const { result, calls, checked } = await request(
+      const { result, calls } = await request(
         context,
         forbid ? { toolChoice: "none" } : {},
         callbacks,
@@ -171,7 +199,7 @@ export async function runPiLoop(params: StreamChatParams, adapter: PiAdapter) {
           : result.stopReason;
       rawReason = result.rawStopReason;
       context.messages.push(result);
-      const results = forbid ? [] : await executeCalls(calls, params, checked);
+      const results = await executeCalls(calls, params, checks);
       usage(result, reason, callbacks);
       context.messages.push(...results);
       params.abortSignal?.throwIfAborted();
@@ -193,13 +221,13 @@ export async function runPiLoop(params: StreamChatParams, adapter: PiAdapter) {
       if (follow && checks.has(follow.tool)) {
         context.messages.push({ role: "user", content: follow.instruction, timestamp: Date.now() });
         try {
-          const { result, calls, checked } = await request(
+          const { result, calls } = await request(
             context,
             {},
             { onToolInputStart: callbacks.onToolInputStart },
             follow.tool,
           );
-          await executeCalls(calls, params, checked);
+          await executeCalls(calls, params, checks);
           usage(result, FOLLOW_UP_FINISH_REASON, callbacks);
           params.abortSignal?.throwIfAborted();
         } catch (error) {

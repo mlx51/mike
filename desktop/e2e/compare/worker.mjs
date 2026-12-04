@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { join } from "node:path";
-import { CLAUSE, COURT, DOCUMENT, SCENARIOS, codeAt, inputs, quality } from "./session.mjs";
+import { CLAUSE, COURT, DOCUMENT, SCENARIOS, codeAt, inputs, isCourtWebsite, quality } from "./session.mjs";
 
 const [backend, mode] = process.argv.slice(2);
 const requireBackend = createRequire(join(backend, "package.json"));
@@ -57,14 +57,6 @@ const { webSearchPlanFor, webSearchAccountFor } = requireBackend("./dist/lib/web
 
 process.send({ ready: true, httpReadyMs, preloadReadyMs, initialRss, model });
 
-function official(url) {
-  try {
-    return /^(www\.)?supremecourt\.uk$/.test(new URL(url).hostname);
-  } catch {
-    return false;
-  }
-}
-
 async function sample(name) {
   const messages = [];
   const conversationId = randomUUID();
@@ -118,9 +110,9 @@ async function sample(name) {
             lastStep = now;
           },
           onWebSearch(event) {
-            if (event.kind === "cited_source") facts.officialResult ||= official(event.source.url);
+            if (event.kind === "cited_source") facts.officialResult ||= isCourtWebsite(event.source.url);
             if (event.kind === "search_finished")
-              facts.officialResult ||= event.results.some((s) => official(s.url));
+              facts.officialResult ||= event.results.some((s) => isCourtWebsite(s.url));
           },
         },
         runTools: async (calls) =>
@@ -147,7 +139,7 @@ async function sample(name) {
                         account: webSearchAccountFor(plan, apiKeys),
                         signal: AbortSignal.timeout(30_000),
                       });
-                facts.officialResult ||= results.some((s) => official(s.url));
+                facts.officialResult ||= results.some((s) => isCourtWebsite(s.url));
                 value = results;
               } else throw new Error("Unexpected tool");
               return { tool_use_id: call.id, content: JSON.stringify(value) };
