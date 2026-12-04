@@ -118,7 +118,7 @@ export class TextToolMarkupFilter {
     for (
       let index = lower.lastIndexOf("<");
       index >= 0;
-      index = lower.lastIndexOf("<", index - 1)
+      index = index === 0 ? -1 : lower.lastIndexOf("<", index - 1)
     ) {
       const suffix = lower.slice(index);
       if (TEXT_TOOL_MARKERS.some((marker) => marker.startsWith(suffix))) {

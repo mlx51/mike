@@ -288,3 +288,12 @@ export type CommitteeModel = {
     chair: string;
     strategy?: "synthesize";
 };
+
+export type CompleteProviderParams = {
+  model: string;
+  systemPrompt?: string;
+  user: string;
+  maxTokens?: number;
+  abortSignal?: AbortSignal;
+  apiKeys?: UserApiKeys;
+};
