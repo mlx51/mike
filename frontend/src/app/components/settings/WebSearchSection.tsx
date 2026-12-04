@@ -308,7 +308,7 @@ function WebSearchCard({ store }: { store: WebSearchStore }) {
                 />
               )}
             </SettingsRow>
-            {settings?.enabled !== false &&
+            {settings?.enabled &&
               apiKeys &&
               families.map(({ family, label, options }) => (
                 <SettingsSelectRow
@@ -316,7 +316,7 @@ function WebSearchCard({ store }: { store: WebSearchStore }) {
                   id={`web-search-${family}`}
                   label={label}
                   options={options}
-                  value={settings?.[family] ?? null}
+                  value={settings[family]}
                   onChange={(next) =>
                     void save(family, next as WebSearchSettings[Family])
                   }

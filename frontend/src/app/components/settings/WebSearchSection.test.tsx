@@ -57,6 +57,21 @@ describe("WebSearchSection", () => {
     vi.mocked(getWebSearchSettings).mockResolvedValue(OFF);
   });
 
+  it("waits for enabled settings before showing family controls, including after Retry", async () => {
+    vi.mocked(getWebSearchSettings).mockRejectedValueOnce(new Error("Unavailable"));
+    render(<WebSearchSection />);
+
+    const family = () => screen.queryByRole("button", { name: "Claude models" });
+    expect(family()).toBeNull();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load");
+    expect(family()).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(family()).toBeNull();
+    await waitFor(() => expect(toggle()).toHaveAttribute("aria-checked", "false"));
+    expect(family()).toBeNull();
+  });
+
   it("offers a choice for each kind of model the user has set up", async () => {
     vi.mocked(updateWebSearchSettings).mockResolvedValue({ ...OFF, enabled: true });
     render(<WebSearchSection />);
