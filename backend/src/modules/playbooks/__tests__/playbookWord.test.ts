@@ -17,6 +17,22 @@ async function sampleDocx(): Promise<Buffer> {
 }
 
 describe("playbook Word extraction", () => {
+  it("retains text boxes, surrounding text and nested cells after empty paragraphs", async () => {
+    const zip = new JSZip();
+    const text = (value: string) => `<w:r><w:t>${value}</w:t></w:r>`;
+    const paragraph = (value: string) => `<w:p>${text(value)}</w:p>`;
+    const table = (...cells: string[]) => `<w:tbl><w:tr>${cells.map(cell => `<w:tc>${cell}</w:tc>`).join("")}</w:tr></w:tbl>`;
+    zip.file("word/document.xml", `<w:document><w:body>
+      <w:p>${text("Before")}<w:txbxContent>${paragraph("Box")}</w:txbxContent>${text("After")}</w:p>
+      <w:p/>${table(paragraph("Clause"), table(paragraph("Nested"), paragraph("Terms")) + paragraph("End"), paragraph("Last"))}
+    </w:body></w:document>`);
+    const structure = await extractPlaybookWordStructure(await zip.generateAsync({ type: "nodebuffer" }));
+    expect(structure.sources.map(({ id, text }) => [id, text])).toEqual([
+      ["P1", "Before\nBox\nAfter"], ["T1R1C1", "Clause"],
+      ["T1R1C2", "Nested\tTerms\nEnd"], ["T1R1C3", "Last"],
+    ]);
+  });
+
   it.each([
     ["&amp;lt; &amp;gt; &amp;quot; &amp;apos;", "&lt; &gt; &quot; &apos;"],
     ["&amp;#65; &amp;#x41; &#38;#x41;", "&#65; &#x41; &#x41;"],

@@ -73,6 +73,38 @@ describe("HighlightBubble", () => {
         expect(bubble).toBeVisible();
     });
 
+    it("measures the page's other lines once, and not while the highlight is scrolled away", async () => {
+        let top = 2000;
+        let measured = 0;
+        vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+            if (this.classList.contains("pdf-text-item")) measured += 1;
+            return this.getAttribute("role") === "group" ? new DOMRect(0, 0, 120, 36) : new DOMRect(0, 0, 600, 800);
+        });
+        vi.spyOn(HTMLElement.prototype, "getClientRects").mockImplementation(
+            () => [new DOMRect(40, top, 200, 20)] as unknown as DOMRectList,
+        );
+        const hostRef = createRef<HTMLDivElement>();
+        render(
+            <div ref={hostRef}>
+                <div className="pdf-text-layer">
+                    <span className="pdf-text-item">Title</span>
+                    <span className="pdf-text-item">
+                        <span className="pdf-text-highlight">quote</span>
+                    </span>
+                </div>
+                <HighlightBubble hostRef={hostRef} highlightKey="1" label="Citation 1" onClose={vi.fn()} />
+            </div>,
+        );
+        const frames = () => new Promise((resolve) => setTimeout(resolve, 100));
+        await frames();
+        expect(measured).toBe(0);
+        top = 300;
+        const bubble = screen.getByRole("group", { hidden: true });
+        await waitFor(() => expect(bubble).toBeVisible());
+        await frames();
+        expect(measured).toBe(2);
+    });
+
     it("docks at once when there is nothing to paint", async () => {
         renderBubble({ hasMark: false });
         await waitFor(() => expect(screen.getByRole("group")).toBeVisible());

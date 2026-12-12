@@ -53,6 +53,7 @@ import { setOperation, isReported, reportError } from "../../lib/observability/s
 import {
   persistWordDocumentEdits,
   WORD_EDIT_FORMATS,
+  wordOriginalLimit,
   type WordEditApplyMode,
 } from "../chat/chat.service";
 import {
@@ -165,10 +166,11 @@ function parseProposedWordEdit(
   if (!original.trim()) {
     return { ok: false, detail: "original_text is required" };
   }
-  if (original.length > 200) {
+  const limit = wordOriginalLimit(body.replacement_text, body.occurrence, body.formats);
+  if (original.length > limit) {
     return {
       ok: false,
-      detail: "original_text must be at most 200 characters",
+      detail: `original_text must be at most ${limit} characters`,
     };
   }
   const replacement =
@@ -701,6 +703,7 @@ wordChatRouter.post("/", requireAuth, asyncRoute(async (req, res) => {
     clientDocumentId: parsedDocumentId.value,
     activeDocumentName,
     documentContext: parsedDocumentContext.documentContext,
+    documentContextNotice: parsedDocumentContext.documentContextNotice,
     persistChat,
     clientToolsEnabled,
     requestedModel: parsedModel.value,
@@ -784,19 +787,12 @@ wordChatRouter.post("/", requireAuth, asyncRoute(async (req, res) => {
 
   const stream = attachAssistantTurnSse(res, run);
   const write = stream.write;
-  /**
-   * The adapter's writer, with one extra rule: a `client_tool_call` frame is
-   * replayed to a pane that attaches LATER only while the call is still
-   * pending. A pane closed mid-call reopens, is handed the call again, and
-   * answers the tool loop that has been waiting for it; a call that has been
-   * answered, timed out or cancelled is settled, and replaying it would apply
-   * the same edit twice. (Keep-alive comment lines are neither buffered nor
-   * numbered — see `streamRuns.write`.)
-   */
+  // Only the pane holding the pending call may execute the document change.
+  // A disconnect transfers it to another reader while the bridge is waiting.
   const writeClientToolFrame = (line: string): boolean => {
     const callId = clientToolCallIdOf(line);
     if (!callId) return write(line);
-    return run.write(line, { replay: () => isClientToolCallPending(callId) });
+    return run.write(line, { exclusive: true, replay: () => isClientToolCallPending(callId) });
   };
   const updateAssistantMessage = createReservedAssistantMessageUpdater({
     db,
@@ -846,6 +842,8 @@ wordChatRouter.post("/", requireAuth, asyncRoute(async (req, res) => {
         chatId,
         turnId: run.id,
         assistantMessageId,
+        // Standby panes receive the protocol but never the holder's call.
+        clientTools: clientToolsEnabled,
       })}\n\n`,
     );
     const { fullText, events, citations } = await runLLMStream({
@@ -877,11 +875,6 @@ wordChatRouter.post("/", requireAuth, asyncRoute(async (req, res) => {
               signal: stream.signal,
               nonce,
             }),
-            // The edit flow is built around retry round-trips (propose →
-            // fail → read_active_document → retry), each costing one
-            // iteration; the default budget of 10 can end the loop before
-            // the model gets to write its summary.
-            maxIterations: 16,
           }
         : {}),
       model: selectedModel,

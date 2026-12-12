@@ -8,7 +8,7 @@ import type { CompleteProviderParams, StreamChatParams, StreamChatResult } from 
 import { runStep } from "./events";
 import { loadPi } from "./load";
 import { messageText, userMessage } from "./messages";
-import { runPiTurn, tokenUsage } from "./loop";
+import { finishReason, runPiTurn, tokenUsage } from "./loop";
 import { resolvePiTarget } from "./targets";
 
 export { preloadPiModelLayer } from "./load";
@@ -33,7 +33,7 @@ export async function completePiText(params: CompleteProviderParams): Promise<st
       request: {
         reasoning,
         // See completionMaxOutputTokens: thinking is output too.
-        maxTokens: completionMaxOutputTokens(params.maxTokens, reasoning),
+        maxTokens: completionMaxOutputTokens(params.maxTokens === "chat" ? undefined : params.maxTokens, reasoning),
         toolsForbidden: false,
         oneShot: true,
       },
@@ -42,6 +42,7 @@ export async function completePiText(params: CompleteProviderParams): Promise<st
     });
     const usage = tokenUsage(message.usage);
     if (usage) params.onUsage?.(usage);
+    params.onFinishReason?.(finishReason(message));
     return messageText(message);
   } catch (error) {
     // The provider's own error, unconverted (callers classify it), with

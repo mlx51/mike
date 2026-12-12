@@ -148,6 +148,7 @@ describe("skill asset replication", () => {
         expect(store.get("skill-asset-skill-12345678-1")).toMatchObject({
             filename: "Precedent.docx",
             source_kind: "skill_asset",
+            untrusted_text: true,
         });
         expect(
             (result.toolResults[0] as { content: string }).content,

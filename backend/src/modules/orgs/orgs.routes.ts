@@ -15,6 +15,7 @@ import { requireAuth, requireMfaIfEnrolled } from "../../middleware/auth";
 import { asyncRoute, routerErrorHandler } from "../../middleware/asyncRoute";
 import { createServerSupabase } from "../../lib/supabase";
 import { sendOrgFailure } from "../../lib/orgFailure";
+import { sendApiKeySaveFailure } from "../../lib/httpError";
 import { isPersonalOrg } from "../../lib/personalOrgs";
 import { parsePaginationQuery } from "../../lib/pagination";
 import { sendServiceFailure } from "../../lib/serviceResult";
@@ -564,6 +565,8 @@ orgsRouter.put(
                     ? (req.body as { settings?: unknown }).settings
                     : undefined,
         });
+        if (!result.ok && result.kind === "save_failed")
+            return void sendApiKeySaveFailure(res, result.error);
         if (!result.ok) return sendOrgFailure(res, result);
         res.json(result.settings);
     }),

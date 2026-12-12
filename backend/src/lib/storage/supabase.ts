@@ -24,6 +24,7 @@
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import { Readable } from "node:stream";
+import { supabaseFetch } from "../supabaseFetch";
 import { createClient } from "@supabase/supabase-js";
 import type { StorageAdapter } from "./adapter";
 import { storageReadTimeoutMs } from "./timeouts";
@@ -96,6 +97,7 @@ export function createSupabaseStorageAdapter(): StorageAdapter {
   let cachedClient: ReturnType<typeof createClient> | undefined;
   function files() {
     cachedClient ??= createClient(baseUrl!, secretKey!, {
+      global: { fetch: supabaseFetch },
       auth: { persistSession: false, autoRefreshToken: false },
     });
     return cachedClient.storage.from(bucket);
@@ -132,6 +134,7 @@ export function createSupabaseStorageAdapter(): StorageAdapter {
     // Only a stream needs it stated, or it goes out chunked.
     const init: RequestInit & { duplex?: "half" } = {
       method: "POST",
+      signal: AbortSignal.timeout(5 * 60_000),
       headers: {
         ...authHeaders(),
         "content-type": contentType,

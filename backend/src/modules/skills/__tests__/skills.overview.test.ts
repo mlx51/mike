@@ -71,7 +71,7 @@ describe("buildSkillIdsOverviewRpcArgs", () => {
                 practice: "Litigation",
                 language: "English",
                 jurisdiction: "NSW",
-                pagination: { limit: 1000, offset: 2000 },
+                pagination: { limit: 1000, afterId: "last" },
             }),
         ).toEqual({
             p_user_id: "user-1",
@@ -83,7 +83,7 @@ describe("buildSkillIdsOverviewRpcArgs", () => {
             p_language: "English",
             p_jurisdiction: "NSW",
             p_limit: 1000,
-            p_offset: 2000,
+            p_after_id: "last",
         });
     });
 
@@ -92,7 +92,7 @@ describe("buildSkillIdsOverviewRpcArgs", () => {
             buildSkillIdsOverviewRpcArgs({
                 userId: "user-1",
                 userEmail: undefined,
-                pagination: { limit: 1000, offset: 0 },
+                pagination: { limit: 1000, afterId: null },
             }),
         ).toEqual({
             p_user_id: "user-1",
@@ -104,7 +104,7 @@ describe("buildSkillIdsOverviewRpcArgs", () => {
             p_language: null,
             p_jurisdiction: null,
             p_limit: 1000,
-            p_offset: 0,
+            p_after_id: null,
         });
     });
 });

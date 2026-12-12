@@ -19,6 +19,18 @@ export const AUDIT_EXPORT_LIMIT = 2000;
 // page keeps the offset well inside Postgres' integer range.
 const MAX_PAGE = 100_000;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+// Older clients and queued exports carry bare UTC dates. New clients
+// supply UTC instants for the beginning and end of their local day.
+function validAuditDate(value: string) {
+    if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}\.\d{3,6}Z)?$/.test(value)) return false;
+    const date = new Date(value);
+    return Number.isFinite(date.getTime()) && date.toISOString().startsWith(value.slice(0, 10));
+}
+
+function auditUpperBound(to: string) {
+    return DATE_RE.test(to) ? `${to}T23:59:59.999999Z` : to;
+}
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type AuditQuery = {
@@ -108,13 +120,10 @@ export function parseQuery(
     const to = str(raw.to);
     const requestedSortBy = str(raw.sort_by);
     const requestedSortDirection = str(raw.sort_dir);
-    // Date filters come from <input type="date"> and are compared as calendar
-    // days. Reject anything that isn't a bare YYYY-MM-DD — a value like
-    // "2026-07-30T12:00:00Z" would become "...ZT23:59:59.999Z" (F8) and 500.
-    if (from && !DATE_RE.test(from))
-        return { ok: false, error: "Invalid 'from' date; expected YYYY-MM-DD" };
-    if (to && !DATE_RE.test(to))
-        return { ok: false, error: "Invalid 'to' date; expected YYYY-MM-DD" };
+    if (from && !validAuditDate(from))
+        return { ok: false, error: "Invalid 'from' date" };
+    if (to && !validAuditDate(to))
+        return { ok: false, error: "Invalid 'to' date" };
     if (
         requestedSortBy &&
         !AUDIT_SORT_FIELDS.includes(requestedSortBy as AuditSortField)
@@ -363,7 +372,7 @@ export async function queryEvents(
         if (q.surface) next = next.eq("surface", q.surface);
         if (q.q) next = next.ilike("title", `%${escapeLikePattern(q.q)}%`);
         if (q.from) next = next.gte("created_at", q.from);
-        if (q.to) next = next.lte("created_at", `${q.to}T23:59:59.999Z`);
+        if (q.to) next = next.lte("created_at", auditUpperBound(q.to));
         return next.order(q.sortBy, {
             ascending: q.sortDirection === "asc",
             nullsFirst: false,
@@ -399,7 +408,7 @@ export async function queryEvents(
                             actor_user_id: q.actorUserId,
                             title_pattern: q.q ? `%${escapeLikePattern(q.q)}%` : undefined,
                             from: q.from,
-                            to: q.to ? `${q.to}T23:59:59.999Z` : undefined,
+                            to: q.to ? auditUpperBound(q.to) : undefined,
                             ...(eventIds ? { event_ids: eventIds } : {}),
                         },
                         p_sort_by: q.sortBy,

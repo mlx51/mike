@@ -2,7 +2,7 @@ import type { LanguageModelMiddleware } from "ai" with {
   "resolution-mode": "import",
 };
 import {
-  collapseTrademarkOwnerCalls,
+  type ToolDeclarations,
   parseTextToolCalls,
   TextToolMarkupFilter,
   ThinkTagFilter,
@@ -43,7 +43,7 @@ const TEXT_ID = "text-0";
 const REASONING_ID = "reasoning-0";
 
 function toToolCallParts(calls: NormalizedToolCall[]): StreamPart[] {
-  return collapseTrademarkOwnerCalls(calls).map(
+  return calls.map(
     (call) =>
       ({
         type: "tool-call",
@@ -60,9 +60,9 @@ function toToolCallParts(calls: NormalizedToolCall[]): StreamPart[] {
  * case; parse failures on text that *does* look like a tool call are
  * surfaced, because silently dropping one strands the request.
  */
-function toolCallsFromText(text: string): NormalizedToolCall[] | null {
+function toolCallsFromText(text: string, tools?: ToolDeclarations): NormalizedToolCall[] | null {
   try {
-    const calls = parseTextToolCalls(text, 0);
+    const calls = parseTextToolCalls(text, 0, tools);
     return calls.length ? calls : null;
   } catch (error) {
     throw error instanceof Error ? error : new Error(String(error));
@@ -82,7 +82,7 @@ function textFromContent(content: GenerateResult["content"]): {
   return { text, reasoning };
 }
 
-function replayAsStream(generated: GenerateResult): ReadableStream<StreamPart> {
+function replayAsStream(generated: GenerateResult, tools: ToolDeclarations): ReadableStream<StreamPart> {
   const { text, reasoning } = textFromContent(generated.content);
   const providerToolCalls = generated.content.filter(
     (part) => part.type === "tool-call",
@@ -120,7 +120,7 @@ function replayAsStream(generated: GenerateResult): ReadableStream<StreamPart> {
       let toolCalls: NormalizedToolCall[] | null = null;
       if (!providerToolCalls.length) {
         try {
-          toolCalls = toolCallsFromText(visibleRaw);
+          toolCalls = toolCallsFromText(visibleRaw, tools);
         } catch (error) {
           controller.enqueue({ type: "error", error } as StreamPart);
           controller.close();
@@ -294,13 +294,13 @@ export function localModelToleranceMiddleware(): LanguageModelMiddleware {
       // reliably from a partial stream.
       if (params.tools?.length) {
         const generated = await doGenerate();
-        return { stream: replayAsStream(generated) };
+        return { stream: replayAsStream(generated, params.tools) };
       }
       const { stream, ...rest } = await doStream();
       return { stream: stream.pipeThrough(tolerantTransform()), ...rest };
     },
 
-    async wrapGenerate({ doGenerate }) {
+    async wrapGenerate({ doGenerate, params }) {
       const generated = await doGenerate();
       const { text, reasoning } = textFromContent(generated.content);
       const hasProviderToolCall = generated.content.some(
@@ -314,7 +314,7 @@ export function localModelToleranceMiddleware(): LanguageModelMiddleware {
         reasoning + [...fed.reasoning, ...flushed.reasoning].join("");
       const visibleRaw = [...fed.content, ...flushed.content].join("");
 
-      const calls = hasProviderToolCall ? null : toolCallsFromText(visibleRaw);
+      const calls = hasProviderToolCall ? null : toolCallsFromText(visibleRaw, params.tools);
       const markup = new TextToolMarkupFilter();
       const visible = markup.feed(visibleRaw) + markup.flush();
 
@@ -334,7 +334,7 @@ export function localModelToleranceMiddleware(): LanguageModelMiddleware {
       for (const part of generated.content) {
         if (part.type === "tool-call") content.push(part);
       }
-      const recovered = calls ? collapseTrademarkOwnerCalls(calls) : [];
+      const recovered = calls ?? [];
       for (const call of recovered) {
         content.push({
           type: "tool-call",

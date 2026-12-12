@@ -346,6 +346,9 @@ export function tabularCitations(store: TabularCellStore): CitationKind {
           ref,
           col_index: col,
           row_index: row,
+          row_id: document.id,
+          column_index: column.index,
+          ...(cell.id && { cell_id: cell.id }),
           col_name: column.name,
           doc_name: document.filename,
           quote,
@@ -470,6 +473,9 @@ export function createCitationRecorder(kind: CitationKind) {
     }
 
     const { citations: verified, notFound } = await kind.verify([...built.values()]);
+    const corrected = verified
+      .filter((citation) => citation.verified && citation.quote !== built.get(citation.ref)?.quote)
+      .map((citation) => ({ ref: citation.ref, quote: echo(citation.quote as string) }));
     const removed: number[] = [];
     for (const ref of drop) {
       if (byRef.delete(ref) && !built.has(ref)) removed.push(ref);
@@ -483,6 +489,9 @@ export function createCitationRecorder(kind: CitationKind) {
       notes.push(
         "Some quotes were not found in their source. Call cite_sources again with the same ref and a quote copied exactly from the source, or drop the claim and remove its ref with drop_refs.",
       );
+    }
+    if (corrected.length) {
+      notes.push("Check your claims against corrected_quotes, which contains the source wording of quotes that differed.");
     }
     if (rejected.length) {
       notes.push("Rejected entries were not recorded; correct and resend them.");
@@ -501,6 +510,7 @@ export function createCitationRecorder(kind: CitationKind) {
       content: JSON.stringify({
         recorded_refs: refs,
         ...(notFound.length ? { quotes_not_found: notFound } : {}),
+        ...(corrected.length ? { corrected_quotes: corrected } : {}),
         ...(rejected.length ? { rejected } : {}),
         next: notes.join(" "),
       }),

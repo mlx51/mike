@@ -37,6 +37,7 @@ import {
   reportedUpstreamMessage,
   firstUploadResult,
   uploadFilesWithSessionCore,
+  type UploadSessionInput,
   type UploadOutcome,
   type UploadProgress,
 } from "@mike/client";
@@ -78,6 +79,7 @@ const devLog = (...args: Parameters<typeof console.log>): void => {
 export class MikeApiError extends Error {
   readonly status: number;
   readonly code: string | null;
+  readonly resource?: "file" | "storage";
   readonly requestId: string | null;
   readonly reportingOwner?: typeof BACKEND_REPORTING_OWNER;
 
@@ -85,6 +87,7 @@ export class MikeApiError extends Error {
     message: string;
     status: number;
     code?: string | null;
+    resource?: "file" | "storage";
     requestId?: string | null;
     reportingOwner?: typeof BACKEND_REPORTING_OWNER;
   }) {
@@ -92,12 +95,14 @@ export class MikeApiError extends Error {
     this.name = "MikeApiError";
     this.status = args.status;
     this.code = args.code ?? null;
+    this.resource = args.resource;
     this.requestId = args.requestId ?? null;
     this.reportingOwner = args.reportingOwner;
   }
 }
 
 export interface ParsedApiError {
+  resource?: "file" | "storage";
   reportingOwner?: typeof BACKEND_REPORTING_OWNER;
   message: string;
   code: string | null;
@@ -119,6 +124,7 @@ export function parseApiErrorBody(args: {
 }): ParsedApiError {
   const generic = `API error: ${args.status}`;
   let code: string | null = null;
+  let resource: "file" | "storage" | undefined;
   let requestId = args.requestId ?? null;
   let detail: string | null = null;
   let reportingOwner: typeof BACKEND_REPORTING_OWNER | undefined;
@@ -127,10 +133,12 @@ export function parseApiErrorBody(args: {
     const parsed = JSON.parse(args.body) as {
       reporting_owner?: unknown;
       detail?: unknown;
+      resource?: unknown;
       code?: unknown;
       request_id?: unknown;
       error?: { code?: unknown; message?: unknown; request_id?: unknown };
     };
+    if (parsed.resource === "file" || parsed.resource === "storage") resource = parsed.resource;
     reportingOwner = parsed.reporting_owner === BACKEND_REPORTING_OWNER ? BACKEND_REPORTING_OWNER : undefined;
     code =
       typeof parsed.error?.code === "string"
@@ -157,6 +165,7 @@ export function parseApiErrorBody(args: {
 
   return {
     ...(reportingOwner ? { reportingOwner } : {}),
+    ...(resource ? { resource } : {}),
     // 4xx detail is written for users by the backend. A 5xx body (a stack
     // trace, a proxy's HTML, a provider's complaint) never is: replace it,
     // with the fixed sentence for a code that has one (an outage to wait
@@ -178,7 +187,10 @@ let clientConfig: ResolvedMikeApiClientConfig = {
   fetchImpl: (...args: Parameters<typeof fetch>) => fetch(...args),
 };
 
+const serverHistoryWorkspaces = new Set<string | undefined>();
+
 export function configureMikeApiClient(config: MikeApiClientConfig): void {
+  serverHistoryWorkspaces.clear();
   clientConfig = {
     baseUrl: config.baseUrl ?? clientConfig.baseUrl,
     getAuthHeaders: config.getAuthHeaders ?? clientConfig.getAuthHeaders,
@@ -248,6 +260,7 @@ export async function responseError(
   const apiError = new MikeApiError({
     status: response.status,
     code: handled?.code ?? parsed.code,
+    resource: parsed.resource,
     requestId: parsed.requestId,
     message: handled?.message ?? parsed.message,
     reportingOwner: parsed.reportingOwner,
@@ -314,14 +327,14 @@ async function uploadSessionFiles<T>(args: {
     | "document_version_create"
     | "document_version_replace";
   destination: Record<string, unknown>;
-  files: File[];
+  files: File[] | UploadSessionInput[];
   onProgress?: (progress: UploadProgress<T>) => void;
   signal?: AbortSignal;
 }): Promise<UploadOutcome<T>[]> {
   return uploadFilesWithSessionCore<T>({
     purpose: args.purpose,
     destination: args.destination,
-    files: args.files.map((file) => ({ file })),
+    files: args.files.map((item) => "file" in item ? item : { file: item }),
     onProgress: args.onProgress,
     signal: args.signal,
     transport: {
@@ -355,12 +368,14 @@ export async function listOrgs(): Promise<Org[]> {
 }
 
 export async function listProjects(pagination?: {
+  search?: string;
   limit?: number;
   offset?: number;
   workspace?: RequestWorkspace;
 }): Promise<Project[]> {
   const params = new URLSearchParams({
-    view: "summary",
+    view: pagination?.search ? "directory-search" : "summary",
+    ...(pagination?.search ? { search: pagination.search } : {}),
     workspace: pagination?.workspace ?? PERSONAL_WORKSPACE,
   });
   if (pagination?.limit != null) {
@@ -420,7 +435,7 @@ export async function getApiKeyStatus(): Promise<ApiKeyStatus> {
 }
 
 export async function uploadStandaloneDocuments(
-  files: File[],
+  files: File[] | UploadSessionInput[],
   options?: UploadRequestOptions<Document> & { workspace?: RequestWorkspace },
 ): Promise<UploadOutcome<Document>[]> {
   // Filed in the workspace the pane is in, as a standalone web upload is.
@@ -444,9 +459,10 @@ interface LibraryCollection {
 
 export async function getLibrary(
   kind: LibraryKind,
-  pagination?: { limit?: number; offset?: number; workspace?: RequestWorkspace },
+  pagination?: { limit?: number; offset?: number; workspace?: RequestWorkspace; search?: string },
 ): Promise<LibraryCollection> {
   const params = new URLSearchParams({
+    ...(pagination?.search ? { view: "search", search: pagination.search } : {}),
     workspace: pagination?.workspace ?? PERSONAL_WORKSPACE,
   });
   if (pagination?.limit != null) {
@@ -538,6 +554,7 @@ export async function streamWordChat(payload: {
   const { signal, workspace, ...rest } = payload;
   const orgId = workspaceOrgId(workspace);
   const body = orgId ? { ...rest, org_id: orgId } : rest;
+  const serverHistory = body.storage === "cloud" && serverHistoryWorkspaces.has(orgId);
   const authHeaders = await getAuthHeaders();
   return sendRequest(apiUrl("/word-chat"), {
     method: "POST",
@@ -546,7 +563,13 @@ export async function streamWordChat(payload: {
       Accept: "text/event-stream",
       ...authHeaders,
     },
-    body: JSON.stringify({ ...body, time_zone: browserTimeZone() }),
+    body: JSON.stringify({
+      ...body,
+      messages: serverHistory ? body.messages.slice(-1) : body.messages,
+      server_prompt_history: serverHistory || undefined,
+      request_key: body.storage === "cloud" ? crypto.randomUUID?.() : undefined,
+      time_zone: browserTimeZone(),
+    }),
     signal,
   }, "word_chat.turn");
 }
@@ -853,6 +876,7 @@ export async function updateSkill(
       jurisdictions?: string[] | null;
     };
     skill_md?: string;
+    expected_prompt_revision?: string;
     columns_config?: { index: number; name: string; prompt: string }[];
   },
 ): Promise<Skill> {

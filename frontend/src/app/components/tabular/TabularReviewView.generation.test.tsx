@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { retryConfiguredModels, useConfiguredModels } from "@/app/hooks/useConfiguredModels";
 import {
     getTabularReview,
     getTabularReviewHistoryStatuses,
@@ -86,8 +87,12 @@ vi.mock("@/app/contexts/SidebarContext", () => ({
     useSidebar: () => ({ setSidebarOpen: vi.fn() }),
 }));
 vi.mock("@/app/hooks/useConfiguredModels", () => ({
-    useConfiguredModels: () => [],
+    useConfiguredModels: vi.fn(),
+    retryConfiguredModels: vi.fn(),
 }));
+beforeEach(() => {
+    vi.mocked(useConfiguredModels).mockReturnValue([]);
+});
 vi.mock("../assistant/ModelToggle", async (importOriginal) => ({
     ...(await importOriginal<typeof import("../assistant/ModelToggle")>()),
     ModelToggle: () => null,
@@ -241,6 +246,38 @@ describe("TabularReviewView server-owned generation", () => {
             await Sentry.close();
             clearToasts();
         }
+    });
+
+    it("retries a failed model catalog before running a review with a saved deployment model", async () => {
+        const model = "deployment-only";
+        mockDetail({ review: { model } });
+        vi.mocked(useConfiguredModels).mockReturnValue(null);
+        const { rerender } = render(<TRView reviewId="r1" />);
+        fireEvent.click(await screen.findByTitle("Run review"));
+        expect(screen.queryByText("API key required")).toBeNull();
+        expect(retryConfiguredModels).toHaveBeenCalledOnce();
+        expect(streamTabularGeneration).not.toHaveBeenCalled();
+
+        vi.mocked(useConfiguredModels).mockReturnValue([{
+            id: model, label: model, group: "Configured", source: "Configured", location: "local",
+        }]);
+        const stream = openStream();
+        vi.mocked(streamTabularGeneration).mockResolvedValueOnce(stream.response);
+        rerender(<TRView reviewId="r1" />);
+        fireEvent.click(screen.getByTitle("Run review"));
+        await screen.findByTitle("Stop generation");
+        expect(streamTabularGeneration).toHaveBeenCalledOnce();
+        stream.done();
+        await screen.findByTitle("Run review");
+    });
+
+    it("still reports a missing key when the configured catalog is genuinely empty", async () => {
+        mockDetail({ review: { model: "gpt-6.1-sol" } });
+        render(<TRView reviewId="r1" />);
+        fireEvent.click(await screen.findByTitle("Run review"));
+        expect(await screen.findByText("API key required")).toBeVisible();
+        expect(retryConfiguredModels).not.toHaveBeenCalled();
+        expect(streamTabularGeneration).not.toHaveBeenCalled();
     });
 
     it("uses the new review timestamp when running again after completion", async () => {
@@ -492,6 +529,19 @@ describe("TabularReviewView single-cell regeneration", () => {
         fireEvent.click(await screen.findByRole("button", { name: "Open first cell" }));
         return screen.findByRole("button", { name: "Regenerate cell" });
     }
+
+    it("keeps the current answer while retrying a failed model catalog for a cell rerun", async () => {
+        vi.mocked(useConfiguredModels).mockReturnValue(null);
+        vi.mocked(getTabularReview).mockResolvedValue({
+            review: review({ model: "deployment-only" }),
+            cells: [CELL], rows: [ROW], documents: [], active_generation: null,
+        });
+        fireEvent.click(await openCell());
+        expect(screen.queryByText("API key required")).toBeNull();
+        expect(retryConfiguredModels).toHaveBeenCalledOnce();
+        expect(regenerateTabularCell).not.toHaveBeenCalled();
+        expect(table.store?.get(ROW.id, 0)).toEqual(CELL);
+    });
 
     it("updates only that cell instead of republishing the grid", async () => {
         const regenerate = await openCell();

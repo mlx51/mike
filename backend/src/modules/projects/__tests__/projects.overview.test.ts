@@ -63,7 +63,7 @@ describe("buildProjectIdsOverviewRpcArgs", () => {
                 searchTerm: "merger",
                 practice: "Litigation",
                 ownerUserId: "user-2",
-                pagination: { limit: 1000, offset: 2000 },
+                pagination: { limit: 1000, afterId: "last" },
             }),
         ).toEqual({
             p_user_id: "user-1",
@@ -73,7 +73,7 @@ describe("buildProjectIdsOverviewRpcArgs", () => {
             p_practice: "Litigation",
             p_owner_user_id: "user-2",
             p_limit: 1000,
-            p_offset: 2000,
+            p_after_id: "last",
         });
     });
 
@@ -82,7 +82,7 @@ describe("buildProjectIdsOverviewRpcArgs", () => {
             buildProjectIdsOverviewRpcArgs({
                 userId: "user-1",
                 userEmail: undefined,
-                pagination: { limit: 1000, offset: 0 },
+                pagination: { limit: 1000, afterId: null },
             }),
         ).toEqual({
             p_user_id: "user-1",
@@ -92,7 +92,7 @@ describe("buildProjectIdsOverviewRpcArgs", () => {
             p_practice: null,
             p_owner_user_id: null,
             p_limit: 1000,
-            p_offset: 0,
+            p_after_id: null,
         });
     });
 });

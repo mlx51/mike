@@ -1,3 +1,5 @@
+/** Match the 100 MiB file limit enforced by the upload client. */
+export const MAX_READABLE_FILE_BYTES = 100 * 1024 * 1024;
 /** Limits are deliberately independent of parsers and queue transports. */
 export const EXTRACTION_MAX_BYTES = 150 * 1024 * 1024;
 export const EXTRACTION_MAX_TEXT_BYTES = 16 * 1024 * 1024;

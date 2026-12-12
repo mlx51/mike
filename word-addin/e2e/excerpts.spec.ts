@@ -9,6 +9,8 @@ import type { Page, Request } from "@playwright/test";
 
 const TOKEN = "excerpts-token";
 const ANSWER = "The notice period is thirty days.";
+// The marker distinguishes attached excerpts from typed Markdown quotes.
+const QUOTED_ANSWER = `<!-- mike:excerpt -->\n> ${ANSWER}`;
 
 test.beforeEach(async ({ addin }) => {
   addin.seedToken(TOKEN);
@@ -93,7 +95,7 @@ test("quotes a highlighted passage with a note and sends it on its own", async (
   const request = nextChatRequest(page);
   await page.getByRole("button", { name: "Send" }).click();
   expect(lastUserContent(await request)).toBe(
-    `> ${ANSWER}\nNote: Is that enforceable?`,
+    `${QUOTED_ANSWER}\nNote: Is that enforceable?`,
   );
 
   // The sent message shows the pill, not the raw quote.
@@ -147,6 +149,6 @@ test("adds a plain excerpt on Ask and sends it above the typed question", async 
   const request = nextChatRequest(page);
   await page.getByRole("button", { name: "Send" }).click();
   expect(lastUserContent(await request)).toBe(
-    `> ${ANSWER}\n\nIs that standard?`,
+    `${QUOTED_ANSWER}\n\nIs that standard?`,
   );
 });

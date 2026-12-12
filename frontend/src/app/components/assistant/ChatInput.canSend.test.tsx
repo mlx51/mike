@@ -2,6 +2,7 @@ import { createRef } from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { UploadBatchError, type UploadOutcome } from "@mike/client";
 import { useUserProfile } from "@/app/contexts/UserProfileContext";
 import {
     uploadProjectDocuments,
@@ -37,7 +38,6 @@ vi.mock("./ModelToggle", async (importOriginal) => ({
     ModelToggle: () => null,
 }));
 
-vi.mock("./UploadOverlay", () => ({ UploadOverlay: () => null }));
 vi.mock("../shared/FileTypeIcon", () => ({ FileTypeIcon: () => null }));
 vi.mock("../modals/AddDocumentsModal", () => ({
     AddDocumentsModal: vi.fn(() => null),
@@ -446,6 +446,47 @@ describe("ChatInput canSend gating", () => {
         await act(async () => finish[1]());
         expect(screen.queryByTitle("second.pdf · Uploading")).toBeNull();
     });
+
+    it.each(["success", "partial failure"])(
+        "keeps a removed attachment out of the message when a batch ends in %s",
+        async (ending) => {
+            let finish!: () => void;
+            const pending = new Promise<void>((resolve) => { finish = resolve; });
+            vi.mocked(uploadStandaloneDocuments).mockImplementationOnce(async (inputs, options) => {
+                const completed = inputs.map<UploadOutcome<Document>>(({ clientId, file }) => ({
+                    clientId: clientId!,
+                    filename: file.name,
+                    status: "completed",
+                    result: { id: clientId, filename: file.name } as Document,
+                    errorCode: null,
+                }));
+                options?.onProgress?.(completed[0]);
+                await pending;
+                if (ending === "partial failure") {
+                    throw new UploadBatchError("Session unavailable", [
+                        completed[0],
+                        { ...completed[1], status: "error", result: null, errorCode: "processing_failed" },
+                    ]);
+                }
+                return completed;
+            });
+            const user = userEvent.setup();
+            render(<ChatInput onSubmit={vi.fn()} onCancel={vi.fn()} isLoading={false} />);
+            await user.upload(screen.getByLabelText("Upload Documents"), [
+                new File(["a"], "removed.pdf", { type: "application/pdf" }),
+                new File(["b"], "later.pdf", { type: "application/pdf" }),
+            ]);
+            await user.click(await screen.findByRole("button", { name: "Remove removed.pdf" }));
+            expect(screen.getByTitle("later.pdf · Uploading")).toBeInTheDocument();
+            await act(async () => finish());
+            expect(screen.queryByTitle("removed.pdf")).toBeNull();
+            if (ending === "success") {
+                expect(screen.getByTitle("later.pdf")).toBeInTheDocument();
+            } else {
+                expect(screen.getByText(/later.pdf could not be uploaded/)).toBeInTheDocument();
+            }
+        },
+    );
 
     it("discards an upload that finishes after switching chats", async () => {
         let finishUpload!: (

@@ -1,3 +1,4 @@
+import { WebSearchQueryError } from "../../../../lib/webSearch";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { searchWeb, readWebPage, reportError } = vi.hoisted(() => ({
@@ -100,6 +101,13 @@ describe("runWebToolCall", () => {
     );
   });
 
+  it("lets the model retry an invalid query without blaming the search key", async () => {
+    searchWeb.mockRejectedValue(new WebSearchQueryError("Shorten the query."));
+    const { content } = await runWebToolCall(search("too long"), context());
+    expect(JSON.parse(content)).toMatchObject({ retryable: true, error: "Shorten the query." });
+    expect(reportError).not.toHaveBeenCalled();
+  });
+
   it("reports an unclassified search failure under web_search.failed with the cause", async () => {
     const cause = new Error("socket hang up");
     searchWeb.mockRejectedValue(cause);
@@ -145,6 +153,31 @@ describe("runWebToolCall", () => {
 
     expect(content).toContain("search limit");
     expect(searchWeb).toHaveBeenCalledTimes(150);
+  });
+
+  it("keeps balanced parentheses in pasted links and same-host Markdown links", async () => {
+    const url = "https://law.test/Consideration_(contract_law)";
+    const next = "https://law.test/a_(b)_c";
+    const ctx = context(`Summarise ${url}.`);
+    readWebPage.mockResolvedValueOnce({ url, title: "Act", text: `[Next](${next}).` });
+    readWebPage.mockResolvedValueOnce({ url: next, title: "Next", text: "Next page" });
+
+    await runWebToolCall(read(url), ctx);
+    await runWebToolCall(read(next), ctx);
+    await runWebToolCall(read(url.slice(0, -1)), ctx);
+
+    expect(readWebPage.mock.calls.map(([link]) => link)).toEqual([url, next]);
+  });
+
+  it("separates adjacent Markdown links at the first unmatched parenthesis", async () => {
+    const urls = ["https://law.test/a", "https://law.test/b_(c)"];
+    const ctx = context(`[one](${urls[0]})[two](${urls[1]})`);
+    for (const url of urls) {
+      readWebPage.mockResolvedValueOnce({ url, title: "Act", text: "Summary" });
+      await runWebToolCall(read(url), ctx);
+    }
+    await runWebToolCall(read(`${urls[0]})[two`), ctx);
+    expect(readWebPage.mock.calls.map(([link]) => link)).toEqual(urls);
   });
 
   it("refuses to read a URL that no search, page or user message supplied", async () => {

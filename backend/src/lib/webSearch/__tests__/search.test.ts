@@ -93,7 +93,8 @@ describe("Mike's web search", () => {
         ["tavily", 432, "rejected"],
         ["deepseek", 402, "rejected"],
     ] as const)("reports %s HTTP %s as %s", async (backend, status, code) => {
-        const { search } = harness([json({}, status)]);
+        const body = status === 422 ? { error: { code: "SUBSCRIPTION_TOKEN_INVALID" } } : {};
+        const { search } = harness([json(body, status)]);
 
         await expect(
             search("q", { account: { backend, apiKey: "key" } }),
@@ -121,4 +122,18 @@ describe("Mike's web search", () => {
         expect(sleep).toHaveBeenCalledOnce();
         expect(sleep).toHaveBeenCalledWith(1_100, signal);
     });
+});
+
+it.each([
+    ["brave", "word ".repeat(60)],
+    ["deepseek", "a".repeat(200)],
+] as const)("rejects overlong %s searches locally before dispatch", async (backend, query) => {
+    const { search, fetch } = harness([json({})]);
+    await expect(search(query, { account: { backend, apiKey: "key" } })).rejects.toThrow(/shorten/i);
+    expect(fetch).not.toHaveBeenCalled();
+});
+
+it("does not classify a Brave 422 query validation error as a refused key", async () => {
+    const { search } = harness([json({ error: { code: "VALIDATION" } }, 422)]);
+    await expect(search("search", brave)).rejects.toThrow(/query/i);
 });

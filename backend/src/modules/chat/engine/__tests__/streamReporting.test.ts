@@ -45,6 +45,27 @@ describe("terminal stream reporting ownership", () => {
       safe_to_display: true,
     });
   });
+  it("names a provider outage, rate limit or stall and marks it for Retry, not support", () => {
+    const gemini = { label: "Gemini", modelId: "gemini-3.1-pro-preview", keySource: "deployment" as const };
+    const retryExhausted = (status: number) => Object.assign(new Error("Failed after 3 attempts"), {
+      name: "AI_RetryError",
+      lastError: Object.assign(new Error(`Request failed (${status})`), {
+        name: "AI_APICallError", statusCode: status, responseBody: "PRIVATE_ The model is overloaded.",
+      }),
+    });
+    expect(assistantStreamErrorPayload(toProviderStreamError(retryExhausted(503), gemini))).toEqual({
+      message: "Gemini is overloaded or unavailable right now. Wait a moment and try again, or select another model.",
+      safe_to_display: true, code: "rate_limited",
+    });
+    expect(assistantStreamErrorPayload(toProviderStreamError(retryExhausted(429), gemini))).toEqual({
+      message: "Gemini rate limit or quota reached. Wait a moment and try again, or select another model.",
+      safe_to_display: true, code: "rate_limited",
+    });
+    expect(assistantStreamErrorPayload(toProviderStreamError(new Error("First chunk timeout of 120000ms exceeded"), gemini))).toEqual({
+      message: "Gemini stopped responding, so the request was ended. Please try again, or select another model.",
+      safe_to_display: true, code: "rate_limited",
+    });
+  });
   it("keeps correlation and ownership when the source handled the user refusal", () => {
     const original = new Error("private original");
     markErrorHandled(original);

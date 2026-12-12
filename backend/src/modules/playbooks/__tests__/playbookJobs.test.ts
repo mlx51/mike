@@ -22,7 +22,7 @@ vi.mock("../../../lib/storage", async (original) => ({
   ...storage,
 }));
 
-import { DbJobDeferredError, type DbJob } from "../../../lib/dbq/types";
+import { type DbJob } from "../../../lib/dbq/types";
 import { processClaimedJob } from "../../../lib/dbq/runner";
 import type { Db } from "../../../lib/supabase";
 import {
@@ -444,18 +444,13 @@ describe("the playbook.review job", () => {
     expect(audited("playbook.run")).toEqual([]);
   });
 
-  it("defers a re-claimed job while an earlier claim still heartbeats the run", async () => {
+  it("trusts a renewed job lease over a previous worker's future timestamp", async () => {
     const { db, tables } = database([book()]);
-    tables.playbook_runs.push(runRow());
-
-    await expect(
-      handlePlaybookReview(db, job("playbook.review", reviewPayload, 2)),
-    ).rejects.toBeInstanceOf(DbJobDeferredError);
-    expect(completeText).not.toHaveBeenCalled();
-
-    // Once the earlier claim falls silent, the re-claim runs the review.
-    Object.assign(tables.playbook_runs[0], { updated_at: silent() });
-    await handlePlaybookReview(db, job("playbook.review", reviewPayload, 2));
+    tables.playbook_runs.push(runRow({ updated_at: "2099-01-01T00:00:00Z" }));
+    const heartbeat = vi.fn();
+    await handlePlaybookReview(db, job("playbook.review", reviewPayload, 2), heartbeat);
+    expect(heartbeat).toHaveBeenCalledOnce();
+    expect(completeText).toHaveBeenCalledOnce();
     expect(tables.playbook_runs[0]).toMatchObject({ status: "completed" });
   });
 

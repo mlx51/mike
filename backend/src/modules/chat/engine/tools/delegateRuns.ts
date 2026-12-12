@@ -41,6 +41,8 @@ export type SubagentTranscript = {
     approval_ids?: string[];
     /** The documents a scoped run could use, by document id: labels change between turns. */
     documents?: string[];
+    /** Turn-local labels mentioned in the task, brief and tool calls, keyed to durable document IDs. */
+    document_labels?: Record<string, string>;
     effort: DelegationEffort;
     tier: DelegationModelTier;
     /** Kept by a continuation. */

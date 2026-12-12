@@ -1,6 +1,7 @@
 "use client";
 import { BACKEND_REPORTING_OWNER } from "@mike/client";
 
+import { HttpError, readHttpFailure } from "./httpFailure";
 import { streamChatTurn } from "@/app/lib/mikeApi";
 import { readSseFrames } from "@/app/lib/sse";
 import { reportGatewayLimit } from "@/app/lib/errorReporting";
@@ -68,51 +69,13 @@ export type TurnStreamHooks = {
   }) => void;
 };
 
-/**
- * The error for a chat request the server refused before streaming. It
- * carries the status so the failure can be classified (429, 5xx), plus the
- * backend's failure shape: `code` sharpens the classification, `request_id`
- * is what a support email is worth sending, and a 4xx `detail` is written
- * for the user. Without a usable detail the message stays the API client's
- * placeholder form, which `describeError` knows not to show a user. The body
- * is read once, and a body that is not JSON is simply dropped.
- */
+/** describeError recognises this placeholder when a refusal has no public detail. */
 export async function chatRequestError(response: Response): Promise<Error> {
-  const read = (value: unknown) =>
-    typeof value === "string" && value.trim() ? value.trim() : null;
-  let detail: string | null = null;
-  let code: string | null = null;
-  let reportingOwner: typeof BACKEND_REPORTING_OWNER | undefined;
-  let requestId = read(response.headers.get("x-request-id"));
-  // Only a JSON error body is read: anything else (an HTML proxy page, a
-  // stream that never ends) is released unread so the failure still
-  // surfaces promptly.
-  const isJson = /json/i.test(response.headers.get("content-type") ?? "");
-  try {
-    if (!isJson) throw new Error("not a JSON error body");
-    const body = (await response.json()) as Record<string, unknown>;
-    detail = read(body?.detail);
-    code = read(body?.code);
-    reportingOwner = body?.reporting_owner === BACKEND_REPORTING_OWNER ? BACKEND_REPORTING_OWNER : undefined;
-    requestId = read(body?.request_id) ?? requestId;
-  } catch {
-    try {
-      await response.body?.cancel();
-    } catch {
-      // The connection may already be gone; the status is what matters.
-    }
-  }
-  return Object.assign(
-    new Error(
-      response.status < 500 && detail ? detail : `API error: ${response.status}`,
-    ),
-    {
-      status: response.status,
-      ...(reportingOwner ? { reportingOwner } : {}),
-      ...(code ? { code } : {}),
-      ...(requestId ? { requestId } : {}),
-    },
-  );
+  const failure = await readHttpFailure(response, { stream: true });
+  return new HttpError({
+    ...failure,
+    message: failure.detail ?? `API error: ${failure.status}`,
+  });
 }
 
 function readableStreamError(value: unknown, safeToDisplay: boolean): string {
@@ -439,7 +402,9 @@ export async function consumeAssistantTurnStream(
     // this loop, exactly like a finished reply, so it is the only place the
     // cut-off can be seen at all.
     onIncomplete: () => {
-      if (!signal?.aborted) reportGatewayLimit("stream-incomplete");
+      if (signal?.aborted) return;
+      reportGatewayLimit("stream-incomplete");
+      throw new Error("Assistant stream incomplete");
     },
   })) {
     const data = frame as Record<string, unknown>;
@@ -1164,6 +1129,7 @@ export async function consumeAssistantTurnStream(
                     ? (data.version_number as number)
                     : event.version_number,
                 isStreaming: false,
+                ...(data.error ? { interrupted: true } : {}),
               };
             },
           );
@@ -1332,6 +1298,7 @@ export async function consumeAssistantTurnStream(
                     ? (data.version_number as number)
                     : event.version_number,
                 isStreaming: false,
+                ...(data.error ? { interrupted: true } : {}),
                 total_matches:
                   typeof data.total_matches === "number"
                     ? (data.total_matches as number)
@@ -1557,39 +1524,44 @@ export async function readAssistantTurn(args: {
   cursor: TurnCursor;
   signal?: AbortSignal;
   hooks?: TurnStreamHooks;
-  /** Reconnect attempts after the first response (default 2). */
+  /** Consecutive reconnect attempts without progress (default 2). */
   retries?: number;
 }): Promise<void> {
   const { turn, sink, cursor, signal, hooks } = args;
   const retries = args.retries ?? 2;
   let response = await args.open();
   if (!response.ok) throw await chatRequestError(response);
-  for (let attempt = 0; ; attempt += 1) {
+  let attempts = 0;
+  while (true) {
+    const before = cursor.lastSeq;
     try {
       await consumeAssistantTurnStream(response, { turn, sink, cursor, signal, hooks });
       return;
     } catch (error) {
-      if (
-        signal?.aborted ||
-        !cursor.chatId ||
-        !cursor.turnId ||
-        attempt >= retries
-      ) {
-        throw error;
+      if (cursor.lastSeq > before) attempts = 0;
+      if (!cursor.chatId || !cursor.turnId) throw error;
+
+      // Retry the GET, never the original POST. A transient failure opening
+      // the resume stream spends the same budget as an empty stream.
+      while (true) {
+        if (signal?.aborted || attempts >= retries) throw error;
+        attempts++;
+        await new Promise((resolve) => setTimeout(resolve, 400 * attempts));
+        if (signal?.aborted) throw error;
+        try {
+          response = await streamChatTurn({
+            chatId: cursor.chatId,
+            turnId: cursor.turnId,
+            from: cursor.lastSeq + 1,
+            signal,
+          });
+        } catch {
+          continue;
+        }
+        if (response.ok) break;
+        await response.body?.cancel().catch(() => {});
+        if (response.status < 500) throw error;
       }
-      await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
-      if (signal?.aborted) throw error;
-      const resumed = await streamChatTurn({
-        chatId: cursor.chatId,
-        turnId: cursor.turnId,
-        from: cursor.lastSeq + 1,
-        signal,
-      });
-      if (!resumed.ok) {
-        await resumed.body?.cancel().catch(() => {});
-        throw error;
-      }
-      response = resumed;
     }
   }
 }

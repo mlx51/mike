@@ -216,6 +216,8 @@ export const CODE_KINDS: Readonly<Record<string, UserErrorKind>> = {
     // Ours, not theirs
     internal_error: "server",
     upstream_unavailable: "unavailable",
+    api_keys_unavailable: "server",
+    provider_catalog_unavailable: "unavailable",
     // The gateway's API_BASE_URL is unset or unusable; waiting changes nothing.
     gateway_misconfigured: "server",
 };

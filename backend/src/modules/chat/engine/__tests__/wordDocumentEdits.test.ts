@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { projectWordDocumentEditEvents } from "../wordDocumentEdits";
+import wordEditCases from "../../../../../../packages/contracts/fixtures/word-edit-rows.json";
+import { persistWordDocumentEdits, projectWordDocumentEditEvents } from "../wordDocumentEdits";
 
 describe("projectWordDocumentEditEvents", () => {
   it("keeps prose and edit references in exact source order", () => {
@@ -196,5 +197,34 @@ describe("projectWordDocumentEditEvents with tool-proposed edits", () => {
     ]);
     expect(result.edits).toEqual([]);
     expect(result.parts).toEqual([]);
+  });
+});
+
+describe("legacy Word edit recovery", () => {
+  const edit = { type: "edit_data", kind: "edit", deleted_text: "Definitions", inserted_text: "New terms" };
+
+  it.each(wordEditCases)("persists the streamed ordinals for $name", ({ text, edits, warning }) => {
+    const result = projectWordDocumentEditEvents([{ type: "content", text }]);
+    expect(result.edits.map(row => [row.blockIndex, row.originalText])).toEqual(edits);
+    expect(result.parts.some(part => part.text?.includes("could not be read"))).toBe(warning);
+  });
+
+  it("retains repeated passages and skips only the unreadable row across arrays", () => {
+    const heading = { type: "edit_data", kind: "edit", deleted_text: "Definitions", formats: ["heading1"] };
+    const broken = '{"deleted_text":"the "Company""}';
+    const text = `<EDITS>[${JSON.stringify(heading)}, ${broken}, ${JSON.stringify(edit)}]</EDITS>More.<EDITS>[${JSON.stringify(edit)}]</EDITS>`;
+    const projected = projectWordDocumentEditEvents([{ type: "content", text }]);
+    expect(projected.edits.map(row => row.blockIndex)).toEqual([0, 2, 3]);
+    expect(projected.parts.some(part => part.text?.includes("could not be read"))).toBe(true);
+  });
+
+  it("persists the warning when no edit can be recovered", async () => {
+    const result = await persistWordDocumentEdits({
+      db: {} as Parameters<typeof persistWordDocumentEdits>[0]["db"],
+      messageId: "msg",
+      applyMode: "approval",
+      events: [{ type: "content", text: "Before<EDITS>[broken]</EDITS>After" }],
+    });
+    expect(result.events.map(event => event.text)).toEqual(["Before", expect.stringContaining("could not be read"), "After"]);
   });
 });

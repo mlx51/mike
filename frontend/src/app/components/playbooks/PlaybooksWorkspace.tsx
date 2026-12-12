@@ -347,9 +347,8 @@ function PlaybooksWorkspace() {
         .includes(search.trim().toLowerCase())
     );
   });
-  // A replacement import rewrites the whole playbook when it finishes, and
-  // so does every autosave: whichever lands last wins. Hold the playbook
-  // read-only while one compiles. This follows the imports list, not the
+  // A replacement import rewrites the whole playbook. Hold it read-only
+  // while one compiles to avoid a conflict. This follows the imports list, not the
   // dialog, so it holds after the dialog closes and after a reload.
   const replacingIds = new Set(
     imports.flatMap((attempt) =>
@@ -378,7 +377,10 @@ function PlaybooksWorkspace() {
   ) {
     if (!selected || !canEdit) return;
     setContent(next);
-    autosave.schedule({ id: selected.id, content: next, access });
+    autosave.schedule({
+      id: selected.id, content: next,
+      access: { ...access, expectedUpdatedAt: selected.updatedAt },
+    });
   }
 
   /**
@@ -665,6 +667,7 @@ function PlaybooksWorkspace() {
       // Only an owner changes who can open it.
       access: {
         visibility: target.canManageAccess ? visibility : target.visibility,
+        expectedUpdatedAt: target.updatedAt,
       },
     });
     return autosave.flush();
@@ -984,6 +987,9 @@ function PlaybooksWorkspace() {
             reviewMode,
             reviewScope,
           });
+          // Starting a run supersedes the previous History selection, even
+          // after switching away from Runs and opening the tab again.
+          setFocusRunId(null);
           setRun(result);
           // History shows it running while it runs on the server.
           notifyPlaybookRunsChanged();

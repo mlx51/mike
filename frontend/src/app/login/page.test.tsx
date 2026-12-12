@@ -75,6 +75,7 @@ vi.mock("@/app/hooks/useSignInOptions", () => ({
 
 describe("LoginPage", () => {
     beforeEach(() => {
+        window.history.replaceState(null, "", "/login");
         signInOptions.current = {
             options: { google: true, sso: true, setupRequired: false, signup: true },
             loaded: true,
@@ -96,6 +97,30 @@ describe("LoginPage", () => {
         completeUserOnboarding
             .mockReset()
             .mockResolvedValue({ onboardingComplete: true });
+    });
+
+    it("returns a password login to the chat that requested authentication", async () => {
+        const next = "/projects/p1/assistant/chat/c1?tab=files";
+        window.history.replaceState(null, "", "/login?next=" + encodeURIComponent(next));
+        login.mockResolvedValue({ user: { id: "user-1" } });
+        const user = userEvent.setup();
+        render(<LoginPage />);
+        await user.type(screen.getByRole("textbox", { name: "Email" }), "a@example.com");
+        await user.type(screen.getByLabelText("Password"), "password");
+        await user.click(screen.getByRole("button", { name: "Log in" }));
+        expect(push).toHaveBeenCalledWith(next);
+    });
+
+    it("preserves the chat when continuing with Google or SSO", async () => {
+        const next = "/projects/p1/assistant/chat/c1?tab=files";
+        window.history.replaceState(null, "", "/login?next=" + encodeURIComponent(next));
+        const user = userEvent.setup();
+        render(<LoginPage />);
+        await user.click(screen.getByRole("button", { name: "Continue with SSO" }));
+        expect.soft(push).toHaveBeenCalledWith("/login/sso?next=" + encodeURIComponent(next));
+        startGoogleOAuth.mockResolvedValue({ url: "https://accounts.example.test" });
+        await user.click(screen.getByRole("button", { name: "Continue with Google" }));
+        expect(startGoogleOAuth).toHaveBeenCalledWith(next);
     });
 
     it("allows an existing account to submit a password shorter than the new minimum", async () => {

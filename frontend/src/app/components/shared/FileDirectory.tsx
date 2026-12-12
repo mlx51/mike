@@ -1,5 +1,6 @@
 "use client";
 
+import { reportFault } from "@/app/lib/userFacingError";
 import { indexFolderDirectory } from "./folderDirectoryIndex";
 import {
   type ReactNode,
@@ -16,7 +17,7 @@ import { FileTypeIcon } from "./FileTypeIcon";
 import { ProjectSvgIcon, SubfolderSvgIcon } from "./FolderSvgIcon";
 import { SearchBar } from "@/app/components/ui/search-bar";
 import { SelectionCheckbox as DirectorySelectionCheckbox } from "@/app/components/ui/selection-checkbox";
-import { TabPillButtonUI } from "@mike/ui";
+import { TabPillButtonUI, TextButtonUI } from "@mike/ui";
 import { SkeletonLine, watchJoinedSelectedRows } from "./TablePrimitive";
 import { TableLoadMoreRow } from "./TableLoadMoreRow";
 import { useDirectoryData, type DirectoryTab } from "./useDirectoryData";
@@ -226,88 +227,59 @@ function WorkspaceFileDirectory({
   // Searching looks in the same workspace the tabs list.
   const workspace = useDocumentWorkspace();
 
-  useEffect(() => {
+  const [searchError, setSearchError] = useState(false);
+  const searchController = useRef<AbortController | null>(null);
+
+  const searchPage = useCallback(async (offset: number) => {
     const term = debouncedSearch.trim();
-    if (!showTabs || !term) {
+    searchController.current?.abort();
+    const controller = new AbortController();
+    searchController.current = controller;
+    const { signal } = controller;
+    setSearchError(false);
+    if (!offset) {
       setSearchDocuments(null);
       setSearchProjects(null);
-      setSearchLoading(false);
       setSearchHasMore(false);
+    }
+    if (!showTabs || !term) {
+      setSearchLoading(false);
       return;
     }
-    const controller = new AbortController();
     setSearchLoading(true);
-    setSearchDocuments(null);
-    setSearchProjects(null);
-    const request =
-      selectedTab === "projects"
-        ? searchProjectDirectory({
-            search: term,
-            limit: DIRECTORY_SEARCH_PAGE_SIZE + 1,
-            workspace,
-            signal: controller.signal,
-          }).then((rows) => {
-            setSearchProjects(rows.slice(0, DIRECTORY_SEARCH_PAGE_SIZE));
-            setSearchHasMore(rows.length > DIRECTORY_SEARCH_PAGE_SIZE);
-          })
-        : searchLibraryDocuments(
-          { kind: selectedTab, workspace },
-          {
-            search: term,
-            limit: DIRECTORY_SEARCH_PAGE_SIZE + 1,
-            signal: controller.signal,
-          }).then((result) => {
-            setSearchDocuments(result.documents.slice(0, DIRECTORY_SEARCH_PAGE_SIZE));
-            setSearchHasMore(result.documents.length > DIRECTORY_SEARCH_PAGE_SIZE || result.documentsHasMore);
-          });
-    void request
-      .catch((error) => {
-        if (controller.signal.aborted) return;
-        console.error("[file-directory] search failed", error);
-        setSearchDocuments([]);
-        setSearchProjects([]);
-        setSearchHasMore(false);
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setSearchLoading(false);
-      });
-    return () => controller.abort();
-  }, [debouncedSearch, selectedTab, showTabs, workspace]);
-
-  async function loadMoreSearchResults() {
-    const term = debouncedSearch.trim();
-    if (!term || searchLoading || !searchHasMore) return;
-    setSearchLoading(true);
+    const query = { search: term, limit: DIRECTORY_SEARCH_PAGE_SIZE + 1, offset, signal };
     try {
       if (selectedTab === "projects") {
-        const offset = searchProjects?.length ?? 0;
-        const rows = await searchProjectDirectory({
-          search: term,
-          limit: DIRECTORY_SEARCH_PAGE_SIZE + 1,
-          offset,
-          workspace,
-        });
+        const rows = await searchProjectDirectory({ ...query, workspace });
+        if (signal.aborted) return;
         const page = rows.slice(0, DIRECTORY_SEARCH_PAGE_SIZE);
-        setSearchProjects((current) =>
-          mergeDirectoryRows(current ?? [], page),
-        );
+        setSearchProjects(current => offset ? mergeDirectoryRows(current ?? [], page) : page);
         setSearchHasMore(rows.length > DIRECTORY_SEARCH_PAGE_SIZE);
       } else {
-        const offset = searchDocuments?.length ?? 0;
-        const result = await searchLibraryDocuments(
-          { kind: selectedTab, workspace },
-          {
-          search: term,
-          limit: DIRECTORY_SEARCH_PAGE_SIZE,
-          offset,
-        });
-        setSearchDocuments((current) =>
-          mergeDirectoryRows(current ?? [], result.documents),
-        );
-        setSearchHasMore(result.documentsHasMore);
+        const result = await searchLibraryDocuments({ kind: selectedTab, workspace }, query);
+        if (signal.aborted) return;
+        const page = result.documents.slice(0, DIRECTORY_SEARCH_PAGE_SIZE);
+        setSearchDocuments(current => offset ? mergeDirectoryRows(current ?? [], page) : page);
+        setSearchHasMore(result.documentsHasMore || result.documents.length > DIRECTORY_SEARCH_PAGE_SIZE);
       }
+    } catch (error) {
+      if (signal.aborted) return;
+      reportFault(error, { operation: "documents.search" });
+      setSearchError(true);
+      setSearchHasMore(false);
     } finally {
-      setSearchLoading(false);
+      if (!signal.aborted) setSearchLoading(false);
+    }
+  }, [debouncedSearch, selectedTab, showTabs, workspace]);
+
+  useEffect(() => {
+    void searchPage(0);
+    return () => searchController.current?.abort();
+  }, [searchPage]);
+
+  function loadMoreSearchResults() {
+    if (!searchLoading && (searchHasMore || searchError)) {
+      void searchPage(searchProjects?.length ?? searchDocuments?.length ?? 0);
     }
   }
 
@@ -398,7 +370,7 @@ function WorkspaceFileDirectory({
         : localDirectoryProjects;
     const activeTab = showTabs ? selectedTab : "files";
     const activeLoading = showTabs
-    ? !!loadingTabs[activeTab] || (q.length > 0 && searchLoading)
+    ? !!loadingTabs[activeTab] || (q.length > 0 && searchLoading && !searchProjects && !searchDocuments)
         : externalLoading;
     const hasVisibleFiles =
     visibleStandaloneDocs.length > 0 || visibleUploadingFilenames.length > 0;
@@ -939,7 +911,13 @@ function WorkspaceFileDirectory({
                     tabs={availableTabs}
                 />
             )}
-            {activeTabHasNoResults ? (
+            {searchError && (
+                <div role="alert" className="flex items-center justify-center gap-2 py-2 text-sm text-gray-500">
+                    Search failed.
+                    <TextButtonUI onClick={loadMoreSearchResults}>Retry</TextButtonUI>
+                </div>
+            )}
+            {searchError && !searchProjects && !searchDocuments ? null : activeTabHasNoResults ? (
                 <div className="min-h-0 flex-1 overflow-y-auto">
                     <p className="text-center text-sm text-gray-400 py-8">
                         No matches found
@@ -956,9 +934,9 @@ function WorkspaceFileDirectory({
                     >
                     {activeTab === "files" && (
                         <>
-                            {visibleUploadingFilenames.map((filename) => (
+                            {visibleUploadingFilenames.map((filename, index) => (
                                 <div
-                                    key={`uploading-${filename}`}
+                                    key={`uploading-${index}-${filename}`}
                                     className={`w-full ${DIRECTORY_GRID_CLASS} py-2 pl-2 pr-2 text-xs text-left`}
                                 >
                                     <Loader2 className="h-2.5 w-2.5 shrink-0 justify-self-center animate-spin text-gray-400" />

@@ -168,9 +168,10 @@ describe("parseWordEditsInput", () => {
     });
   });
 
-  it("rejects an original longer than the canonical edit row allows", () => {
-    // 200 is the storage limit (PUT /messages/:id/edits/:blockIndex); an edit
-    // Word could apply but the row could never hold would lose its card.
+  it("allows longer originals only for a single paragraph deletion", () => {
+    const deletion = { original: "x".repeat(350), replacement: "" };
+    expect(parseWordEditsInput({ edits: [deletion] }).ok).toBe(true);
+    expect(parseWordEditsInput({ edits: [{ ...deletion, occurrence: "all" }] }).ok).toBe(false);
     const parsed = parseWordEditsInput({
       edits: [{ original: "x".repeat(201), replacement: "y" }],
     });

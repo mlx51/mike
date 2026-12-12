@@ -276,11 +276,13 @@ export function ChatView({
     const handleLocateCitation = useCallback((text: string) => {
         void selectDocumentText(text).then((status) => {
             // Clicking a citation and having nothing move is indistinguishable
-            // from a frozen pane, so both failure modes say which one it was.
+            // from a frozen pane, so explain why navigation stopped.
             if (status === "selected") return;
             notifyError(
                 new UserVisibleError(
-                    status === "not-found"
+                    status === "ambiguous"
+                        ? "That passage appears in multiple places. Use Word’s search to check each match."
+                        : status === "not-found"
                         ? "Mike couldn't find that passage in this document. It may have changed since the answer was written."
                         : "Word couldn't scroll to that passage. Try finding it with Word's search.",
                     { kind: status === "not-found" ? "not_found" : "unknown" },
@@ -770,8 +772,23 @@ export function ChatView({
                                 </div>
                             );
                         }
+                        const question = messages[index - 1];
+                        const model = chatModel ?? lastSelectedModel;
+                        const reasoning = chatReasoningLevel ?? lastSelectedReasoningLevel;
                         return (
                             <AssistantMessage
+                                onRetryInterrupted={
+                                    message.canRetry && index === messages.length - 1 &&
+                                    !isResponseLoading && question?.role === "user" && model && reasoning
+                                        ? () => void handleChat({
+                                            content: question.content,
+                                            files: question.files,
+                                            skill: question.skill,
+                                            playbook: question.playbook,
+                                            model, reasoning,
+                                        })
+                                        : undefined
+                                }
                                 key={`assistant-${messages[index - 1]?.id ?? index}`}
                                 message={message}
                                 isStreaming={

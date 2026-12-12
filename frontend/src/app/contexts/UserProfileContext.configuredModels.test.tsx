@@ -1,3 +1,7 @@
+import { inspectApiRequestInit } from "@/__tests__/inspectApiRequestInit";
+
+inspectApiRequestInit();
+
 import { render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -75,7 +79,7 @@ describe("configured model catalog on a signed-in page mount", () => {
         expect(
             reportNetworkFailure.mock.calls.filter(([, request]) =>
                 (request as { url: string }).url.startsWith(
-                    "/api/models/configured",
+                    new URL("/api/models/configured", document.baseURI).href,
                 ),
             ),
         ).toHaveLength(1);

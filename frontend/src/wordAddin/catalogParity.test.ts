@@ -211,13 +211,18 @@ describe("router parity with the backend", () => {
         expect([...declaration[1]!.matchAll(/"([^"]+)"/g)].map((match) => match[1]!)).toEqual([...ROUTER_SLUGS]);
     });
 
-    it("agrees on reasoning levels for ids that state their protocol", () => {
+    it("agrees on reasoning levels for direct, routed and protocol-qualified ids", () => {
         for (const id of [
+            "gpt-6.2-sol",
+            "openrouter/openai/gpt-6.2-sol",
+            "vercel/openai/gpt-6.2",
             "azure-foundry/anthropic:claude-opus-5-5",
             "vertex/anthropic:claude-opus-5-5@20260101",
+            "openrouter/anthropic/claude-fable-5.1",
+            "vercel/anthropic/claude-opus-5.5",
             "vertex/openai:mistral-large-2411",
         ]) {
-            expect(reasoningLevelsForModel(id)).toEqual(backendReasoningLevels(id));
+            expect.soft(reasoningLevelsForModel(id), id).toEqual(backendReasoningLevels(id));
         }
     });
 });

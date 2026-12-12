@@ -1,30 +1,27 @@
 import { describe, expect, it } from "vitest";
-import { preprocessCitations } from "./citationUtils";
+import { citationMarkers } from "./citationUtils";
 
-const cited = (...refs: number[]) => refs.map((ref) => ({ ref }));
-
-describe("preprocessCitations", () => {
-    it("turns each cited marker into a citation token", () => {
-        const targets: { ref: number }[] = [];
-        expect(preprocessCitations("A [1]. B [1, 2].", cited(1, 2), targets)).toBe(
-            "A `§0§`​. B `§1§`​`§2§`​.",
-        );
-        expect(targets.map((target) => target.ref)).toEqual([1, 1, 2]);
+describe("citationMarkers", () => {
+    it("turns each cited marker into a citation in order", () => {
+        const result = citationMarkers("A [1]. B [1, 2].", new Set([1, 2]));
+        expect(result.flatMap((part) => part.type === "element" ? [part.properties.dataCitationRef] : [])).toEqual([1, 1, 2]);
     });
 
-    it("leaves a group with no cited ref as written", () => {
-        const targets: { ref: number }[] = [];
-        expect(preprocessCitations("As held at [45] and [12, 13].", cited(1), targets)).toBe(
-            "As held at [45] and [12, 13].",
-        );
-        expect(targets).toEqual([]);
+    it.each([
+        "As held at [45] and [12, 13].",
+        "Lord Reed held at [3] that the duty applies",
+        "See paragraphs [2] and [3]",
+    ])("leaves paragraph references untouched in %s", (text) => {
+        expect(citationMarkers(text, new Set([1, 2, 3]))).toEqual([{ type: "text", value: text }]);
     });
 
     it("keeps an uncited ref of a partly cited group as text in its place", () => {
-        const targets: { ref: number }[] = [];
-        expect(preprocessCitations("See [45, 1, 46].", cited(1), targets)).toBe(
-            "See [45]`§0§`​[46].",
-        );
-        expect(targets.map((target) => target.ref)).toEqual([1]);
+        expect(citationMarkers("See [45, 1, 46].", new Set([1]))).toEqual([
+            { type: "text", value: "See " },
+            { type: "text", value: "[45]" },
+            expect.objectContaining({ type: "element", properties: { dataCitationRef: 1 } }),
+            { type: "text", value: "[46]" },
+            { type: "text", value: "." },
+        ]);
     });
 });

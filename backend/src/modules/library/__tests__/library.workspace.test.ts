@@ -146,6 +146,26 @@ describe("listing the library", () => {
     ).resolves.toMatchObject({ ok: false, status: 404 });
   });
 
+  it("advances by immutable id after a capped page, keeping the filter", async () => {
+    const rpc = vi.fn()
+      .mockResolvedValueOnce({ data: [{ id: "a" }, { id: "b" }] })
+      .mockResolvedValueOnce({ data: [{ id: "d" }] })
+      .mockResolvedValueOnce({ data: [] });
+    const result = await getLibraryDocumentIds({ rpc } as never, "u1", "file", "memo", "pdf", ORG);
+    expect(result).toMatchObject({ ok: true, data: ["a", "b", "d"] });
+    expect(rpc.mock.calls.map(([, args]) => args.p_after_id)).toEqual([null, "b", "d"]);
+    for (const [, args] of rpc.mock.calls) {
+      expect(args).toMatchObject({ p_workspace: ORG, p_search_term: "memo", p_file_type: "pdf" });
+      expect(args).not.toHaveProperty("p_offset");
+    }
+  });
+
+  it("fails rather than treating a runaway scan as a complete selection", async () => {
+    const rpc = vi.fn().mockResolvedValue({ data: [{ id: "repeated" }] });
+    await expect(getLibraryDocumentIds({ rpc } as never, "u1", "file", null, null))
+      .resolves.toMatchObject({ ok: false });
+  });
+
   it("narrows the search, the facets and the id list in the database", async () => {
     const { db, rpcCalls } = seed();
     const sort = { key: "updated", direction: "desc" as const };
@@ -155,7 +175,7 @@ describe("listing the library", () => {
     expect(rpcCalls.map(({ name, args }) => [name, args.p_workspace])).toEqual([
       ["search_library_documents", ORG],
       ["get_library_filter_options", ORG],
-      ["get_library_document_ids", ORG],
+      ["get_library_document_ids_after", ORG],
     ]);
 
     // With no workspace named the argument is left out altogether, so the
@@ -293,4 +313,16 @@ describe("the library routes", () => {
     expect(guards.length).toBeGreaterThanOrEqual(12);
     expect(guards.filter((guard) => guard !== "requireLibraryAuth")).toEqual([]);
   });
+});
+
+it("does not silently stop at 50,000 library IDs", async () => {
+  const rpc = async (_: string, args: { p_after_id: string | null; p_limit: number }) => {
+    const start = args.p_after_id === null ? 0 : Number(args.p_after_id) + 1;
+    return {
+      data: Array.from({ length: Math.min(50001 - start, args.p_limit) }, (_, i) => ({ id: String(start + i) })),
+      error: null,
+    };
+  };
+  const result = await getLibraryDocumentIds({ rpc } as never, "user", "file", null, null);
+  expect(result.ok && result.data.length).toBe(50001);
 });

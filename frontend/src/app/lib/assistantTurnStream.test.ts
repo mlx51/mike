@@ -53,17 +53,26 @@ describe("consumeAssistantTurnStream", () => {
   it("reports a stream that ends without [DONE], and not one that finishes or is stopped", async () => {
     const consume = async (chunks: string[], signal?: AbortSignal) => {
       const turn = begin();
-      await consumeAssistantTurnStream(sseResponse(chunks), {
-        turn, sink: createTurnEventSink(turn, []), cursor: createTurnCursor("chat-a"), signal,
-      });
-      turn.finish();
+      try {
+        await consumeAssistantTurnStream(sseResponse(chunks), {
+          turn, sink: createTurnEventSink(turn, []), cursor: createTurnCursor("chat-a"), signal,
+        });
+      } finally {
+        turn.finish();
+      }
     };
 
-    await consume([frame(1, { type: "content_delta", text: "Half an ans" })]);
+    await expect(consume([frame(1, { type: "content_delta", text: "Half an ans" })])).rejects.toThrow("incomplete");
     expect(reportGatewayLimitMock).toHaveBeenCalledExactlyOnceWith("stream-incomplete");
 
     reportGatewayLimitMock.mockClear();
     await consume([frame(1, { type: "content_delta", text: "Done." }), "data: [DONE]\n\n"]);
+
+    // Stop while the stream reader is awaiting the final empty read.
+    const controller = new AbortController();
+    const pending = consume([], controller.signal);
+    controller.abort();
+    await pending;
     expect(reportGatewayLimitMock).not.toHaveBeenCalled();
   });
 
@@ -87,6 +96,7 @@ describe("consumeAssistantTurnStream", () => {
     await consumeAssistantTurnStream(sseResponse([
       frame(1, { type: "tool_call_start", name: "cite_sources" }),
       frame(2, { type: "citations_recorded_start" }),
+      "data: [DONE]\n\n",
     ]), { turn, sink: createTurnEventSink(turn, []), cursor: createTurnCursor("chat-a") });
     expect(turn.turn.assistant.events).toEqual([
       { type: "citations_recorded", refs: [], sources: [], quotes_not_found: 0, rejected: 0, isStreaming: true },
@@ -247,24 +257,45 @@ describe("readAssistantTurn", () => {
     turn.finish();
   });
 
-  // The pairing the API gateway relies on: only a failed read resumes. A body
-  // that ends cleanly is taken as the end of the turn, which is why the
-  // gateway errors (never closes) an event stream whose backend went away.
-  it("treats a clean end of the body as the end of the turn and does not resume", async () => {
+  it("resumes a clean cutoff and resets the retry budget after progress", async () => {
+    vi.useFakeTimers();
     const turn = begin();
-    const sink = createTurnEventSink(turn, []);
-    await readAssistantTurn({
-      open: async () =>
-        sseResponse([
-          frame(1, { type: "chat_id", chatId: "chat-a", turnId: "turn-1" }),
-          frame(2, { type: "content_delta", text: "Hello" }),
-        ]),
-      turn,
-      sink,
-      cursor: createTurnCursor("chat-a"),
+    const delta = (id: number) => frame(id, { type: "content_delta", text: String(id) });
+    streamChatTurnMock
+      .mockResolvedValueOnce(sseResponse([delta(3)]))
+      .mockResolvedValueOnce(sseResponse([delta(4)]))
+      .mockResolvedValueOnce(sseResponse([delta(5), "data: [DONE]\n\n"]));
+    const read = readAssistantTurn({
+      open: async () => sseResponse([
+        frame(1, { type: "chat_id", chatId: "chat-a", turnId: "turn-1" }), delta(2),
+      ]),
+      turn, sink: createTurnEventSink(turn, []), cursor: createTurnCursor("chat-a"),
+      retries: 1,
     });
-    expect(streamChatTurnMock).not.toHaveBeenCalled();
-    expect(text(turn.turn.assistant)).toBe("Hello");
+    await vi.advanceTimersByTimeAsync(5000);
+    await read;
+    expect(streamChatTurnMock.mock.calls.map(([args]) => args.from)).toEqual([3, 4, 5]);
+    expect(text(turn.turn.assistant)).toBe("2345");
+    turn.finish();
+  });
+
+  it.each(["offline", "gateway"])("retries a failed resume request at the same sequence number (%s)", async (failure) => {
+    vi.useFakeTimers();
+    const turn = begin();
+    streamChatTurnMock.mockReset();
+    if (failure === "offline") streamChatTurnMock.mockRejectedValueOnce(new Error("offline"));
+    else streamChatTurnMock.mockResolvedValueOnce(sseResponse([], { status: 502 }));
+    streamChatTurnMock.mockResolvedValueOnce(sseResponse(["data: [DONE]\n\n"]));
+    const read = readAssistantTurn({
+      open: async () => sseResponse([
+        frame(1, { type: "chat_id", chatId: "chat-a", turnId: "turn-1" }),
+      ], { fail: true }),
+      turn, sink: createTurnEventSink(turn, []), cursor: createTurnCursor("chat-a"),
+    });
+    const outcome = read.catch((error: Error) => error.message);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await outcome).toBeUndefined();
+    expect(streamChatTurnMock.mock.calls.map(([args]) => args.from)).toEqual([2, 2]);
     turn.finish();
   });
 
@@ -319,7 +350,7 @@ describe("readAssistantTurn", () => {
 
     // Every reconnect drops too: give up after the budget.
     streamChatTurnMock.mockImplementation(async () =>
-      sseResponse([frame(2, { type: "content_delta", text: "y" })], { fail: true }),
+      sseResponse([], { fail: true }),
     );
     const exhausted = readAssistantTurn({
       open: async () =>
@@ -1299,6 +1330,15 @@ describe("CourtListener frames", () => {
 });
 
 describe("document frames", () => {
+  it.each(["doc_read", "doc_find"])("does not show failed %s as a completed read or zero matches", async type => {
+    const file = { filename: "brief.pdf", query: "indemnity" };
+    const events = await eventsOf([
+      { type: `${type}_start`, ...file },
+      { type, ...file, error: "Could not read document." },
+    ]);
+    expect(events?.[0]).toMatchObject({ type, isStreaming: false, interrupted: true });
+  });
+
   it("fills in the version a read resolved to", async () => {
     expect(
       await eventsOf([

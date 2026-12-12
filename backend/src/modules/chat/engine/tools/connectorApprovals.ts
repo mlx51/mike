@@ -48,6 +48,7 @@ import { TOOL_ERROR_MESSAGE } from "../types";
 
 /** Tool output replayed to the model after an approved call, per call. */
 export const MAX_APPROVAL_RESULT_CHARS = 4_000;
+const TRUNCATION_MARKER = "\n[result truncated]";
 
 /** All writable connectors share the same assistant approval flow. */
 export async function planConnectorToolCall(
@@ -65,7 +66,7 @@ export async function planConnectorToolCall(
 }
 
 export const APPROVAL_UNAVAILABLE_MESSAGE =
-  'This connector asks for permission before write actions, and approvals are only available in the Mike assistant. Tell the user to run this from the Mike assistant, or to turn off "Ask for permission for write actions" for this connector in Settings → Connectors.';
+  "This action needs permission. Approvals are only available in the Mike assistant. Tell the user to run this from the Mike assistant.";
 
 function isApprovalItem(
   item: AskInputsEvent["items"][number],
@@ -162,7 +163,10 @@ export async function runApprovedConnectorActions(args: {
       ...event,
       ...(event.error ? { error: TOOL_ERROR_MESSAGE } : {}),
       approval_id: item.id,
-      result: stored.slice(0, MAX_APPROVAL_RESULT_CHARS),
+      result: stored.length <= MAX_APPROVAL_RESULT_CHARS
+        ? stored
+        : stored.slice(0, MAX_APPROVAL_RESULT_CHARS - TRUNCATION_MARKER.length)
+            .replace(/[\uD800-\uDBFF]$/, "") + TRUNCATION_MARKER,
     });
   }
   if (events.length) {

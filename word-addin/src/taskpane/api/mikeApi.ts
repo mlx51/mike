@@ -153,6 +153,8 @@ export async function getOllamaModels(): Promise<OllamaModelOption[]> {
 }
 
 interface WordChatServerMessage {
+  status?: string;
+  can_retry?: boolean;
   id: string;
   role: "user" | "assistant";
   content: string | unknown[] | null;
@@ -305,6 +307,7 @@ export async function getCloudWordChat(
       return {
         id: message.id,
         role: "assistant",
+        ...(message.status === "interrupted" && { interrupted: true, canRetry: message.can_retry === true }),
         content: assistantContentFromEvents(events),
         events,
         edits: edits.length > 0 ? edits : undefined,

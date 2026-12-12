@@ -113,3 +113,9 @@ test('unparseable activity timestamps keep data conservatively', () => {
   c.State.FinishedAt = 'invalid';
   assert.deepEqual(plan({ cs: [c] }).remove, []);
 });
+
+test('a project name alone cannot authorize removal when the checkout is gone', () => {
+  const p = plan({ kind: 'orphan', age: 0 });
+  assert.deepEqual(p.containers, []);
+  assert.deepEqual(p.remove, []);
+});

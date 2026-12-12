@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { googleLimitError } from "./googleDriveHttp";
 import { convert } from "html-to-text";
 import {
   GoogleWorkspaceError,
@@ -21,7 +22,9 @@ const eventId = { ...calendarId, event_id: id };
 const address = z
   .string()
   .max(254)
-  .regex(/^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/);
+  // Allow international addresses, but keep header separators and extra
+  // recipients out of each mailbox.
+  .regex(/^[\p{L}\p{N}\p{M}.!#$%&'*+/=?^_\x60{|}~-]+@[\p{L}\p{N}\p{M}.-]+\.[\p{L}\p{N}\p{M}-]{2,}$/u);
 const mail = {
   to: z.array(address).min(1).max(25),
   cc: z.array(address).max(25).optional(),
@@ -239,6 +242,8 @@ export async function googleJson(
     },
   });
   if (!response.ok) {
+    const limit = await googleLimitError(response);
+    if (limit) throw new GoogleApiError(limit.message, response.status);
     const message =
       response.status === 412
         ? "The Google item changed since it was read. Read it again and retry."
@@ -277,7 +282,7 @@ function text(value: unknown): string {
 function list(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }
-export function readableMessage(value: unknown, limit = 60_000) {
+export async function readableMessage(value: unknown, token: string, limit = 60_000) {
   const msg = asRecord(value);
   const payload = asRecord(msg.payload);
   const headers = list(payload.headers)
@@ -293,14 +298,20 @@ export function readableMessage(value: unknown, limit = 60_000) {
   let html = "";
   let nodes = 0;
   let incomplete = false;
-  function visit(part: Record<string, unknown>, depth = 0) {
+  async function visit(part: Record<string, unknown>, depth = 0) {
     if (depth > 20 || ++nodes > 200) {
       incomplete = true;
       return;
     }
     const body = asRecord(part.body);
     const mime = text(part.mimeType);
-    if (part.filename || body.attachmentId) {
+    const isText = mime === "text/plain" || mime === "text/html";
+    const partHeaders = list(part.headers).map(asRecord);
+    const disposition = partHeaders.find(
+      (h) => text(h.name).toLowerCase() === "content-disposition",
+    );
+    if (part.filename || /^attachment\b/i.test(text(disposition?.value)) ||
+        (body.attachmentId && !isText)) {
       attachments.push({
         filename: text(part.filename),
         mimeType: mime,
@@ -308,11 +319,27 @@ export function readableMessage(value: unknown, limit = 60_000) {
       });
       return;
     }
-    if (typeof body.data === "string") {
-      const bytes = Buffer.from(body.data, "base64url");
-      const contentType = list(part.headers)
-        .map(asRecord)
-        .find((h) => text(h.name).toLowerCase() === "content-type");
+    let data = body.data;
+    if (isText && body.attachmentId && !data) {
+      // Gmail stores large message bodies separately. Only load unnamed
+      // text parts. A named attachment must never become message text.
+      if (mime === "text/html" && plain) return;
+      if (!msg.id || plain.length >= limit || (mime === "text/html" && html.length >= limit)) {
+        incomplete = true;
+        return;
+      }
+      const attachment = await googleJson(
+        "gmail", token,
+        `/messages/${segment(msg.id)}/attachments/${segment(body.attachmentId)}`,
+      );
+      data = attachment.data;
+      if (typeof data !== "string") incomplete = true;
+    }
+    if (typeof data === "string") {
+      const bytes = Buffer.from(data, "base64url");
+      const contentType = partHeaders.find(
+        (h) => text(h.name).toLowerCase() === "content-type",
+      );
       const charset =
         text(contentType?.value).match(/charset=["']?([^;"'\s]+)/i)?.[1] ??
         "utf-8";
@@ -326,9 +353,9 @@ export function readableMessage(value: unknown, limit = 60_000) {
       if (mime === "text/plain") plain += decoded + "\n";
       else if (mime === "text/html") html += decoded + "\n";
     }
-    list(part.parts).forEach((p) => visit(asRecord(p), depth + 1));
+    for (const child of list(part.parts)) await visit(asRecord(child), depth + 1);
   }
-  visit(payload);
+  await visit(payload);
   const content =
     plain ||
     convert(html, {
@@ -381,6 +408,7 @@ export async function readWorkspaceTool(
         `/messages/${segment(args.message_id)}`,
         { format: "full" },
       ),
+      token,
     );
   if (name === "gmail_read_draft") {
     const draft = await googleJson(
@@ -389,7 +417,7 @@ export async function readWorkspaceTool(
       `/drafts/${segment(args.draft_id)}`,
       { format: "full" },
     );
-    return { id: draft.id, message: readableMessage(draft.message) };
+    return { id: draft.id, message: await readableMessage(draft.message, token) };
   }
   if (name === "gmail_read_thread") {
     const thread = await googleJson(
@@ -399,9 +427,13 @@ export async function readWorkspaceTool(
       { format: "full" },
     );
     const messages = list(thread.messages);
+    const readable = [];
+    for (const message of messages.slice(0, 20)) {
+      readable.push(await readableMessage(message, token, 3000));
+    }
     return {
       id: thread.id,
-      messages: messages.slice(0, 20).map((m) => readableMessage(m, 3000)),
+      messages: readable,
       truncated: messages.length > 20,
     };
   }
@@ -502,7 +534,7 @@ export async function prepareWorkspaceAction(
       `/drafts/${segment(args.draft_id)}`,
       { format: "full" },
     );
-    const message = readableMessage(draft.message);
+    const message = await readableMessage(draft.message, token);
     if (name === "gmail_save_draft" && message.attachments.length)
       throw new GoogleWorkspaceError(
         "Editing drafts with attachments is not supported. Edit this draft in Gmail.",

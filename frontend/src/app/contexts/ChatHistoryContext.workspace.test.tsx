@@ -1,3 +1,4 @@
+import { useLayoutEffect } from "react";
 /**
  * The sidebar history follows the active workspace. A switch re-reads the
  * first page, and the previous workspace's chats must neither linger on
@@ -5,7 +6,6 @@
  */
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { useEffect } from "react";
 
 const listChats = vi.fn();
 const createChat = vi.fn();
@@ -52,15 +52,13 @@ const chat = (id: string, title: string) => ({
     is_owner: true,
 });
 
-let saveChat: ReturnType<typeof useChatHistoryContext>["saveChat"];
 let latest: ReturnType<typeof useChatHistoryContext>;
-let loadMoreChats: ReturnType<typeof useChatHistoryContext>["loadMoreChats"];
 function Probe() {
     const context = useChatHistoryContext();
-    useEffect(() => {
-        saveChat = context.saveChat;
+    // Publish the callbacks in the same commit as the displayed rows. A
+    // passive effect can still hold the loading render when findByText resolves.
+    useLayoutEffect(() => {
         latest = context;
-        loadMoreChats = context.loadMoreChats;
     });
     const { chats } = context;
     return (
@@ -79,7 +77,8 @@ const tree = () => (
 );
 
 beforeEach(() => {
-    vi.clearAllMocks();
+    // Discard queued one-shot responses as well as call history between tests.
+    vi.resetAllMocks();
     workspace.current = "personal";
     auth.user = STABLE_USER;
 });
@@ -97,7 +96,7 @@ describe("starting a chat", () => {
         await screen.findByText("empty");
 
         await act(async () => {
-            await saveChat();
+            await latest.saveChat();
         });
         expect(createChat).toHaveBeenCalledWith({ org_id: "org-1" });
     });
@@ -107,7 +106,7 @@ describe("starting a chat", () => {
         await screen.findByText("empty");
 
         await act(async () => {
-            await saveChat();
+            await latest.saveChat();
         });
         expect(createChat).toHaveBeenCalledWith(undefined);
     });
@@ -118,7 +117,7 @@ describe("starting a chat", () => {
         await screen.findByText("empty");
 
         await act(async () => {
-            await saveChat("proj-1");
+            await latest.saveChat("proj-1");
         });
         expect(createChat).toHaveBeenCalledWith({ project_id: "proj-1" });
     });
@@ -189,7 +188,7 @@ describe("ChatHistoryProvider and the active workspace", () => {
         createChat.mockReturnValueOnce(new Promise(done => { resolve = done; }));
         const { rerender } = render(tree());
         await screen.findByText("personal");
-        const pending = saveChat();
+        const pending = latest.saveChat();
         workspace.current = "org-1";
         rerender(tree());
         await screen.findByText("org-1");
@@ -203,7 +202,7 @@ describe("ChatHistoryProvider and the active workspace", () => {
         createChat.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
         const { rerender } = render(tree());
         await screen.findByText("personal");
-        const pending = saveChat();
+        const pending = latest.saveChat();
         workspace.current = "org-1";
         rerender(tree());
         await screen.findByText("org-1");
@@ -285,9 +284,10 @@ describe("ChatHistoryProvider and the active workspace", () => {
             }));
         const { rerender } = render(tree());
         await screen.findByText(/Personal note 0/);
+        expect(latest.hasMoreChats).toBe(true);
 
         let pending!: Promise<void>;
-        act(() => { pending = loadMoreChats(); });
+        act(() => { pending = latest.loadMoreChats(); });
         expect(listChats).toHaveBeenLastCalledWith(expect.objectContaining({
             workspace: "personal",
             beforeId: "c19",
@@ -421,7 +421,7 @@ it("never hands pending skill messages or stale creation callbacks to the next w
     let context!: ReturnType<typeof useChatHistoryContext>;
     function PendingProbe() {
         const value = useChatHistoryContext();
-        useEffect(() => { context = value; });
+        useLayoutEffect(() => { context = value; });
         return <span>{value.newChatMessages?.[0]?.content ?? "no draft"}</span>;
     }
     listChats.mockResolvedValue([]);

@@ -42,7 +42,7 @@ import {
     type AccessContact,
 } from "@/app/components/popups/PermissionDeniedPopup";
 import { AccessModal } from "@/app/components/modals/AccessModal";
-import { notifyError } from "@/app/lib/userFacingError";
+import { reportFault, notifyError } from "@/app/lib/userFacingError";
 import { useAssignLatest } from "@/app/hooks/useLatestRef";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { DocumentWorkspaceScope } from "@/app/contexts/WorkspaceContext";
@@ -309,7 +309,7 @@ export function ProjectWorkspaceProvider({
                 return loaded;
             })
             .catch((error) => {
-                console.error("[project assistant] failed to load", error);
+                reportFault(error, { operation: "projects.chats" });
                 setProjectChats([]);
                 return [];
             })

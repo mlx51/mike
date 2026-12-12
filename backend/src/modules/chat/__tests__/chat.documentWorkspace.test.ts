@@ -32,6 +32,15 @@ const REFUSAL = {
 };
 
 describe("prepareChatStream and documents from another workspace", () => {
+    it("blocks an unreadable file in the same workspace before saving the chat", async () => {
+        const data = [{ id: "theirs", user_id: "u2", project_id: null, org_id: null }];
+        const fake = scriptedDb([{ table: "documents", data }, { table: "documents", data }]);
+        await expect(prepareChatStream(fake.db, turn("theirs"))).resolves.toMatchObject({
+            ok: false, status: 403,
+        });
+        fake.done();
+    });
+
     it("refuses a personal document in a chat started in an organization", async () => {
         const fake = scriptedDb([
             // Starting the chat in the organization: the caller is a member.

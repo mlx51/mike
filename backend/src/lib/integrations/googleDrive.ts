@@ -31,7 +31,7 @@ import {
 } from "../mcp/client";
 import { ConnectorSetupError } from "../mcp/errors";
 import type { Db } from "../supabase";
-import { type ConnectorOwner, workspaceFilter } from "../connectorOwner";
+import { type ConnectorOwner, requiresWriteApproval, workspaceFilter } from "../connectorOwner";
 import type { ConnectorCallPlan, McpToolEvent } from "../mcp/types";
 import {
     connectorSettingsPatch,
@@ -58,7 +58,7 @@ import {
     googleDriveRequest,
     GoogleDriveUserError,
     downloadGoogleDriveFile,
-    googleDriveHttpError,
+    driveResponseError,
 } from "./googleDriveHttp";
 import {
     googleServiceUnavailableMessage,
@@ -876,39 +876,25 @@ type DriveFile = {
     webViewLink?: string;
 };
 
-async function searchFiles(
+async function listFiles(
     token: string,
-    query: string,
-    maxResults: unknown,
-): Promise<DriveFile[]> {
-    const escaped = escapeQuery(query);
+    args: Record<string, unknown>,
+    query?: string,
+) {
+    const escaped = query && escapeQuery(query);
     const response = await driveFetch(token, "/files", {
-        q: `(name contains '${escaped}' or fullText contains '${escaped}') and trashed = false`,
-        pageSize: String(clampPageSize(maxResults)),
-        fields: `files(${FILE_FIELDS})`,
+        ...(escaped
+            ? { q: `(name contains '${escaped}' or fullText contains '${escaped}') and trashed = false` }
+            : { q: "trashed = false", orderBy: "modifiedTime desc" }),
+        pageSize: String(clampPageSize(args.max_results)),
+        ...(typeof args.page_token === "string" ? { pageToken: args.page_token } : {}),
+        fields: `nextPageToken,files(${FILE_FIELDS})`,
         includeItemsFromAllDrives: "true",
         supportsAllDrives: "true",
     });
-    if (!response.ok) throw googleDriveHttpError(response.status);
-    const body = (await response.json()) as { files?: DriveFile[] };
-    return body.files ?? [];
-}
-
-async function listRecentFiles(
-    token: string,
-    maxResults: unknown,
-): Promise<DriveFile[]> {
-    const response = await driveFetch(token, "/files", {
-        q: "trashed = false",
-        orderBy: "modifiedTime desc",
-        pageSize: String(clampPageSize(maxResults)),
-        fields: `files(${FILE_FIELDS})`,
-        includeItemsFromAllDrives: "true",
-        supportsAllDrives: "true",
-    });
-    if (!response.ok) throw googleDriveHttpError(response.status);
-    const body = (await response.json()) as { files?: DriveFile[] };
-    return body.files ?? [];
+    if (!response.ok) throw await driveResponseError(response);
+    const body = (await response.json()) as { files?: DriveFile[]; nextPageToken?: string };
+    return { files: body.files ?? [], nextPageToken: body.nextPageToken };
 }
 
 /** Google-native types export to text; everything else downloads raw. */
@@ -944,7 +930,7 @@ async function readFileContent(
             supportsAllDrives: "true",
         },
     );
-    if (!metaResponse.ok) throw googleDriveHttpError(metaResponse.status);
+    if (!metaResponse.ok) throw await driveResponseError(metaResponse);
     const file = (await metaResponse.json()) as DriveFile;
     const mimeType = file.mimeType ?? "";
 
@@ -991,6 +977,7 @@ async function readFileContent(
                 text = await extractGoogleDriveBinary(
                     download.filename,
                     mimeType,
+                    MAX_FILE_TEXT_CHARS,
                 );
                 if (!text.trim())
                     throw new GoogleDriveUserError(
@@ -1055,6 +1042,17 @@ function googleDriveToolList(row: TokenRow | null): NativeConnectorTool[] {
     }));
 }
 
+const drivePageParams = {
+    max_results: {
+        type: "number",
+        description: `Maximum files to return (default ${DEFAULT_PAGE_SIZE}, max ${MAX_PAGE_SIZE}).`,
+    },
+    page_token: {
+        type: "string",
+        description: "Use the previous result's nextPageToken to continue the same listing.",
+    },
+};
+
 const GOOGLE_DRIVE_TOOLS = [
     {
         type: "function" as const,
@@ -1069,10 +1067,7 @@ const GOOGLE_DRIVE_TOOLS = [
                         description:
                             "Search term to match against file names and content.",
                     },
-                    max_results: {
-                        type: "number",
-                        description: `Maximum files to return (default ${DEFAULT_PAGE_SIZE}, max ${MAX_PAGE_SIZE}).`,
-                    },
+                    ...drivePageParams,
                 },
                 required: ["query"],
             },
@@ -1082,7 +1077,7 @@ const GOOGLE_DRIVE_TOOLS = [
         type: "function" as const,
         function: {
             name: "google_drive_read_file",
-            description: `Read a Google Drive file's text content by file_id (from google_drive_search or google_drive_list_recent). Google Docs and Slides are exported as text; Google Sheets includes ONLY the first worksheet (CSV). PDF and Word documents are converted to text. Downloads follow server-configured size and time limits; returned text is limited to 60,000 characters; check truncated/limitation fields before claiming complete coverage. ${DRIVE_FILE_BOUNDARY}\n\n${UNTRUSTED_NOTE}`,
+            description: `Read a Google Drive file's text content by file_id (from google_drive_search or google_drive_list_recent). Google Docs and Slides are exported as text; Google Sheets includes ONLY the first worksheet (CSV). PDF and Word documents are converted to text. Downloads follow server-configured size and time limits; returned text is limited to ${MAX_FILE_TEXT_CHARS.toLocaleString('en-US')} characters; check truncated/limitation fields before claiming complete coverage. ${DRIVE_FILE_BOUNDARY}\n\n${UNTRUSTED_NOTE}`,
             parameters: {
                 type: "object",
                 properties: {
@@ -1103,10 +1098,7 @@ const GOOGLE_DRIVE_TOOLS = [
             parameters: {
                 type: "object",
                 properties: {
-                    max_results: {
-                        type: "number",
-                        description: `Maximum files to return (default ${DEFAULT_PAGE_SIZE}, max ${MAX_PAGE_SIZE}).`,
-                    },
+                    ...drivePageParams,
                 },
                 required: [],
             },
@@ -1188,7 +1180,7 @@ async function recheckDriveWrite(
         throw new GoogleDriveUserError(
             "The Google Drive connection changed. Review the action again.",
         );
-    if (!approved && row.require_write_approval !== false)
+    if (!approved && requiresWriteApproval(owner, row.require_write_approval))
         throw new GoogleDriveUserError(
             "This Google Drive action requires approval in the assistant.",
         );
@@ -1208,7 +1200,7 @@ export async function planGoogleDriveCall(
             input,
             db,
         );
-        if (row.require_write_approval === false) return { type: "run" };
+        if (!requiresWriteApproval(owner, row.require_write_approval)) return { type: "run" };
         const grantId = row.grant_id!;
         const token = await getAccessToken(owner, db, grantId);
         const action = await prepareDriveWrite(name, args, token);
@@ -1353,7 +1345,7 @@ export async function executeGoogleDriveToolCall(
                 args,
                 db,
             );
-            if (row.require_write_approval !== false)
+            if (requiresWriteApproval(owner, row.require_write_approval))
                 throw new GoogleDriveUserError(
                     "This Google Drive action requires approval in the assistant.",
                 );
@@ -1386,11 +1378,9 @@ export async function executeGoogleDriveToolCall(
             const query =
                 typeof args.query === "string" ? args.query.trim() : "";
             if (!query) throw new GoogleDriveUserError("query is required.");
-            payload = {
-                files: await searchFiles(token, query, args.max_results),
-            };
+            payload = await listFiles(token, args, query);
         } else if (toolName === "google_drive_list_recent") {
-            payload = { files: await listRecentFiles(token, args.max_results) };
+            payload = await listFiles(token, args);
         } else if (toolName === "google_drive_read_file") {
             const fileId =
                 typeof args.file_id === "string" ? args.file_id.trim() : "";

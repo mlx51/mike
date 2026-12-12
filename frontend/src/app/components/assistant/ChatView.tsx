@@ -41,7 +41,7 @@ import {
     HeaderButtonsUI,
     headerButtonClassName,
 } from "@mike/ui";
-import type { MessageExcerpt } from "@mike/client";
+import { modelDisplayName, type MessageExcerpt } from "@mike/client";
 import { assistantSidePanelTabId } from "./AssistantSidePanel";
 import { AssistantDocumentPanelHost } from "./AssistantDocumentPanelHost";
 import {
@@ -199,6 +199,10 @@ export function ChatView(props: Props) {
     );
 }
 
+function slowResponseModelLabel(model: string | null | undefined) {
+    return model ? modelDisplayName(model) : null;
+}
+
 /** One chat's conversation, composer and header actions. */
 export function AssistantChatColumn({
     chatId,
@@ -270,7 +274,7 @@ export function AssistantChatColumn({
     const [quickActionsModalOpen, setQuickActionsModalOpen] = useState(false);
     // A new chat shows the quick actions; a started one only edits them.
     const isNewChat = !!onInitialSubmit;
-    const { quickActions, saveQuickAction, addQuickAction } = useQuickActions(
+    const { quickActions, saveQuickAction, addQuickAction, loading: loadingQuickActions, loadFailed, retry: retryQuickActions } = useQuickActions(
         isNewChat || quickActionsModalOpen,
     );
     const [actionGate, setActionGate] = useState<{
@@ -523,6 +527,10 @@ export function AssistantChatColumn({
     const messagesEndRef = useRef<HTMLDivElement>(null);
     const latestUserMessageRef = useRef<HTMLDivElement>(null);
     const chatInputRef = useRef<ChatInputHandle | null>(null);
+    const switchModel = useCallback(() => {
+        cancel();
+        chatInputRef.current?.openModelPicker();
+    }, [cancel]);
     const measuredInputRef = useRef<HTMLDivElement>(null);
     // Seed "already in place" when messages exist at mount (a freshly created
     // chat arrives with its first message in hand). Otherwise the skeleton +
@@ -678,7 +686,6 @@ export function AssistantChatColumn({
     const userMessageCount = messages.filter(
         (message) => message.role === "user",
     ).length;
-    /* eslint-disable react-hooks/set-state-in-effect -- visibility is synchronized with completion of the selected chat's DOM positioning */
     useEffect(() => {
         const viewingUnpositionedChat = positionedChatRef.current !== chatId;
         if (chatLoading) {
@@ -719,7 +726,6 @@ export function AssistantChatColumn({
         userMessageCount,
         scrollLatestUserToTop,
     ]);
-    /* eslint-enable react-hooks/set-state-in-effect */
 
     const handleShareChat = () => {
         if (!activeChat) return;
@@ -1084,6 +1090,7 @@ export function AssistantChatColumn({
                         onSubmit={onInitialSubmit}
                         onDocumentClick={handleAttachedDocumentClick}
                         quickActions={quickActions}
+                        onRetryQuickActions={loadFailed ? retryQuickActions : undefined}
                         onEditQuickActions={() =>
                             setQuickActionsModalOpen(true)
                         }
@@ -1187,6 +1194,10 @@ export function AssistantChatColumn({
                                                         awaitingInput={
                                                             i === pendingAskInputIndex
                                                         }
+                                                        modelLabel={slowResponseModelLabel(
+                                                            messages[i - 1]?.model ?? chatModel,
+                                                        )}
+                                                        onSwitchModel={switchModel}
                                                         isError={!!msg.error}
                                                         errorMessage={
                                                             typeof msg.error ===
@@ -1411,6 +1422,8 @@ export function AssistantChatColumn({
                 open={quickActionsModalOpen}
                 onClose={() => setQuickActionsModalOpen(false)}
                 actions={quickActions}
+                loading={loadingQuickActions}
+                onRetry={loadFailed ? retryQuickActions : undefined}
                 onSave={saveQuickAction}
                 onCreate={addQuickAction}
             />

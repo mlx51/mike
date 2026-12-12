@@ -1,11 +1,12 @@
-import React, { useCallback, useEffect, useState } from "react";
+import { PillButtonUI as PillButton } from "@mike/ui";
+import React, { useCallback, useEffect, useLayoutEffect, useState } from "react";
 import { useAuth } from "./auth/useAuth";
 import { LoginPage } from "./auth/LoginPage";
 import { ApiKeyBanner } from "./components/shell/ApiKeyBanner";
 import { ChatPanel } from "./components/assistant/ChatPanel";
 import { DocumentActions } from "./components/quick-actions/DocumentActions";
 import { ChatHistoryPage } from "./components/history/ChatHistoryPage";
-import { SkillPicker } from "./components/skills/SkillPicker";
+import { createAddinPromptSession, SkillPicker } from "./components/skills/SkillPicker";
 import { Spinner } from "../shared/ui/spinner";
 import type { Message, Skill } from "./types";
 import {
@@ -66,6 +67,24 @@ export default function App(): React.ReactElement {
     return (
       <div className="flex h-full items-center justify-center">
         <Spinner label={OPENING_LABEL} />
+      </div>
+    );
+  }
+
+  if (!wordDocument.documentId && !wordDocument.error) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-sm">
+        <h1 className="font-medium">Did you move or copy this document?</h1>
+        <p className="text-gray-600">
+          Keep your chats and tracked changes if you moved or renamed this file.
+          Start a separate chat history for a copy.
+        </p>
+        <PillButton tone="black" size="normal" onClick={() => wordDocument.identify("moved")}>
+          I moved or renamed it
+        </PillButton>
+        <PillButton tone="blue" size="normal" onClick={() => wordDocument.identify("copy")}>
+          This is a copy
+        </PillButton>
       </div>
     );
   }
@@ -155,6 +174,9 @@ function TaskPane({
   // panel attaches to it once its session has mounted; it is per-session, so
   // it travels with `chatSessionKey`.
   const [resumeTurnId, setResumeTurnId] = useState<string | null>(null);
+  // TaskPane is keyed by account and workspace, and outlives section changes.
+  const [skillPromptSession] = useState(createAddinPromptSession);
+  useLayoutEffect(() => skillPromptSession.activate(), [skillPromptSession]);
   const [skillPageSelection, setSkillPageSelection] =
     useState<Skill | null>(null);
   const [skillDetailsOpen, setSkillDetailsOpen] = useState(false);
@@ -188,6 +210,7 @@ function TaskPane({
         return (
           <SkillPicker
             key={skillListRevision}
+            session={skillPromptSession}
             selectedSkill={skillPageSelection}
             onSelectedSkillChange={setSkillPageSelection}
           />

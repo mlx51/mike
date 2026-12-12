@@ -30,7 +30,7 @@ import { openAssistantSse } from "../../lib/assistantSse";
 import { asyncRoute, routerErrorHandler } from "../../middleware/asyncRoute";
 import { createServerSupabase } from "../../lib/supabase";
 import { recordAudit } from "../../lib/audit";
-import { sendInternalError } from "../../lib/httpError";
+import { sendInternalError, UPSTREAM_UNAVAILABLE_CODE, UPSTREAM_UNAVAILABLE_MESSAGE } from "../../lib/httpError";
 import { isReported, reportError, setOperation } from "../../lib/observability/sentry";
 import { AppError } from "../../lib/appError";
 import { sendServiceFailure } from "../../lib/serviceResult";
@@ -90,7 +90,7 @@ import {
 } from "./tabular.cells";
 import {
     deleteTabularReviewChat,
-    ensureReviewChatReadAccess,
+    readReviewChat,
     ensureReviewChatWriteAccess,
     listTabularReviewChatMessages,
     listTabularReviewChats,
@@ -287,6 +287,14 @@ tabularRouter.post("/prompt", requireAuth, asyncRoute(async (req, res) => {
             : [],
         workspace: req.body.workspace,
     });
+    if (!result.ok && result.kind === "error") {
+        // Drafting failed at the provider. Own the warning and the response
+        // together so the 5xx sanitizer does not file a second event.
+        return void sendInternalError(res, result.error, 502, {
+            level: "warning",
+            answer: { code: UPSTREAM_UNAVAILABLE_CODE, detail: UPSTREAM_UNAVAILABLE_MESSAGE },
+        });
+    }
     if (!result.ok) return void sendTabularFailure(res, result);
     res.json(result.data);
 }));
@@ -836,20 +844,21 @@ tabularRouter.get("/:reviewId/chats", requireAuth, asyncRoute(async (req, res) =
 // GET /tabular-review/:reviewId/chats/:chatId/turn/:turnId/stream?from=<seq>
 // Attach to a turn that is (or was, within the retention window) generating
 // into this review chat. Frames with a sequence number >= `from` are
-// replayed, then the live ones follow until the turn ends. Seeing the review
-// is enough to watch, exactly as it is enough to read the transcript.
+// replayed, then the live ones follow until the turn ends. The same source
+// permissions apply here as when reading the transcript.
 tabularRouter.get(
     "/:reviewId/chats/:chatId/turn/:turnId/stream",
     requireAuth,
     asyncRoute(async (req, res) => {
         setOperation("tabular.chat");
         const { reviewId, chatId, turnId } = req.params;
-        const gate = await ensureReviewChatReadAccess(
+        const gate = await readReviewChat(
             createServerSupabase(),
             reviewId,
             chatId,
             res.locals.userId as string,
             res.locals.userEmail as string | undefined,
+            "stream",
         );
         if (!gate.ok) return void sendTabularFailure(res, gate);
 

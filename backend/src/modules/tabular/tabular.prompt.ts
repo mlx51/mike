@@ -5,10 +5,9 @@
 
 import { completeText } from "../../lib/llm";
 import { AppError } from "../../lib/appError";
-import { reportError } from "../../lib/observability/sentry";
 import type { Db } from "../../lib/supabase";
 import { getUserModelSettings } from "../user/user.service";
-import { failure } from "../../lib/serviceResult";
+import { failure, internalFailure } from "../../lib/serviceResult";
 import { PERSONAL_WORKSPACE, resolveWorkspaceFilter } from "../../lib/workspace";
 import { statusFailure, type TabularResult } from "./tabular.shared";
 
@@ -113,19 +112,19 @@ export async function draftColumnPrompt(
         `Do NOT include any instruction about the response format in the prompt — ` +
         `format handling is applied separately and must not be duplicated inside the prompt text.`;
 
+    const { tabular_model: promptModel, api_keys } =
+        // Pass the request's client through: omitting it built a second
+        // Supabase client (and a second connection) per draft.
+        await getUserModelSettings(userId, db, { orgId });
+    if (!promptModel) {
+        return statusFailure(409, {
+            code: "model_required",
+            detail: orgId
+                ? "This organization has no default tabular review model. An owner or admin can choose one in Settings → Model Preferences."
+                : "Select a default tabular review model in Settings → Model Preferences before generating a column prompt.",
+        });
+    }
     try {
-        const { tabular_model: promptModel, api_keys } =
-            // Pass the request's client through: omitting it built a second
-            // Supabase client (and a second connection) per draft.
-            await getUserModelSettings(userId, db, { orgId });
-        if (!promptModel) {
-            return statusFailure(409, {
-                code: "model_required",
-                detail: orgId
-                    ? "This organization has no default tabular review model. An owner or admin can choose one in Settings → Model Preferences."
-                    : "Select a default tabular review model in Settings → Model Preferences before generating a column prompt.",
-            });
-        }
         const raw = await completeText({
             model: promptModel,
             systemPrompt:
@@ -147,21 +146,12 @@ export async function draftColumnPrompt(
                 data: { prompt: parsed.prompt.trim(), source: "llm" },
             };
         }
-        return statusFailure(502, { detail: "LLM returned an empty prompt" });
-    } catch (error) {
-        // The provider's or the model's failure (a rejected call, an answer
-        // that is not JSON), not ours: a warning, with the cause kept so its
-        // class and status say which. The 502 is unchanged.
-        reportError(
-            new AppError(
-                "tabular.prompt_failed",
-                "Column prompt could not be generated",
-                { cause: error },
-            ),
-            { level: "warning" },
-        );
-        return statusFailure(502, {
-            detail: "Failed to generate prompt from LLM",
-        });
+        throw new Error("LLM returned an empty prompt");
+    } catch (cause) {
+        return internalFailure(new AppError(
+            "tabular.prompt_failed",
+            "Column prompt could not be generated",
+            { cause },
+        ));
     }
 }

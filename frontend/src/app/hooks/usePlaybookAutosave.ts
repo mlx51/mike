@@ -11,7 +11,7 @@ import { notifyError } from "@/app/lib/userFacingError";
 type Change = {
   id: string;
   content: PlaybookContent;
-  access: Pick<Playbook, "visibility">;
+  access: Pick<Playbook, "visibility"> & { expectedUpdatedAt: string };
 };
 
 /** Serialize writes so a slow response cannot overwrite more recent typing. */
@@ -51,9 +51,16 @@ export function usePlaybookAutosave(onSaved: (playbook: Playbook) => void) {
             change.content,
             change.access,
           );
-          if (pending.current.get(change.id) === change) {
+          const next = pending.current.get(change.id);
+          if (next === change) {
             pending.current.delete(change.id);
             savedCallback.current(saved);
+          } else if (next && next.access.expectedUpdatedAt === change.access.expectedUpdatedAt) {
+            // Typing during this save is based on our own successful write.
+            pending.current.set(change.id, {
+              ...next,
+              access: { ...next.access, expectedUpdatedAt: saved.updatedAt },
+            });
           }
         }
         setStatus("saved");
@@ -63,9 +70,8 @@ export function usePlaybookAutosave(onSaved: (playbook: Playbook) => void) {
         notifyError(error, {
           action: "save your playbook",
           dedupeKey: `playbook-autosave:${pending.current.keys().next().value}`,
-          onRetry: () => {
-            void flush();
-          },
+          onRetry: error instanceof Error && "status" in error && error.status === 409
+            ? undefined : () => { void flush(); },
         });
         return false;
       } finally {
@@ -77,7 +83,13 @@ export function usePlaybookAutosave(onSaved: (playbook: Playbook) => void) {
 
   const schedule = useCallback(
     (change: Change) => {
-      pending.current.set(change.id, change);
+      // The editor sees a new version only after the final pending save.
+      // Keep intervening writes on the latest version we acknowledged.
+      const prior = pending.current.get(change.id);
+      pending.current.set(change.id, prior ? {
+        ...change,
+        access: { ...change.access, expectedUpdatedAt: prior.access.expectedUpdatedAt },
+      } : change);
       setStatus("saving");
       if (timer.current) clearTimeout(timer.current);
       timer.current = setTimeout(() => {
@@ -89,8 +101,8 @@ export function usePlaybookAutosave(onSaved: (playbook: Playbook) => void) {
 
   /**
    * Drop a playbook's unsaved change, for when its content is replaced from
-   * elsewhere (a finished import). A save already in flight still lands, but
-   * its response no longer reports back as the playbook's latest state.
+   * elsewhere (a finished import). Ignore an in-flight save's response,
+   * since the editor now shows the imported version.
    */
   const cancel = useCallback((id: string) => {
     if (!pending.current.delete(id) || pending.current.size) return;

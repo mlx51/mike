@@ -35,6 +35,7 @@ function makeDb(rows: Row[], error: unknown = null) {
           calls.filters[`order:${column}`] = opts;
           return b;
         },
+        range: (from: number) => Promise.resolve({ data: error ? null : rows.slice(from), error }),
         then: (resolve: (v: unknown) => unknown) =>
           resolve({ data: error ? null : rows, error }),
       };
@@ -331,7 +332,8 @@ it("shares one lazy history read within a turn but starts fresh for the next tur
   let reads = 0;
   const query = {
     select() { return this; }, eq() { return this; }, not() { return this; },
-    order() { reads++; return Promise.resolve({ data: [{ content: [{ type: "content", text: `turn ${reads}` }] }], error: null }); },
+    order() { return this; },
+    range(from: number) { if (from) return Promise.resolve({ data: [], error: null }); reads++; return Promise.resolve({ data: [{ content: [{ type: "content", text: `turn ${reads}` }] }], error: null }); },
   };
   const db = { from: () => query } as unknown as Parameters<typeof createAssistantHistoryLoader>[0];
   const history = createAssistantHistoryLoader(db, "chat");

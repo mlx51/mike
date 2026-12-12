@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { addDocumentToProject, getProject } from "@/app/lib/mikeApi";
+import { UploadBatchError } from "@mike/client";
 import { ToastViewportUI, clearToasts } from "@mike/ui";
 
 const scope = vi.hoisted(() => ({ accountId: "u1", workspace: "personal" }));
@@ -46,15 +47,27 @@ vi.mock("../shared/FileDirectory", () => ({
     FileDirectory: ({
         documents,
         uploadingFilenames,
+        selectedDocuments,
+        onChange,
     }: {
         documents: Array<{ filename: string }>;
         uploadingFilenames: string[];
+        selectedDocuments: Array<{ id: string; filename: string }>;
+        onChange: (documents: Array<{ id: string; filename: string }>) => void;
     }) => (
         <div>
             <div data-testid="loaded-files">
                 {documents.map((document) => document.filename).join(",")}
             </div>
             <div data-testid="loading-files">{uploadingFilenames.join(",")}</div>
+            {selectedDocuments.map((item) => (
+                <button
+                    key={item.id}
+                    onClick={() => onChange(selectedDocuments.filter((doc) => doc !== item))}
+                >
+                    Deselect {item.filename}
+                </button>
+            ))}
         </div>
     ),
 }));
@@ -155,6 +168,47 @@ describe("AddDocumentsModal upload progress", () => {
                 ),
             ).toBeInTheDocument();
         });
+    });
+
+    it("honors a deselection while recovering other files from an interrupted batch", async () => {
+        let finish!: () => void;
+        const pending = new Promise<void>((resolve) => { finish = resolve; });
+        const first = document("doc-a", "first.pdf");
+        const second = document("doc-b", "second.pdf");
+        apiMocks.uploadStandaloneDocuments.mockImplementationOnce(async (inputs, options) => {
+            const completed = [first, second].map((result, index) => ({
+                clientId: inputs[index].clientId,
+                filename: result.filename,
+                status: "completed" as const,
+                result,
+                errorCode: null,
+            }));
+            options.onProgress(completed[0]);
+            await pending;
+            throw new UploadBatchError("Interrupted", [
+                ...completed,
+                {
+                    clientId: inputs[2].clientId,
+                    filename: "failed.pdf",
+                    status: "error",
+                    result: null,
+                    errorCode: "processing_failed",
+                },
+            ]);
+        });
+        const onSelect = vi.fn();
+        const { container } = render(
+            <AddDocumentsModal open onClose={vi.fn()} onSelect={onSelect} breadcrumb={["Documents"]} />,
+        );
+        const files = ["first.pdf", "second.pdf", "failed.pdf"].map(
+            (name) => new File(["file"], name, { type: "application/pdf" }),
+        );
+        fireEvent.change(container.querySelector('input[type="file"]')!, { target: { files } });
+        fireEvent.click(await screen.findByRole("button", { name: "Deselect first.pdf" }));
+        await act(async () => finish());
+        expect(screen.getByText(/failed.pdf could not be uploaded/)).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+        expect(onSelect).toHaveBeenCalledWith([second], undefined);
     });
 
     it("keeps an active loading row and its result across a remount", async () => {

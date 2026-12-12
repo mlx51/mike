@@ -48,7 +48,7 @@ it.each([null, { revision: "new-revision", status: "ready", text: "New text" }, 
   mocks.read.mockResolvedValue(stored);
   const store: DocStore = new Map([["found", { filename: "contract.docx", file_type: "docx", storage_path: "obsolete", search_source: { revision: "revision", userId: "actor" } }]]);
   const index: DocIndex = { found: { document_id: "document", version_id: "history", filename: "contract.docx" } };
-  expect(await readDocumentContent("found", store, () => {}, index, {} as Db)).toBe("Document could not be read.");
+  await expect(readDocumentContent("found", store, () => {}, index, {} as Db)).rejects.toThrow("Document could not be read.");
   expect(mocks.download).not.toHaveBeenCalled();
 });
 it("rereads a search result from the turn cache after rechecking access and revision", async () => {
@@ -60,7 +60,7 @@ it("rereads a search result from the turn cache after rechecking access and revi
   expect(await read()).toBe("Stored clause");
   expect(await read()).toBe("Stored clause");
   expect(mocks.read).toHaveBeenCalledTimes(1);
-  expect(await read()).toBe("Document could not be read.");
+  await expect(read()).rejects.toThrow("Document could not be read.");
   expect(mocks.current).toHaveBeenCalledWith(expect.anything(), { userId: "actor", userEmail: undefined, documentId: "document", versionId: "history", revision: "revision" });
 });
 
@@ -244,7 +244,7 @@ it("completes reads when stored text cannot be read, including missing context a
     if (missing === "exception") mocks.read.mockRejectedValueOnce(new Error("unavailable"));
     else mocks.read.mockResolvedValueOnce(missing === "stored" ? null : { revision: missing === "stale" ? "changed" : "revision", status: "pending" });
     const selectedIndex = missing === "document" ? {} : missing === "version" ? { found: { document_id: "document", filename: "contract.docx" } } : index;
-    expect(await readDocumentContent("found", store, frame => frames.push(JSON.parse(frame.slice(6))), selectedIndex, missing === "db" ? undefined : {} as Db)).toBe("Document could not be read.");
+    await expect(readDocumentContent("found", store, frame => frames.push(JSON.parse(frame.slice(6))), selectedIndex, missing === "db" ? undefined : {} as Db)).rejects.toThrow("Document could not be read.");
     expect(frames.map(f => f.type)).toEqual(["doc_read_start", "doc_read"]);
     mocks.read.mockReset();
   }

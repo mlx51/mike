@@ -1,3 +1,4 @@
+import { expandDocumentQuoteEntry } from "../types";
 import { describe, expect, it } from "vitest";
 import { createPdfQuoteMatcher, normalizePdfQuoteText } from "./pdfQuoteSearch";
 describe("batched PDF quote search", () => {
@@ -15,4 +16,30 @@ describe("batched PDF quote search", () => {
         expect(reads).toBe(1000);
         expect(matcher.pages.size).toBe(0);
     });
+});
+
+it("checks whole quotes in every script before choosing a fallback page", () => {
+    const matcher = createPdfQuoteMatcher([
+        "The Supplier shall indemnify the Customer against IP claims",
+        "第五条 买方应在30日内付款",
+        "Обязанности покупателя",
+    ]);
+    matcher.scan(normalizePdfQuoteText("The Supplier shall indemnify the Customer against all losses. 30"), 1);
+    matcher.scan(normalizePdfQuoteText("The Supplier shall indemnify the Customer against IP claims. 第五条 买方应在30日内付款 Обязанности покупателя"), 2);
+    expect([...matcher.pages]).toEqual([[0,2],[1,2],[2,2]]);
+});
+
+it("assigns every page-break fragment to its page", () => {
+    expect(expandDocumentQuoteEntry({ page: "41-43", quote: "first [[PAGE_BREAK]] middle [[PAGE_BREAK]] last" })).toEqual([
+        { page: 41, quote: "first" },
+        { page: 42, quote: "middle" },
+        { page: 43, quote: "last" },
+    ]);
+});
+
+it("keeps numeric punctuation when choosing the fallback page", () => {
+    const matcher = createPdfQuoteMatcher(["Payment in 15 days", "Sections 1-5"]);
+    matcher.scan(normalizePdfQuoteText("Payment in 1.5 days. Sections 15."), 1);
+    matcher.scan(normalizePdfQuoteText("Payment in 15 days. Sections 1–5."), 2);
+    expect([...matcher.pages]).toEqual([[0, 2], [1, 2]]);
 });

@@ -354,7 +354,8 @@ describe("skills.routes", () => {
             expect(rpcMock.mock.calls[0][0]).toBe(
                 "install_missing_default_skills",
             );
-            expect(rpcMock.mock.calls[1][0]).toBe("get_skill_ids_overview");
+            expect(rpcMock.mock.calls[1][0]).toBe("get_skill_ids_overview_after");
+            expect(rpcMock.mock.calls.slice(1).map(([, args]) => args.p_after_id)).toEqual([null, "w1"]);
         });
 
         it("returns 500 with detail when the RPC errors", async () => {
@@ -434,6 +435,57 @@ describe("skills.routes", () => {
       expect(res.body).toEqual({
         detail: "Assets are only available for assistant skills",
       });
+    });
+  });
+
+  describe("skill prompt revisions", () => {
+    const skill = {
+      id: "w1", user_id: "u1", title: "Prompt", type: "assistant", prompt_md: "draft",
+    };
+    beforeEach(() => {
+      // The overview RPC omits the internal database guard.
+      supabaseState.rpc = { data: [{ ...skill, access_scope: "private" }], error: null };
+      supabaseState.tables.skills = {
+        data: { ...skill, prompt_revision_id: "internal" }, error: null,
+      };
+    });
+
+    it("returns one opaque prompt revision across overview, detail, create and update", async () => {
+      const list = await request(app).get("/skills?type=assistant").set(...AUTH).expect(200);
+      const revision = list.body.at(-1).prompt_revision;
+      expect(revision).toEqual(expect.any(String));
+      expect(revision).not.toBe("internal");
+      const detail = await request(app).get("/skills/w1").set(...AUTH).expect(200);
+      const created = await request(app).post("/skills").set(...AUTH).send({
+        metadata: { title: skill.title, type: skill.type }, skill_md: "draft",
+      }).expect(201);
+      const updated = await request(app).patch("/skills/w1").set(...AUTH).send({
+        skill_md: "draft", expected_prompt_revision: revision,
+      }).expect(200);
+      for (const response of [detail, created, updated]) {
+        expect(response.body).toMatchObject({ skill_md: "draft", prompt_revision: revision });
+        expect(response.body).not.toHaveProperty("prompt_revision_id");
+      }
+    });
+
+    it("tells stale editors to keep their changes before reloading", async () => {
+      const response = await request(app).patch("/skills/w1").set(...AUTH).send({
+        skill_md: "my edits", expected_prompt_revision: "stale",
+      }).expect(409);
+      expect(response.body).toEqual({
+        code: "skill_prompt_conflict",
+        detail: "This prompt changed in another editor. Copy your edits, reload the skill, then reapply them.",
+      });
+    });
+
+    it("rejects malformed preconditions instead of making an unconditional edit", async () => {
+      for (const body of [
+        { expected_prompt_revision: null, skill_md: "edit" },
+        { expected_prompt_revision: "", skill_md: "edit" },
+        { expected_prompt_revision: "token", metadata: { title: "Renamed" } },
+      ]) {
+        await request(app).patch("/skills/w1").set(...AUTH).send(body).expect(400);
+      }
     });
   });
 
@@ -617,6 +669,7 @@ describe("skills.routes", () => {
         .set(...AUTH)
         .send({ emails: ["colleague@firm.test"], role: "editor" });
 
+
       expect(res.status).toBe(204);
     });
 
@@ -641,6 +694,7 @@ describe("skills.routes", () => {
           .delete("/skills/w-personal/shares/s1")
           .set(...AUTH);
 
+
         expect(res.status).toBe(204);
       });
 
@@ -653,6 +707,7 @@ describe("skills.routes", () => {
 
         expect(res.status).toBe(404);
         expect(res.body.detail).toBe("Access grant not found");
+        expect(supabaseState.inserts.some(row => row.table === "audit_events")).toBe(false);
       });
 
       it("reports a failed delete instead of a false 204", async () => {

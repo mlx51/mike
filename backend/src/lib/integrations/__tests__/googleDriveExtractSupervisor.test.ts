@@ -27,13 +27,13 @@ it("kills stalled parsers, caps concurrency and does not pass deployment credent
         return child;
     });
     const first = expect(
-        extractGoogleDriveBinary("/tmp/test-file", "application/pdf"),
+        extractGoogleDriveBinary("/tmp/test-file", "application/pdf", 60_000),
     ).rejects.toThrow(/processing limits/);
     const second = expect(
-        extractGoogleDriveBinary("/tmp/test-file", "application/pdf"),
+        extractGoogleDriveBinary("/tmp/test-file", "application/pdf", 60_000),
     ).rejects.toThrow(/processing limits/);
     await expect(
-        extractGoogleDriveBinary("/tmp/test-file", "application/pdf"),
+        extractGoogleDriveBinary("/tmp/test-file", "application/pdf", 60_000),
     ).rejects.toThrow(/busy/);
     expect(forkMock).toHaveBeenCalledTimes(2);
     expect(forkMock.mock.calls[0][2].execArgv).toContain(
@@ -46,7 +46,7 @@ it("kills stalled parsers, caps concurrency and does not pass deployment credent
     await Promise.all([first, second]);
     for (const child of children)
         expect(child.kill).toHaveBeenCalledWith("SIGKILL");
-    const next = extractGoogleDriveBinary("/tmp/test-file", "application/pdf");
+    const next = extractGoogleDriveBinary("/tmp/test-file", "application/pdf", 60_000);
     children[2].emit("message", { text: "read successfully" });
     await expect(next).resolves.toBe("read successfully");
 });

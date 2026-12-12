@@ -48,6 +48,21 @@ describe("project export manifest", () => {
         await expect(buildProjectExportManifest(tableDb({ ...tables, memory_files: [memory("# Tampered")] }).db, "p1")).rejects.toThrow(/checksum mismatch/i);
     });
 
+    it("includes every observed hash, even a return to the same bytes, over multiple pages", async () => {
+        const { tables } = project(1);
+        const rows = ["d000-2", "changed", "d000-2"].map((hash, id) => ({
+            id: id + 1, version_id: "d000-v2", content_sha256: hash, observed_at: stamp(0), baseline: false,
+        }));
+        const read = () => buildProjectExportManifest(tableDb({
+            ...tables, document_version_hashes: rows,
+        }, { maxRows: 1 }).db, "p1");
+        const versions = (await read()).documents[0].versions;
+        expect(versions[0].hash_history).toEqual([]);
+        expect(versions[1].hash_history.map(row => row.content_sha256)).toEqual(["d000-2", "changed", "d000-2"]);
+        rows[2].content_sha256 = "newer";
+        await expect(read()).rejects.toThrow("changed during export");
+    });
+
     it("fails rather than sealing a manifest with a table missing", async () => {
         const { tables } = project(3);
         const fake = tableDb(tables, { failSelects: ["document_versions"] });

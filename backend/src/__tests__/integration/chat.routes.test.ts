@@ -163,6 +163,7 @@ function makeQuery(table: string) {
         filters: [] as { column: string; op: string; value: unknown }[],
         order: null as { column: string; ascending: boolean } | null,
         limit: null as number | null,
+        offset: 0,
     };
     q.select = vi.fn(() => {
         didSelect = true;
@@ -173,7 +174,12 @@ function makeQuery(table: string) {
         return q;
     });
     q.order = vi.fn((column: string, opts?: { ascending?: boolean }) => {
-        selectState.order = { column, ascending: opts?.ascending !== false };
+        selectState.order ??= { column, ascending: opts?.ascending !== false };
+        return q;
+    });
+    q.range = vi.fn((start: number, end: number) => {
+        selectState.offset = start;
+        selectState.limit = end - start + 1;
         return q;
     });
     q.limit = vi.fn((count: number) => {
@@ -312,9 +318,12 @@ function makeQuery(table: string) {
                     );
                 }
                 if (selectState.limit != null) {
-                    rows = rows.slice(0, selectState.limit);
+                    rows = rows.slice(selectState.offset, selectState.offset + selectState.limit);
                 }
                 return { data: rows, error: null };
+            }
+            if (didSelect && !activeUpdate && (table === "chat_messages" || table === "word_chat_messages")) {
+                return { data: [], error: null };
             }
             return result;
         };
@@ -2316,6 +2325,8 @@ function tableQuery(
     "contains",
     ];
     for (const m of chain) q[m] = vi.fn(() => q);
+    let offset = 0;
+    q.range = vi.fn((start: number) => { offset = start; return q; });
     // A write in flight collects its own filters; before that, eq/in narrow
     // the seeded rows. Filters naming a column the seed rows don't carry are
     // ignored, keeping the stub as permissive as the rest of this file.
@@ -2370,7 +2381,7 @@ function tableQuery(
         Promise.resolve(
             write && writeError
                 ? { data: null, error: { message: writeError } }
-                : { data: write ? rows : selected(), error: null },
+                : { data: write ? rows : selected().slice(offset), error: null },
         ).then(resolve, reject);
     return q;
 }

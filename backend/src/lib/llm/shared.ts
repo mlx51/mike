@@ -1,6 +1,7 @@
 // Behaviour both model layers (aiSdk.ts for the web, pi/ for the desktop app)
 // must share exactly. Nothing here may import a model SDK.
 import { logEvent } from "../log";
+import { markErrorHandled } from "../observability/sentry";
 import { safeError } from "../safeError";
 import { normalizeReasoningLevelForModel } from "./models";
 import { streamErrorMessage } from "./providerErrors";
@@ -216,6 +217,7 @@ export function guardAbortShaped(e: Error, signal: AbortSignal | undefined): Err
 export function streamAbortedError(reason?: string): Error {
   const error = new Error(reason || "Stream aborted.");
   error.name = "AbortError";
+  markErrorHandled(error);
   return error;
 }
 

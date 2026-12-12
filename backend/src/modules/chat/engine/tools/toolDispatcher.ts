@@ -1,7 +1,8 @@
+import { headOf } from "../../../../lib/sandbox/storableText";
 import type { ConnectorApprovalItem, DocumentSearchEvent } from "@mike/contracts";
 import { textCardEvent } from "./textCard";
 import { internalFailure } from "../../../../lib/serviceResult";
-import { canUseSkillInWorkspace } from "../../../../lib/skillWorkspace";
+import { skillUseInWorkspace } from "../../../../lib/skillWorkspace";
 import { AppError } from "../../../../lib/appError";
 import { reportError } from "../../../../lib/observability/sentry";
 import { safeError } from "../../../../lib/safeError";
@@ -63,6 +64,7 @@ import {
   type TabularCellStore,
   type SkillStore,
   type ToolCall,
+  MAX_ASK_INPUT_ID_LENGTH,
   type AskInputItem,
   type AskInputOption,
   type AskInputsEvent,
@@ -75,6 +77,7 @@ import { convertedPdfKey, docxToPdf } from "../../../../lib/convert";
 import { enqueueConversion } from "../../../../lib/queue/conversionQueue";
 import {
   contentTypeForDocumentType,
+  documentVersionFilename,
   shouldConvertToPdf,
 } from "../../../../lib/documentTypes";
 import { buildDownloadUrl } from "../../../../lib/downloadTokens";
@@ -88,6 +91,7 @@ import {
   getTurnReadIdentity,
   duplicateReadDocumentResult,
   clearTurnReadsForDocument,
+  DocumentReadError,
   readDocumentContent,
   findInDocumentContent,
   findTextMatches,
@@ -103,6 +107,7 @@ import {
   spotlight,
   spotlightFilename,
   spotlightSkill,
+  generateSpotlightNonce,
 } from "../contextBuilders";
 import {
   cachedCaseOpinionTexts,
@@ -191,7 +196,7 @@ function normalizeAskInputsEvent(
           .map((type) => type.slice(0, 300))
           .slice(0, 8);
         return {
-          id: id.slice(0, 80),
+          id,
           kind: "documents",
           document_types: documentTypes,
           ...(responsePrefix
@@ -206,7 +211,7 @@ function normalizeAskInputsEvent(
           "Please provide the requested information.",
         );
         return {
-          id: id.slice(0, 80),
+          id,
           kind: "text",
           question: question.slice(0, 500),
           ...(responsePrefix
@@ -241,7 +246,7 @@ function normalizeAskInputsEvent(
         options.length > 0 ? options : [{ value: "Continue" }];
       const otherLabel = cleanAskInputString(row.other_label, "Other");
       return {
-        id: id.slice(0, 80),
+        id,
         kind: multiChoice ? "multi_choice" : "choice",
         question: question.slice(0, 500),
         options: normalizedOptions,
@@ -255,6 +260,19 @@ function normalizeAskInputsEvent(
     .filter((item): item is AskInputItem => !!item)
     .slice(0, 12);
 
+  // The answer parser accepts 80 characters. Reserve room for each suffix
+  // so a repeated id or two matching prefixes cannot merge two answers.
+  const used = new Set<string>();
+  for (const item of items) {
+    const base = headOf(item.id, MAX_ASK_INPUT_ID_LENGTH).trimEnd();
+    let id = base;
+    for (let i = 2; used.has(id); i++) {
+      const suffix = `-${i}`;
+      id = headOf(base, MAX_ASK_INPUT_ID_LENGTH - suffix.length) + suffix;
+    }
+    item.id = id;
+    used.add(id);
+  }
   return { type: "ask_inputs", event_id: crypto.randomUUID(), items };
 }
 
@@ -435,16 +453,19 @@ export async function runToolCalls(
   const courtState: CourtlistenerTurnState = courtlistenerState ?? {
     casesByClusterId: new Map(),
   };
-  const groupedFindInCaseSearches = toolCalls
-    .filter((tc) => tc.function.name === COURTLISTENER_TOOL_NAMES.findInCase)
-    .map((tc) => {
-      let rawArgs: Record<string, unknown> = {};
-      try {
-        rawArgs = JSON.parse(tc.function.arguments || "{}");
-      } catch {
-        /* ignore */
-      }
-      const parsed = parseFindInCaseArgs(rawArgs);
+  const calls = toolCalls.map((tc) => {
+    let args: Record<string, unknown> = {};
+    try {
+      args = JSON.parse(tc.function.arguments || "{}") ?? {};
+    } catch {
+      /* ignore */
+    }
+    return { tc, args };
+  });
+  const groupedFindInCaseSearches = calls
+    .filter(({ tc }) => tc.function.name === COURTLISTENER_TOOL_NAMES.findInCase)
+    .map(({ args }) => {
+      const parsed = parseFindInCaseArgs(args);
       return {
         cluster_id: parsed.clusterId,
         query: parsed.query,
@@ -485,6 +506,36 @@ export async function runToolCalls(
     courtlistenerEvents.push(summary);
     groupedFindInCaseSummary = summary;
     return summary;
+  };
+
+  // Single and batched reads have the same success, retry and fencing rules.
+  const readForTurn = async (docId: string, toolCallId: string): Promise<string> => {
+    const info = docStore.get(docId);
+    const identity = await getTurnReadIdentity({ docLabel: docId, docStore, docIndex, db });
+    const filename = info?.filename ?? identity?.filename ?? docId;
+    const promptFilename = spotlightFilename(filename, nonce);
+    const notice = sourceMaterialNotice(info?.source_kind);
+    const source = notice ? `\n${notice}` : "";
+    if (identity && turnReadState?.has(identity.key)) {
+      return `Document filename: ${promptFilename}${source}\n\n${duplicateReadDocumentResult(identity)}`;
+    }
+
+    let content: string;
+    try {
+      content = await readDocumentContent(docId, docStore, write, docIndex, db, { readIdentity: identity });
+    } catch (error) {
+      if (!(error instanceof DocumentReadError)) throw error;
+      return JSON.stringify({ ok: false, error: error.message });
+    }
+    if (identity) turnReadState?.set(identity.key, { ...identity, toolCallId });
+    if (info) docsRead.push({
+      filename,
+      document_id: identity?.documentId ?? docIndex?.[docId]?.document_id,
+      version_id: identity?.versionId ?? null,
+      version_number: identity?.versionNumber ?? null,
+    });
+    const body = nonce ? spotlight(content, nonce) : content;
+    return `${citationReminder(docId, filename, promptFilename)}${source}\n\n${body}${info?.inline_notice ?? ""}`;
   };
 
   const registerGeneratedDocument = (
@@ -573,16 +624,38 @@ export async function runToolCalls(
   // start the write after its readers were told it is over. runLLMStream
   // throws its abort as soon as this returns.
   const stopped = () => options.signal?.aborted === true;
-  let connectorOwner: ConnectorOwner | undefined;
-  for (const tc of toolCalls) {
-    if (stopped()) break;
-    let args: Record<string, unknown> = {};
-    try {
-      args = JSON.parse(tc.function.arguments || "{}");
-    } catch {
-      /* ignore */
+  // Resolve selected and requested skills before dispatching the batch:
+  // a connector write may precede read_skill in the model's call order.
+  // The access check also verifies authorship without an extra query.
+  const allowedSkills = new Set<string>();
+  if (skillStore) {
+    const ids = new Set<string>();
+    if (skillStore.selectedSkillId) ids.add(skillStore.selectedSkillId);
+    for (const { tc, args } of calls) {
+      if (tc.function.name === "read_skill" && typeof args.skill_id === "string")
+        ids.add(args.skill_id);
     }
-
+    for (const id of ids) {
+      if (stopped()) break;
+      const candidate = skillStore.get(id);
+      if (catalogKeyFromSkillId(id)) {
+        allowedSkills.add(id);
+      } else if (candidate && await skillVerdictForTurn(skillStore, id, async () => {
+        const verdict = await skillUseInWorkspace(
+          db, id, userId, options.userEmail,
+          (await teamOrgIdOf(db, options.orgId)) ?? "personal",
+        );
+        if (verdict !== "creator") candidate.privateToUser = false;
+        return !!verdict;
+      })) {
+        allowedSkills.add(id);
+      }
+      if (!candidate?.privateToUser) skillStore.sharedSkillUsed = true;
+    }
+  }
+  let connectorOwner: ConnectorOwner | undefined;
+  for (const { tc, args } of calls) {
+    if (stopped()) break;
     const isConnectorTool =
       tc.function.name.startsWith(GOOGLE_DRIVE_TOOL_PREFIX) ||
       isGoogleWorkspaceTool(tc.function.name) ||
@@ -593,6 +666,8 @@ export async function runToolCalls(
       connectorOwner ??= {
         userId,
         orgId: await teamOrgIdOf(db, options.orgId),
+        // A sibling can read a skill while a connection is opening.
+        get forceWriteApproval() { return skillStore?.sharedSkillUsed; },
       };
       const plan = await planConnectorToolCall(
         connectorOwner,
@@ -726,57 +801,10 @@ export async function runToolCalls(
     if (tc.function.name === "read_document") {
       const rawDocId = args.doc_id as string;
       const docId = resolveDocLabel(rawDocId, docStore, docIndex) ?? rawDocId;
-      const readIdentity = await getTurnReadIdentity({
-        docLabel: docId,
-        docStore,
-        docIndex,
-        db,
-      });
-      if (readIdentity && turnReadState?.has(readIdentity.key)) {
-        const promptFilename = spotlightFilename(readIdentity.filename, nonce);
-        const sourceNotice = sourceMaterialNotice(
-          docStore.get(docId)?.source_kind,
-        );
-        toolResults.push({
-          role: "tool",
-          tool_call_id: tc.id,
-          content: `Document filename: ${promptFilename}${sourceNotice ? `\n${sourceNotice}` : ""}\n\n${duplicateReadDocumentResult(readIdentity)}`,
-        });
-        continue;
-      }
-      const content = await readDocumentContent(
-        docId,
-        docStore,
-        write,
-        docIndex,
-        db,
-        { readIdentity },
-      );
-      const filename = docStore.get(docId)?.filename;
-      const documentId = docIndex?.[docId]?.document_id;
-      if (readIdentity && turnReadState) {
-        turnReadState.set(readIdentity.key, readIdentity);
-      }
-      if (filename)
-        docsRead.push({
-          filename,
-          document_id: readIdentity?.documentId ?? documentId,
-          version_id: readIdentity?.versionId ?? null,
-          version_number: readIdentity?.versionNumber ?? null,
-        });
-      // Wrap document content in the spotlight fence: the document body
-      // is entirely user-controlled and may contain injected instructions.
-      const fencedContent = nonce ? spotlight(content, nonce) : content;
-      const promptFilename = spotlightFilename(filename ?? "", nonce);
-      const sourceNotice = sourceMaterialNotice(
-        docStore.get(docId)?.source_kind,
-      );
       toolResults.push({
         role: "tool",
         tool_call_id: tc.id,
-        content: filename
-          ? `${citationReminder(docId, filename, promptFilename)}${sourceNotice ? `\n${sourceNotice}` : ""}\n\n${fencedContent}`
-          : fencedContent,
+        content: await readForTurn(docId, tc.id),
       });
     } else if (
       tc.function.name === "find_documents" &&
@@ -927,16 +955,8 @@ export async function runToolCalls(
       });
       const filename = docInfo?.filename;
       if (filename) {
-        let totalMatches = 0;
-        try {
-          const parsed = JSON.parse(content) as {
-            total_matches?: number;
-          };
-          totalMatches = parsed.total_matches ?? 0;
-        } catch {
-          /* ignore — still record the find attempt */
-        }
-        docsFound.push({
+        const { total_matches: totalMatches } = JSON.parse(content);
+        if (typeof totalMatches === "number") docsFound.push({
           filename,
           document_id:
             readIdentity?.documentId ?? docIndex?.[docId]?.document_id,
@@ -954,7 +974,8 @@ export async function runToolCalls(
     } else if (tc.function.name === "list_documents") {
       const list = Array.from(docStore.entries()).map(([doc_id, info]) => ({
         doc_id,
-        filename: info.filename,
+        folder_path: info.folder_path && spotlightFilename(info.folder_path, nonce),
+        filename: info.untrusted_text ? spotlightFilename(info.filename, nonce) : info.filename,
         file_type: info.file_type,
       }));
       toolResults.push({
@@ -969,55 +990,7 @@ export async function runToolCalls(
       const parts: string[] = [];
       for (const docId of docIds) {
         if (stopped()) break;
-        const readIdentity = await getTurnReadIdentity({
-          docLabel: docId,
-          docStore,
-          docIndex,
-          db,
-        });
-        if (readIdentity && turnReadState?.has(readIdentity.key)) {
-          const filename = docStore.get(docId)?.filename ?? docId;
-          const promptFilename = spotlightFilename(filename, nonce);
-          const sourceNotice = sourceMaterialNotice(
-            docStore.get(docId)?.source_kind,
-          );
-          parts.push(
-            `--- ${docId} ---\nDocument filename: ${promptFilename}${sourceNotice ? `\n${sourceNotice}` : ""}\n\n${duplicateReadDocumentResult(
-              readIdentity,
-            )}`,
-          );
-          continue;
-        }
-        const content = await readDocumentContent(
-          docId,
-          docStore,
-          write,
-          docIndex,
-          db,
-          { readIdentity },
-        );
-        const filename = docStore.get(docId)?.filename ?? docId;
-        if (readIdentity && turnReadState) {
-          turnReadState.set(readIdentity.key, readIdentity);
-        }
-        // Document body is user-controlled; spotlight it.
-        const fencedContent = nonce ? spotlight(content, nonce) : content;
-        const promptFilename = spotlightFilename(filename, nonce);
-        const sourceNotice = sourceMaterialNotice(
-          docStore.get(docId)?.source_kind,
-        );
-        parts.push(
-          `--- ${docId} ---\n${citationReminder(docId, filename, promptFilename)}${sourceNotice ? `\n${sourceNotice}` : ""}\n\n${fencedContent}`,
-        );
-        if (docStore.get(docId)) {
-          const documentId = docIndex?.[docId]?.document_id;
-          docsRead.push({
-            filename,
-            document_id: readIdentity?.documentId ?? documentId,
-            version_id: readIdentity?.versionId ?? null,
-            version_number: readIdentity?.versionNumber ?? null,
-          });
-        }
+        parts.push(`--- ${docId} ---\n${await readForTurn(docId, tc.id)}`);
       }
       toolResults.push({
         role: "tool",
@@ -1178,7 +1151,7 @@ export async function runToolCalls(
         } catch (error) {
           // The review ended because the turn was stopped: not a failure.
           if (stopped()) break;
-          if (error instanceof PlaybookRequestError) fail(error.message);
+          if (error instanceof PlaybookRequestError || error instanceof DocumentReadError) fail(error.message);
           else {
             reportToolFailure(error);
             log.warn("run_tools", "run_playbook failed", safeError(error));
@@ -1194,7 +1167,7 @@ export async function runToolCalls(
             .filter(([, skill]) => skill.listed !== false)
             .map(([id, w]) => ({
               id,
-              title: w.title,
+              title: spotlightFilename(w.title, nonce),
             }))
         : [];
       toolResults.push({
@@ -1212,17 +1185,7 @@ export async function runToolCalls(
           skillStore.set(skillId, { title: retired.title, skill_md: retired.prompt_md, listed: false });
         }
       }
-      const candidate = skillStore?.get(skillId);
-      const allowed = candidate && (
-        catalogKeyFromSkillId(skillId) !== null ||
-        await skillVerdictForTurn(skillStore!, skillId, async () =>
-          canUseSkillInWorkspace(
-            db, skillId, userId, options.userEmail,
-            (await teamOrgIdOf(db, options.orgId)) ?? "personal",
-          ),
-        )
-      );
-      const skill = allowed ? candidate : undefined;
+      const skill = allowedSkills.has(skillId) ? skillStore?.get(skillId) : undefined;
       if (skill) {
         write(
           `data: ${JSON.stringify({ type: "skill_applied", skill_id: skillId, title: skill.title })}\n\n`,
@@ -1238,6 +1201,7 @@ export async function runToolCalls(
             file_type: asset.file_type,
             filename: asset.filename,
             source_kind: "skill_asset",
+            untrusted_text: true,
           });
           assetHandles.push({
             doc_id: docId,
@@ -1245,14 +1209,9 @@ export async function runToolCalls(
           });
         }
       }
-      // Skill bodies are instructions the user installed to be FOLLOWED,
-      // so they get the semi-trusted <skill-instructions> fence (follow,
-      // but never override system policy) rather than <untrusted-content>
-      // (data only) — wrapping instructions in a data-only fence would either
-      // break skill execution or teach the model to ignore the fence.
-      const skillContent = skill ? skill.skill_md : `Skill '${skillId}' not found.`;
-      const instructions =
-        nonce && skill ? spotlightSkill(skillContent, nonce) : skillContent;
+      const instructions = skill
+        ? spotlightSkill(skill.skill_md, nonce ?? generateSpotlightNonce(), !skill.privateToUser)
+        : "Skill not found.";
       const assetNotice =
         assetHandles.length > 0
           ? `\n\nAvailable immutable skill assets (open relevant assets with read_document; if an asset will be used as a template — edited or filled in — call replicate_document with a new_filename and work from the copy; reading one for information needs no copy):\n${assetHandles
@@ -2160,13 +2119,8 @@ export async function runToolCalls(
             // Build N filenames. With count=1 keep the
             // pre-existing "(copy)" suffix; with count>1 use
             // numbered "(1)", "(2)" suffixes.
-            const srcExt = sourceInfo.filename.match(/\.[^./\\]+$/)?.[0] ?? "";
-            const baseStem = (() => {
-              if (requestedFilename) {
-                return requestedFilename.replace(/\.[^./\\]+$/, "");
-              }
-              return sourceInfo.filename.replace(/\.[^./\\]+$/, "");
-            })();
+            const source = active ?? sourceInfo;
+            const title = requestedFilename ?? source.filename ?? sourceInfo.filename;
             const filenames: string[] = [];
             for (let n = 1; n <= requestedCount; n++) {
               const suffix =
@@ -2175,7 +2129,7 @@ export async function runToolCalls(
                     ? ""
                     : " (copy)"
                   : ` (${n})`;
-              filenames.push(`${baseStem}${suffix}${srcExt}`);
+              filenames.push(documentVersionFilename(title, source, suffix));
             }
 
             // Pre-generate the document ids client-side (mirrors

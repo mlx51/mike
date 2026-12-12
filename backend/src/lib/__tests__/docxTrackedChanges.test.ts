@@ -35,6 +35,17 @@ async function readDocumentXml(bytes: Buffer): Promise<string> {
 }
 
 describe("extractDocxBodyText", () => {
+    it("reads nested inline content and preserves separators in accepted text", async () => {
+        const bytes = await makeDocx(`
+            <w:p><w:r><w:t>Buyer: </w:t></w:r>
+                <w:sdt><w:sdtContent><w:r><w:t>Acme</w:t></w:r></w:sdtContent></w:sdt>
+                <w:hyperlink><w:r><w:t> legal@acme.com</w:t></w:r></w:hyperlink></w:p>
+            <w:p><w:r><w:t>1.1</w:t><w:tab/><w:t>Definitions</w:t><w:br/><w:t>Next line</w:t></w:r></w:p>
+            <w:p><w:smartTag><w:customXml><w:fldSimple><w:ins><w:r><w:t>2026</w:t></w:r></w:ins>
+                <w:del><w:r><w:t>removed</w:t></w:r></w:del></w:fldSimple></w:customXml></w:smartTag></w:p>`);
+        expect(await extractDocxBodyText(bytes)).toBe("Buyer: Acme legal@acme.com\n1.1\tDefinitions\nNext line\n2026");
+    });
+
     it("joins paragraph texts with newlines", async () => {
         const bytes = await makeDocx(para("First paragraph.") + para("Second."));
         await expect(extractDocxBodyText(bytes)).resolves.toBe(
@@ -86,6 +97,32 @@ describe("extractDocxBodyText", () => {
 });
 
 describe("applyTrackedEdits", () => {
+    it("does not discard conflicting context to match a different clause", async () => {
+        const bytes = await makeDocx(
+            para("12.1 The Supplier shall indemnify the Customer against third-party IP claims.") +
+            para("12.2 The Supplier shall promptly indemnify the Customer against losses arising from data breaches."),
+        );
+        const result = await applyTrackedEdits(bytes, [{
+            find: "indemnify", replace: "defend",
+            context_before: "Supplier shall ", context_after: " the Customer against losses arising",
+        }]);
+        expect(result.changes).toEqual([]);
+        expect(result.errors[0].reason).toContain("Could not locate");
+        expect(await extractDocxBodyText(result.bytes)).toEqual(await extractDocxBodyText(bytes));
+    });
+
+    it("does not strip an inline wrapper or separators when rebuilding a paragraph", async () => {
+        const bytes = await makeDocx(`<w:p><w:hyperlink><w:r><w:t>Acme</w:t></w:r></w:hyperlink>
+            <w:r><w:tab/><w:t>fee</w:t><w:br/><w:t>due</w:t></w:r></w:p>`);
+        const result = await applyTrackedEdits(bytes, [
+            { find: "Acme", replace: "Client", context_before: "", context_after: "" },
+            { find: "fee", replace: "rent", context_before: "Acme ", context_after: " due" },
+        ]);
+        expect(result.errors).toEqual([{ index: 0, reason: expect.stringContaining("link") }]);
+        expect(await readDocumentXml(result.bytes)).toContain("<w:hyperlink>");
+        expect(await extractDocxBodyText(result.bytes)).toBe("Acme\trent\ndue");
+    });
+
     it("emits a w:del/w:ins pair for a replacement and reports the change", async () => {
         const bytes = await makeDocx(para("The fee is ten dollars."));
         const result = await applyTrackedEdits(bytes, [

@@ -1,5 +1,6 @@
 "use client";
 
+import { loginNext } from "@/app/lib/authRedirects";
 import { useState } from "react";
 import { GoogleIconUI, PillButtonUI } from "@mike/ui";
 import { startGoogleOAuth } from "@/app/lib/authApi";
@@ -36,7 +37,7 @@ export function GoogleAuthButton({
         onError(null);
 
         try {
-            const { url } = await startGoogleOAuth("/onboarding/profile");
+            const { url } = await startGoogleOAuth(loginNext());
             window.location.assign(url);
         } catch (error: unknown) {
             // A provider error message ("invalid_client", a stack line) is

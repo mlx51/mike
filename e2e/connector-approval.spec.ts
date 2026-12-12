@@ -105,7 +105,7 @@ for (const liveConnector of [false, "calendar", "drive"] as const) {
         const sent: unknown[] = [];
         (window as Window & { sentBodies?: unknown[] }).sentBodies = sent;
         const originalFetch = window.fetch.bind(window);
-        window.fetch = (input, init) => {
+        window.fetch = async (input, init) => {
           const url = input instanceof Request ? input.url : String(input);
           const path = new URL(url, location.href).pathname;
           if (!path.startsWith("/api/")) return originalFetch(input, init);
@@ -175,8 +175,9 @@ for (const liveConnector of [false, "calendar", "drive"] as const) {
                     },
                   ],
             });
-          if (path === "/api/chat" && init?.method === "POST") {
-            sent.push(JSON.parse(String(init.body)));
+          const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+          if (path === "/api/chat" && method === "POST") {
+            sent.push(await new Request(input, init).json());
             const encoder = new TextEncoder();
             const stream = new ReadableStream({
               start(controller) {

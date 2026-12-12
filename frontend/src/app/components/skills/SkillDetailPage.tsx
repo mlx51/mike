@@ -35,7 +35,8 @@ import { reportFault,
   userFacingApiError,
   type Operation,
 } from "@/app/lib/userFacingError";
-import { useAssignLatest, useLatestRef } from "@/app/hooks/useLatestRef";
+import { useSkillPromptSession } from "@/app/contexts/SkillPromptSession";
+import { useAssignLatest } from "@/app/hooks/useLatestRef";
 import { UseSkillModal } from "@/app/components/skills/UseSkillModal";
 import { SkillEditColumnModal } from "@/app/components/skills/SkillEditColumnModal";
 import { SkillColumnViewModal } from "@/app/components/skills/SkillColumnViewModal";
@@ -61,7 +62,7 @@ import { OpenSourceSkillModal } from "@/app/components/skills/OpenSourceSkillMod
 import { PageHeader } from "@/app/components/shared/PageHeader";
 import { OpenPage } from "@/app/components/shared/PageSheet";
 import { EmptyState } from "@/app/components/ui/empty-state";
-import { PillButtonUI, TabPillButtonUI } from "@mike/ui";
+import { PillButtonUI, TabPillButtonUI, SkillPromptConflictUI } from "@mike/ui";
 import {
   EDITOR_SURFACE_CLASS,
 } from "@/app/components/ui/liquid-surface";
@@ -167,14 +168,13 @@ export function SkillDetailPage({ id, skillType }: Props) {
 
   const skillRole = roleFromLoaded(skill);
   const readOnly =
-    (skill?.is_system ?? false) || !can(skillRole, "content.edit");
+    skill?.is_system === true || skill?.allow_edit === false || !can(skillRole, "content.edit");
   const canShare = can(skillRole, "access.manage");
   const canOpenSource =
     SKILL_CONTRIBUTIONS_ENABLED && canShare && skill?.is_system !== true;
 
   // Editor state
   const [promptMd, setPromptMd] = useState("");
-  const promptMdRef = useLatestRef(promptMd);
   const [columns, setColumns] = useState<ColumnConfig[]>([]);
   const [assetsUploading, setAssetsUploading] = useState(false);
   const [assetsSelected, setAssetsSelected] = useState(false);
@@ -209,7 +209,30 @@ export function SkillDetailPage({ id, skillType }: Props) {
         : null;
     setSaveStatus(status);
   }, []);
-  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autosave = useSkillPromptSession();
+  const promptRevision = useRef<string | undefined>(undefined);
+  const [promptConflict, setPromptConflict] = useState(false);
+
+  useEffect(() => {
+    const unsubscribe = autosave.subscribe({
+      saved: (skillId, prompt) => {
+        if (skillId !== id) return;
+        promptRevision.current = prompt.prompt_revision;
+        showSaveStatus("saved");
+      },
+      failed: (skillId, _error, conflict) => {
+        if (skillId !== id) return false;
+        showSaveStatus("error");
+        if (conflict) setPromptConflict(true);
+        return conflict;
+      },
+    });
+    return () => {
+      unsubscribe();
+      if (!autosave.draft(id)?.failed) autosave.flush(id);
+      if (saveStatusTimerRef.current) clearTimeout(saveStatusTimerRef.current);
+    };
+  }, [id, autosave, showSaveStatus]);
 
   // Column selection
   const [selectedColIndices, setSelectedColIndices] = useState<number[]>([]);
@@ -297,20 +320,29 @@ export function SkillDetailPage({ id, skillType }: Props) {
   // Load skill
   // ---------------------------------------------------------------------------
   useEffect(() => {
+    let cancelled = false;
+    const read = autosave.beginRead();
     getSkill(id)
-      .then((loaded) => {
+      .then((response) => {
+        if (cancelled) return;
+        const loaded = read.reconcile(response);
         setLoadFailed(false);
         if (loaded.metadata.type !== skillType) {
           setNotFound(true);
           return;
         }
         setSkill(loaded);
-        setPromptMd(loaded.skill_md ?? "");
+        const draft = autosave.draft(id);
+        promptRevision.current = loaded.prompt_revision;
+        setPromptMd(draft?.markdown ?? loaded.skill_md ?? "");
+        setPromptConflict(!!draft?.conflict);
+        showSaveStatus(draft?.failed ? "error" : draft ? "saving" : "idle");
         setColumns(
           (loaded.columns_config ?? []).slice().sort((a, b) => a.index - b.index),
         );
       })
       .catch((error) => {
+        if (cancelled) return;
         // A transient failure would otherwise render as "Skill not found",
         // which tells the user the wrong thing about their own data.
         // A 404 is answered by the "Skill not found." screen itself; a
@@ -330,8 +362,15 @@ export function SkillDetailPage({ id, skillType }: Props) {
         // any server fault.
         setLoadFailed(true);
       })
-      .finally(() => setLoading(false));
-  }, [id, skillType, reloadToken, retryLoad]);
+      .finally(() => {
+        read.done();
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      read.done();
+    };
+  }, [id, skillType, reloadToken, retryLoad, autosave, showSaveStatus]);
 
   const fetchSkillShares = useCallback(async () => {
     const shares = await listSkillShares(id);
@@ -361,46 +400,8 @@ export function SkillDetailPage({ id, skillType }: Props) {
   }, [id]);
 
   const retryRef = useRef<{
-    savePrompt: () => void;
     saveColumns: () => void;
   } | null>(null);
-  // ---------------------------------------------------------------------------
-  // Debounced auto-save for prompt
-  // ---------------------------------------------------------------------------
-  const persistPrompt = useCallback(
-    async (newPromptMd: string) => {
-      showSaveStatus("saving");
-      try {
-        await updateSkill(id, { skill_md: newPromptMd });
-        showSaveStatus("saved");
-      } catch (error) {
-        // An autosave that fails silently loses the user's writing without
-        // ever saying so. One notice per skill however many ticks fail,
-        // and "Retry" saves what is in the editor *now*, not the draft this
-        // tick happened to carry.
-        showSaveStatus("error");
-        notifyError(error, {
-          action: "save your changes",
-          operation: skillOperation,
-          dedupeKey: `skill-autosave:${id}`,
-          onRetry: () => retryRef.current?.savePrompt(),
-        });
-      }
-    },
-    [id, showSaveStatus],
-  );
-
-  const save = useCallback(
-    (newPromptMd: string) => {
-      if (readOnly) return;
-      if (debounceRef.current) clearTimeout(debounceRef.current);
-      showSaveStatus("saving");
-      debounceRef.current = setTimeout(() => {
-        void persistPrompt(newPromptMd);
-      }, 800);
-    },
-    [persistPrompt, readOnly, showSaveStatus],
-  );
 
   async function handleDeleteSkill() {
     if (!skill || readOnly || skill.is_owner === false) return;
@@ -425,9 +426,11 @@ export function SkillDetailPage({ id, skillType }: Props) {
   }
 
   function handlePromptChange(val: string | undefined) {
+    if (readOnly) return;
     const next = val ?? "";
     setPromptMd(next);
-    save(next);
+    if (!promptConflict) showSaveStatus("saving");
+    autosave.edit(id, next, promptRevision.current);
   }
 
   // ---------------------------------------------------------------------------
@@ -470,11 +473,7 @@ export function SkillDetailPage({ id, skillType }: Props) {
     }
   }
 
-  // "Retry" re-enters the current closures (see useLatestRef): the prompt
-  // retry must save what the editor holds now, not the draft the failing
-  // tick carried.
   useAssignLatest(retryRef, {
-    savePrompt: () => void persistPrompt(promptMdRef.current),
     saveColumns: () => {
       const attempted = lastColumnsAttemptRef.current;
       if (!attempted) return;
@@ -598,7 +597,7 @@ export function SkillDetailPage({ id, skillType }: Props) {
       onSelect: () => downloadSkillZip(skill, promptMd, columns),
     },
     {
-      label: "View and Edit details",
+      label: readOnly ? "View details" : "View and Edit details",
       icon: Pencil,
       onSelect: () => setDetailsOpen(true),
     },
@@ -857,6 +856,15 @@ export function SkillDetailPage({ id, skillType }: Props) {
           )
         }
       />
+
+      {promptConflict && (
+        <SkillPromptConflictUI
+          onDiscard={() => {
+            autosave.discardConflict(id);
+            retryLoad();
+          }}
+        />
+      )}
 
       {/* Body */}
       <div className="flex-1 min-h-0 flex flex-col">

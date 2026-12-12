@@ -109,8 +109,8 @@ async function buildDocumentsZipExport(db: Db, job: ExportBuildRequest, userId: 
     );
 
     // Access is re-checked HERE, not at enqueue time: the payload's ids are
-    // stale by definition (a share can be revoked while the job waits), so a
-    // doc the user can no longer read is skipped. One checker shares each
+    // stale by definition (a share can be revoked while the job waits).
+    // An incomplete ZIP must never be published. One checker shares each
     // project/skill verdict across its documents, and the active
     // versions are resolved in batches — 500 documents used to cost two
     // sequential round trips each before the first download.
@@ -118,14 +118,16 @@ async function buildDocumentsZipExport(db: Db, job: ExportBuildRequest, userId: 
     const readable = (
         await mapWithConcurrency(rawDocs, 5, async (doc) => ((await check(doc)).ok ? doc : null))
     ).filter((doc): doc is ExportDocument => doc !== null);
+    if (readable.length !== new Set(documentIds).size) {
+        throw new NonRetryableJobError(`[export.build] missing or inaccessible documents for job ${job.id}`);
+    }
     await attachActiveVersionPaths(db, readable);
 
     const JSZip = (await import("jszip")).default;
     const zip = new JSZip();
     const usedNames = new Set<string>();
-    let added = 0;
     for (const doc of readable) {
-        if (!doc.storage_path) continue;
+        if (!doc.storage_path) throw new Error(`[export.build] missing active file for job ${job.id}`);
         const active = {
             storage_path: doc.storage_path,
             filename: doc.filename ?? "Untitled document",
@@ -133,8 +135,7 @@ async function buildDocumentsZipExport(db: Db, job: ExportBuildRequest, userId: 
             source: doc.source ?? null,
         };
         const raw = await downloadFile(active.storage_path);
-        if (!raw)
-            continue;
+        if (!raw) throw new Error(`[export.build] missing document bytes for job ${job.id}`);
         // Sequential, unlike the sync route's Promise.all: this path exists
         // for selections large enough that fetching every file at once is
         // what would blow the memory ceiling.
@@ -149,10 +150,6 @@ async function buildDocumentsZipExport(db: Db, job: ExportBuildRequest, userId: 
             ),
             Buffer.from(raw),
         );
-        added++;
-    }
-    if (added === 0) {
-        throw new Error(`[export.build] no accessible documents for job ${job.id}`);
     }
     return {
         body: await zip.generateAsync({

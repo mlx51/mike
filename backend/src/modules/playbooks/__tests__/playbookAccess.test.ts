@@ -78,6 +78,42 @@ beforeEach(() => {
   );
 });
 describe("playbook access and autosave", () => {
+  it("rejects a second editor's stale save and preserves the first edit", async () => {
+    const { db } = database([book()]);
+    const base = await getPlaybook("owner", "book", db);
+    const access = { visibility: base.visibility, expectedUpdatedAt: base.updatedAt };
+    const saved = await updatePlaybookContent("owner", "book", blankPlaybookContent("First"), db, access);
+    await expect(updatePlaybookContent("owner", "book", blankPlaybookContent("Stale"), db, access))
+      .rejects.toMatchObject({ status: 409 });
+    expect((await getPlaybook("owner", "book", db)).content.name).toBe("First");
+    const next = await updatePlaybookContent("owner", "book", blankPlaybookContent("Second"), db,
+      { expectedUpdatedAt: saved.updatedAt });
+    expect(next.content.name).toBe("Second");
+    expect(next.updatedAt).not.toBe(saved.updatedAt);
+  });
+
+  it("rejects overlong instructions before starting a review", async () => {
+    const { db, tables } = database([book()]);
+    await expect(reviewWithPlaybook({
+      userId: "owner", playbookId: "book", model: "claude-opus-5", reviewMode: "strict",
+      documentText: "Contract", instructions: "x".repeat(8_001), db,
+    })).rejects.toThrow(/8,000/);
+    expect(tables.playbook_runs).toHaveLength(0);
+    expect(completeText).not.toHaveBeenCalled();
+  });
+
+  it("rejects a review stopped at the output limit before saving partial findings", async () => {
+    const { db, tables } = database([book()]);
+    completeText.mockImplementationOnce(async (params) => {
+      params.onFinishReason?.("length");
+      return '{"summary":"Looks fine","findings":[]}';
+    });
+    await expect(reviewWithPlaybook({
+      userId: "owner", playbookId: "book", model: "claude-opus-5", reviewMode: "strict",
+      documentText: "Contract", db,
+    })).rejects.toThrow(/output limit/);
+    expect(tables.playbook_runs[0]).toMatchObject({ status: "failed" });
+  });
   it("allows a named personal recipient to read, without exposing the recipient list", async () => {
     const { db } = database([
       book({ shared_with: ["reader@example.com", "private@example.com"] }),

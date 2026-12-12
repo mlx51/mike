@@ -41,6 +41,29 @@ describe("diffWords", () => {
     expect(diffWords("", "")).toEqual([]);
   });
 
+  it("limits a long clause redline to the changed word", () => {
+    const before = "term ".repeat(165) + "shall" + " term".repeat(165);
+    const after = before.replace("shall", "may");
+    const diff = diffWords(before, after);
+    expect(diff.filter((part) => part.type !== "equal")).toEqual([
+      { type: "removed", text: "shall" }, { type: "added", text: "may" },
+    ]);
+    expect(rebuild(diff, "before")).toBe(before);
+    expect(rebuild(diff, "after")).toBe(after);
+  });
+
+  it.each(["first", "last"])("keeps the unchanged text when only the %s word of a long clause changes", (edge) => {
+    const terms = "terms ".repeat(350);
+    const before = edge === "first" ? "Old " + terms : terms + "Old";
+    const after = before.replace("Old", "New");
+    const diff = diffWords(before, after);
+    expect(diff.filter((part) => part.type !== "equal")).toEqual([
+      { type: "removed", text: "Old" }, { type: "added", text: "New" },
+    ]);
+    expect(rebuild(diff, "before")).toBe(before);
+    expect(rebuild(diff, "after")).toBe(after);
+  });
+
   it("falls back to a whole replacement for very long text", () => {
     const before = "word ".repeat(1000);
     const after = "other ".repeat(1000);

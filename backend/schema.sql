@@ -12591,6 +12591,1722 @@ revoke all on function public.publish_playbook_review(uuid, uuid, text, jsonb, u
 grant execute on function public.publish_playbook_review(uuid, uuid, text, jsonb, uuid, uuid, text, jsonb, jsonb)
   to service_role;
 
+-- 20261212_04_chat_overview_indexes.sql
+-- Migration date: 2026-12-12
+-- Build the two activity indexes online before switching get_chats_overview.
+
+create index if not exists chats_standalone_user_activity_idx
+  on public.chats(user_id, updated_at desc, id)
+  where project_id is null and archived_at is null;
+
+create index if not exists chats_project_activity_idx
+  on public.chats(project_id, updated_at desc, id)
+  where project_id is not null and archived_at is null;
+
+-- 20261212_05_chat_overview_pages.sql
+-- Migration date: 2026-12-12
+
+create or replace function public.get_chats_overview(
+  p_user_id text,
+  p_user_email text,
+  p_limit integer default null,
+  p_offset integer default 0,
+  p_before_updated_at timestamptz default null,
+  p_before_id uuid default null,
+  p_workspace text default null
+)
+returns table (
+  id uuid,
+  project_id uuid,
+  user_id text,
+  title text,
+  model text,
+  created_at timestamptz,
+  updated_at timestamptz,
+  project_name text,
+  is_owner boolean,
+  access_role text
+)
+language sql
+stable
+set search_path = public
+as $$
+-- Who is asking. The API passes the account id as text and the ladder only
+-- ever compares it as text, so a value that is not a uuid matches no creator;
+-- grants are stored lowercased.
+with actor as materialized (
+  select
+    case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+         then p_user_id::uuid end as id,
+    case when coalesce(p_user_email, '') <> '' then lower(p_user_email) end as email
+),
+-- The caller's organizations, plus the one derived fact the private-content
+-- fallback needs (can_access_org_private_content, inlined).
+membership as materialized (
+  select m.org_id, m.role,
+         (o.kind = 'team' and o.deleted_at is null
+          and (m.role = 'owner' or (m.role = 'admin' and m.can_access_private_content))) as opens_private
+  from public.org_members m
+  join public.organizations o on o.id = m.org_id
+  where m.user_id = (select id from actor)
+),
+-- Projects worth a verdict. Each indexed lookup is a superset of one branch
+-- of project_access_role, so no reachable project is missed; the verdict
+-- below removes the rest.
+project_candidates as materialized (
+  select p.id from public.projects p where p.user_id = (select id from actor)
+  union
+  select p.id from public.projects p join membership m on m.org_id = p.org_id
+  union
+  select g.project_id from public.project_access_grants g where g.email = (select email from actor)
+  union
+  select x.item_id from public.org_private_content_access x
+    where x.user_id = (select id from actor) and x.kind = 'project'
+),
+-- project_access_role, set-based: the same branches in the same order, one
+-- row per candidate. The coalesce is its org_private_access_role fallback
+-- (a private project the caller opened as an owner or permitted admin).
+reachable_projects as materialized (
+  select p.id, p.name,
+    coalesce(
+      case
+        when p.org_id is not null and (o.id is null or o.deleted_at is not null) then null
+        when p.archived_at is not null then null
+        when p.org_id is not null then
+          case
+            when m.org_id is null then null
+            when p.user_id = (select id from actor) then 'owner'
+            when m.role = 'owner' and (p.visibility = 'organization'
+                 or public.project_is_ownerless(p.id, p.user_id, p.org_id)) then 'owner'
+            when ov.role = 'deny' then null
+            when ov.role in ('owner', 'editor', 'viewer') then ov.role
+            when p.visibility = 'organization' then 'editor'
+          end
+        when p.user_id = (select id from actor) then 'owner'
+        else g.role
+      end,
+      case when x.item_id is not null and m.opens_private
+                and p.archived_at is null and p.visibility = 'private' then 'viewer' end
+    ) as role
+  from project_candidates c
+  join public.projects p on p.id = c.id
+  left join public.organizations o on o.id = p.org_id
+  left join membership m on m.org_id = p.org_id
+  left join public.project_org_access_overrides ov
+    on ov.project_id = p.id and ov.org_id = p.org_id and ov.user_id = (select id from actor)
+  left join public.project_access_grants g on g.project_id = p.id and g.email = (select email from actor)
+  left join public.org_private_content_access x
+    on x.org_id = p.org_id and x.user_id = (select id from actor) and x.kind = 'project' and x.item_id = p.id
+),
+-- Direct chat grants and opened private chats for the caller; both tiny.
+granted_chats as materialized (
+  select g.chat_id, g.role from public.chat_access_grants g where g.email = (select email from actor)
+),
+opened_chats as materialized (
+  select x.org_id, x.item_id from public.org_private_content_access x
+  where x.user_id = (select id from actor) and x.kind = 'chat'
+),
+-- Each source only needs enough visible rows to fill the requested page,
+-- including any skipped offset. An unbounded request still returns all rows.
+page as (
+  select case when p_limit is not null then
+    greatest(1, least(p_limit, 100)) + greatest(coalesce(p_offset, 0), 0)::bigint
+  end as wanted
+),
+-- Keep each scope's index condition next to the cursor, without collecting
+-- all chats. Only standalone chats require active team membership here.
+-- The project verdict already includes membership and private access.
+eligible as not materialized (
+  select c.id, c.project_id, c.user_id, c.title, c.model, c.created_at, c.updated_at,
+         c.org_id, m.opens_private
+  from public.chats c
+  left join public.organizations o on o.id = c.org_id
+  left join membership m on m.org_id = c.org_id
+  where c.archived_at is null
+    and public.workspace_matches(p_workspace, c.org_id)
+    and (c.org_id is null or (o.id is not null and o.deleted_at is null))
+    and (c.project_id is not null or o.kind is distinct from 'team' or m.org_id is not null)
+    and c.updated_at <= coalesce(p_before_updated_at, 'infinity'::timestamptz)
+    and (p_before_updated_at is null or c.updated_at < p_before_updated_at or c.id > p_before_id)
+),
+-- The three branches are disjoint. Project chats use the project verdict
+-- even for their author. A direct grant outranks opened private access.
+candidates as (
+  (select c.*, null::text as project_name, 'owner'::text as access_role
+   from eligible c
+   where c.project_id is null and c.user_id = (select id from actor)
+   order by c.updated_at desc, c.id
+   limit (select wanted from page))
+  union all
+  select c.*, rp.name, rp.role
+  from reachable_projects rp
+  cross join lateral (
+    select * from eligible c
+    where c.project_id = rp.id
+    order by c.updated_at desc, c.id
+    limit (select wanted from page)
+  ) c
+  where rp.role is not null
+  union all
+  select c.*, null::text, coalesce(g.role, 'viewer')
+  from (select chat_id from granted_chats union select item_id from opened_chats) shared
+  join eligible c on c.id = shared.chat_id
+  left join granted_chats g on g.chat_id = c.id
+  left join opened_chats x on x.item_id = c.id and x.org_id = c.org_id
+  where c.project_id is null
+    and (c.user_id = (select id from actor)) is not true
+    and (g.role is not null or (x.item_id is not null and c.opens_private))
+)
+select c.id, c.project_id, c.user_id::text, c.title, c.model, c.created_at, c.updated_at,
+       c.project_name, coalesce(c.user_id = (select id from actor), false), c.access_role
+from candidates c
+order by c.updated_at desc, c.id
+limit case when p_limit is null then null else greatest(1, least(p_limit, 100)) end
+offset greatest(coalesce(p_offset, 0), 0);
+$$;
+
+-- 20261212_06_publish_document_edits.sql
+-- Migration date: 2026-12-12
+-- contract: No prior release could call this new function. Limit access at creation.
+-- A document's active pointer and the bytes beneath that pointer can change
+-- independently. Lock parent then source, matching publish_playbook_review.
+-- The authorized backend has already uploaded to a new, unique storage key.
+create or replace function public.publish_document_edits(
+  p_document_id uuid,
+  p_expected_version_id uuid,
+  p_expected_storage_path text,
+  p_expected_sha256 text,
+  p_reuse boolean,
+  p_version jsonb,
+  p_edits jsonb
+) returns jsonb
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  v_current uuid;
+  v_version_id uuid;
+  v_number integer;
+  v_filename text;
+  v_created jsonb;
+  v_path text := p_version->>'storage_path';
+  v_hash text := p_version->>'content_sha256';
+  v_size integer := (p_version->>'size_bytes')::integer;
+begin
+  if p_reuse is null or p_expected_version_id is null or p_expected_storage_path is null
+     or nullif(v_path, '') is null or v_path = p_expected_storage_path
+     or v_hash is null or v_hash !~ '^[a-f0-9]{64}$' or v_size is null or v_size <= 0
+     or jsonb_typeof(p_edits) is distinct from 'array'
+     or (not p_reuse and jsonb_array_length(p_edits) = 0) then
+    raise exception 'invalid_document_publication' using errcode = '22023';
+  end if;
+
+  select current_version_id into v_current from public.documents
+    where id = p_document_id for update;
+  if not found or v_current is distinct from p_expected_version_id then
+    return jsonb_build_object('disposition', 'source_changed');
+  end if;
+  -- Autosave updates this row directly. Its row lock makes us wait for an
+  -- in-flight save and recheck the predicate against its committed result.
+  -- Legacy versions may have no hash, so the immutable path matters too.
+  select version_number, filename into v_number, v_filename
+    from public.document_versions
+    where id = v_current and document_id = p_document_id and deleted_at is null
+      and storage_path = p_expected_storage_path
+      and content_sha256 is not distinct from p_expected_sha256
+    for update;
+  if not found then
+    return jsonb_build_object('disposition', 'source_changed');
+  end if;
+
+  if p_reuse then
+    -- Later edits in one turn rewrite the current version, keeping its
+    -- identity. Its cleanup and text-revision triggers still run.
+    v_version_id := v_current;
+    update public.document_versions set
+      storage_path = v_path, content_sha256 = v_hash, size_bytes = v_size,
+      file_type = 'docx', pdf_storage_path = null, page_count = null
+      where id = v_version_id;
+  else
+    -- Inherit the locked active version's name even after a restore or rename.
+    v_filename := coalesce(nullif(btrim(v_filename), ''), 'Untitled document');
+    v_created := public.create_document_version(p_document_id, jsonb_build_object(
+      'source', 'assistant_edit', 'storage_path', v_path, 'content_sha256', v_hash,
+      'file_type', 'docx', 'size_bytes', v_size, 'filename', v_filename
+    ), false);
+    v_version_id := (v_created->>'id')::uuid;
+    v_number := (v_created->>'version_number')::integer;
+  end if;
+
+  insert into public.document_edits(
+    id, document_id, version_id, change_id, del_w_id, ins_w_id,
+    deleted_text, inserted_text, context_before, context_after
+  )
+  select e.id, p_document_id, v_version_id, e.change_id, e.del_w_id, e.ins_w_id,
+    e.deleted_text, e.inserted_text, e.context_before, e.context_after
+  from jsonb_to_recordset(p_edits) as e(
+    id uuid, change_id text, del_w_id text, ins_w_id text,
+    deleted_text text, inserted_text text, context_before text, context_after text
+  );
+
+  if not p_reuse and not public.activate_document_version(p_document_id, v_version_id) then
+    raise exception 'document_activation_failed' using errcode = 'P0002';
+  end if;
+  return jsonb_build_object('disposition', 'published', 'version_id', v_version_id,
+    'version_number', v_number, 'filename', v_filename);
+end;
+$$;
+revoke all on function public.publish_document_edits(uuid, uuid, text, text, boolean, jsonb, jsonb)
+  from public, anon, authenticated;
+grant execute on function public.publish_document_edits(uuid, uuid, text, text, boolean, jsonb, jsonb)
+  to service_role;
+
+-- 20261212_07_folder_path_case.sql
+-- Migration date: 2026-12-12
+-- Keep the normalized index lookup, but only reuse a case-exact sibling.
+-- Both create-or-replace definitions retain existing grants.
+create or replace function public.resolve_project_folder_path(
+  target_project_id uuid,
+  target_user_id uuid,
+  base_folder_id uuid,
+  path_segments text[],
+  conflict_resolution text default 'error'
+)
+returns jsonb
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  current_parent_id uuid := base_folder_id;
+  folder_row public.project_subfolders%rowtype;
+  resolved_folders jsonb := '[]'::jsonb;
+  segment text;
+  resolved_name text;
+  first_resolved_name text;
+  candidate_name text;
+  suffix integer;
+  segment_index integer;
+begin
+  if conflict_resolution not in ('error', 'reuse', 'rename') then
+    raise exception 'Invalid folder conflict resolution';
+  end if;
+  if coalesce(array_length(path_segments, 1), 0) = 0
+     or array_length(path_segments, 1) > 100 then
+    raise exception 'Folder path must contain between 1 and 100 segments';
+  end if;
+  if base_folder_id is not null and not exists (
+    select 1 from public.project_subfolders
+    where id = base_folder_id and project_id = target_project_id
+  ) then
+    raise exception 'Parent folder not found';
+  end if;
+
+  perform pg_advisory_xact_lock(
+    hashtextextended('project-folder-path:' || target_project_id::text, 0)
+  );
+
+  for segment_index in 1..array_length(path_segments, 1) loop
+    segment := btrim(path_segments[segment_index]);
+    if segment = '' or length(segment) > 255 then
+      raise exception 'Folder names must contain between 1 and 255 characters';
+    end if;
+    resolved_name := segment;
+
+    select * into folder_row
+    from public.project_subfolders
+    where project_id = target_project_id
+      and parent_folder_id is not distinct from current_parent_id
+      and lower(btrim(name)) = lower(segment)
+      and btrim(name) = segment
+    order by created_at, id
+    limit 1;
+
+    if folder_row.id is not null and segment_index = 1 then
+      suffix := 2;
+      loop
+        candidate_name := segment || ' (' || suffix || ')';
+        exit when not exists (
+          select 1 from public.project_subfolders
+          where project_id = target_project_id
+            and parent_folder_id is not distinct from current_parent_id
+            and lower(btrim(name)) = lower(candidate_name)
+            and btrim(name) = candidate_name
+        );
+        suffix := suffix + 1;
+      end loop;
+
+      if conflict_resolution = 'error' then
+        return jsonb_build_object(
+          'conflict', true,
+          'folder_name', folder_row.name,
+          'existing_folder_id', folder_row.id,
+          'suggested_name', candidate_name
+        );
+      elsif conflict_resolution = 'rename' then
+        folder_row := null;
+        resolved_name := candidate_name;
+      end if;
+    end if;
+
+    if folder_row.id is null then
+      insert into public.project_subfolders (
+        project_id, user_id, name, parent_folder_id
+      ) values (
+        target_project_id, target_user_id, resolved_name, current_parent_id
+      ) returning * into folder_row;
+    end if;
+
+    if segment_index = 1 then
+      first_resolved_name := folder_row.name;
+    end if;
+    current_parent_id := folder_row.id;
+    resolved_folders := resolved_folders || jsonb_build_array(to_jsonb(folder_row));
+    folder_row := null;
+  end loop;
+
+  return jsonb_build_object(
+    'conflict', false,
+    'folder_id', current_parent_id,
+    'resolved_name', first_resolved_name,
+    'folders', resolved_folders
+  );
+end;
+$$;
+
+create or replace function public.resolve_library_folder_path(
+  target_user_id uuid,
+  target_library_kind text,
+  base_folder_id uuid,
+  path_segments text[],
+  conflict_resolution text default 'error',
+  target_org_id uuid default null
+)
+returns jsonb
+language plpgsql
+security invoker
+set search_path = public
+as $$
+declare
+  current_parent_id uuid := base_folder_id;
+  folder_row public.library_folders%rowtype;
+  resolved_folders jsonb := '[]'::jsonb;
+  segment text;
+  resolved_name text;
+  first_resolved_name text;
+  candidate_name text;
+  suffix integer;
+  segment_index integer;
+begin
+  if target_library_kind not in ('file', 'template') then
+    raise exception 'Invalid library kind';
+  end if;
+  if conflict_resolution not in ('error', 'reuse', 'rename') then
+    raise exception 'Invalid folder conflict resolution';
+  end if;
+  if coalesce(array_length(path_segments, 1), 0) = 0
+     or array_length(path_segments, 1) > 100 then
+    raise exception 'Folder path must contain between 1 and 100 segments';
+  end if;
+  if base_folder_id is not null and not exists (
+    select 1 from public.library_folders
+    where id = base_folder_id
+      and user_id = target_user_id
+      and library_kind = target_library_kind
+      and org_id is not distinct from target_org_id
+  ) then
+    raise exception 'Parent folder not found';
+  end if;
+
+  perform pg_advisory_xact_lock(
+    hashtextextended(
+      'library-folder-path:' || target_user_id::text || ':' || target_library_kind
+        || ':' || coalesce(target_org_id::text, 'personal'),
+      0
+    )
+  );
+
+  for segment_index in 1..array_length(path_segments, 1) loop
+    segment := btrim(path_segments[segment_index]);
+    if segment = '' or length(segment) > 255 then
+      raise exception 'Folder names must contain between 1 and 255 characters';
+    end if;
+    resolved_name := segment;
+
+    select * into folder_row
+    from public.library_folders
+    where user_id = target_user_id
+      and library_kind = target_library_kind
+      and org_id is not distinct from target_org_id
+      and parent_folder_id is not distinct from current_parent_id
+      and lower(btrim(name)) = lower(segment)
+      and btrim(name) = segment
+    order by created_at, id
+    limit 1;
+
+    if folder_row.id is not null and segment_index = 1 then
+      suffix := 2;
+      loop
+        candidate_name := segment || ' (' || suffix || ')';
+        exit when not exists (
+          select 1 from public.library_folders
+          where user_id = target_user_id
+            and library_kind = target_library_kind
+            and org_id is not distinct from target_org_id
+            and parent_folder_id is not distinct from current_parent_id
+            and lower(btrim(name)) = lower(candidate_name)
+            and btrim(name) = candidate_name
+        );
+        suffix := suffix + 1;
+      end loop;
+
+      if conflict_resolution = 'error' then
+        return jsonb_build_object(
+          'conflict', true,
+          'folder_name', folder_row.name,
+          'existing_folder_id', folder_row.id,
+          'suggested_name', candidate_name
+        );
+      elsif conflict_resolution = 'rename' then
+        folder_row := null;
+        resolved_name := candidate_name;
+      end if;
+    end if;
+
+    if folder_row.id is null then
+      insert into public.library_folders (
+        user_id, library_kind, name, parent_folder_id, org_id
+      ) values (
+        target_user_id, target_library_kind, resolved_name, current_parent_id,
+        target_org_id
+      ) returning * into folder_row;
+    end if;
+
+    if segment_index = 1 then
+      first_resolved_name := folder_row.name;
+    end if;
+    current_parent_id := folder_row.id;
+    resolved_folders := resolved_folders || jsonb_build_array(to_jsonb(folder_row));
+    folder_row := null;
+  end loop;
+
+  return jsonb_build_object(
+    'conflict', false,
+    'folder_id', current_parent_id,
+    'resolved_name', first_resolved_name,
+    'folders', resolved_folders
+  );
+end;
+$$;
+
+-- 20261212_10_sync_tabular_cells.sql
+-- Migration date: 2026-12-12
+-- contract: No prior release used these new RPCs. Restrict grants at creation.
+-- Member departure locks the organization, then reviews and documents.
+-- A document moved out of a project can be locked before its review. Take
+-- KEY SHARE on the organization first so neither the org trigger nor a
+-- document FK check can wait on a departure while holding the review.
+-- Other editors can share this lock. Lock both ends of a move in UUID order.
+create or replace function public.lock_tabular_write(p_review_id uuid, p_patch jsonb)
+returns uuid language plpgsql security invoker set search_path = pg_catalog as $$
+declare
+  prior_org uuid;
+begin
+  perform pg_advisory_xact_lock(hashtextextended('tabular_cells:' || p_review_id, 0));
+  select r.org_id into prior_org from public.tabular_reviews r where r.id=p_review_id;
+  perform o.id from public.organizations o
+    where o.id in (prior_org, (p_patch->>'org_id')::uuid,
+      (select p.org_id from public.projects p where p.id=(p_patch->>'project_id')::uuid))
+    order by o.id for key share;
+  -- The first read was unlocked. Each caller rechecks it under its row lock.
+  return prior_org;
+end;
+$$;
+revoke all on function public.lock_tabular_write(uuid,jsonb) from public, anon, authenticated;
+grant execute on function public.lock_tabular_write(uuid,jsonb) to service_role;
+
+-- Release A. Lock before reading, then use the committed configuration. The
+-- HTTP request's snapshot can already be stale by the time it gets the lock.
+create or replace function public.sync_tabular_cells(p_review_id uuid)
+returns void language plpgsql security invoker set search_path = pg_catalog as $$
+declare
+  config jsonb;
+  indexes integer[];
+  prior_org uuid;
+  locked_org uuid;
+begin
+  prior_org := public.lock_tabular_write(p_review_id, null);
+  select columns_config, org_id into strict config, locked_org from public.tabular_reviews
+    where id = p_review_id for no key update;
+  if locked_org is distinct from prior_org then
+    raise exception 'Review changed while editing' using errcode = 'PT409';
+  end if;
+
+  select coalesce(array_agg(distinct (col->>'index')::integer), '{}'::integer[])
+    into indexes from jsonb_array_elements(config) as col;
+  -- A malformed legacy configuration must never mean "delete everything".
+  if config is null or cardinality(indexes) <> jsonb_array_length(config)
+     or array_position(indexes, null) is not null then
+    raise exception 'Invalid review column indexes' using errcode = '22023';
+  end if;
+
+  -- Deliberate column removals delete ordinary cells as before. Preserve
+  -- historical duplicate groups intact until an operator has reviewed them.
+  delete from public.tabular_cells c
+    where c.review_id = p_review_id and not (c.column_index = any(indexes))
+      and not exists (
+        select from public.tabular_cells other
+        where other.row_id = c.row_id and other.column_index = c.column_index
+          and other.id <> c.id
+      );
+
+  insert into public.tabular_cells (review_id, row_id, document_id, column_index)
+  select p_review_id, r.id, r.document_id, idx
+  from public.tabular_review_rows r cross join unnest(indexes) idx
+  where r.review_id = p_review_id
+    and not exists (
+      select from public.tabular_cells c
+      where c.row_id = r.id and c.column_index = idx
+    );
+end;
+$$;
+
+revoke all on function public.sync_tabular_cells(uuid) from public, anon, authenticated;
+grant execute on function public.sync_tabular_cells(uuid) to service_role;
+
+-- A generation that spotted a hole must use the same writer. A stale
+-- snapshot cannot reclaim a completed answer or a different generation.
+-- Return one JSON value so PostgREST max_rows cannot truncate the claim.
+-- A stale plan requires fresh input. PT409 tells PostgREST to return a conflict without retrying.
+create or replace function public.claim_missing_tabular_cells(
+  p_review_id uuid, p_generation_id uuid, p_cells jsonb, p_generating boolean
+)
+returns jsonb language plpgsql security invoker set search_path = pg_catalog as $$
+declare
+  claimed jsonb;
+begin
+  perform public.sync_tabular_cells(p_review_id);
+  if not exists (
+    select from public.tabular_reviews
+    where id = p_review_id and active_generation_id is not distinct from p_generation_id
+  ) then
+    raise exception 'Review generation changed' using errcode = 'PT409';
+  end if;
+
+  with stamped as (
+    update public.tabular_cells c
+       set generation_id = p_generation_id,
+           status = case when p_generating then 'generating' else 'pending' end
+      from jsonb_to_recordset(p_cells) as target(row_id uuid, column_index integer)
+     where c.review_id = p_review_id and c.row_id = target.row_id
+       and c.column_index = target.column_index and c.status = 'pending'
+       and c.generation_id is null and c.content is null and c.citations is null
+    returning c.id, c.row_id, c.column_index, c.status, c.generation_id
+  )
+  select coalesce(jsonb_agg(stamped), '[]'::jsonb) into claimed from stamped;
+  if jsonb_array_length(claimed) <> jsonb_array_length(p_cells) then
+    raise exception 'Review cells changed' using errcode = 'PT409';
+  end if;
+  return claimed;
+end;
+$$;
+
+revoke all on function public.claim_missing_tabular_cells(uuid, uuid, jsonb, boolean)
+  from public, anon, authenticated;
+grant execute on function public.claim_missing_tabular_cells(uuid, uuid, jsonb, boolean)
+  to service_role;
+
+-- 20261212_11_tabular_cell_positions.sql
+-- Migration date: 2026-12-12
+-- Release B only. The operator must clear the duplicate report after all
+-- release A writers are live. See docs/tabular-cell-rollout.md.
+create unique index if not exists tabular_cells_position_uidx
+  on public.tabular_cells (row_id, column_index);
+
+-- 20261212_12_upsert_tabular_cells.sql
+-- Migration date: 2026-12-12
+-- contract: Preserves existing service-only grants from release A.
+-- A failed concurrent build can leave an invalid index. IF NOT EXISTS
+-- accepts such a name on retry, so verify the actual conflict arbiter.
+do $$
+begin
+  if not exists (
+    select from pg_catalog.pg_index i
+    join pg_catalog.pg_attribute r on r.attrelid = i.indrelid and r.attname = 'row_id'
+    join pg_catalog.pg_attribute c on c.attrelid = i.indrelid and c.attname = 'column_index'
+    where i.indexrelid = to_regclass('public.tabular_cells_position_uidx')
+      and i.indrelid = 'public.tabular_cells'::regclass
+      and i.indisvalid and i.indisready and i.indisunique and i.indimmediate
+      and i.indpred is null and i.indnkeyatts = 2
+      and i.indkey[0] = r.attnum and i.indkey[1] = c.attnum
+  ) then
+    raise exception 'Missing or invalid tabular_cells_position_uidx. See docs/tabular-cell-rollout.md before retrying.';
+  end if;
+end;
+$$;
+
+-- Lock before reading, then use the committed configuration. The
+-- HTTP request's snapshot can already be stale by the time it gets the lock.
+create or replace function public.sync_tabular_cells(p_review_id uuid)
+returns void language plpgsql security invoker set search_path = pg_catalog as $$
+declare
+  config jsonb;
+  indexes integer[];
+  prior_org uuid;
+  locked_org uuid;
+begin
+  prior_org := public.lock_tabular_write(p_review_id, null);
+  select columns_config, org_id into strict config, locked_org from public.tabular_reviews
+    where id = p_review_id for no key update;
+  if locked_org is distinct from prior_org then
+    raise exception 'Review changed while editing' using errcode = 'PT409';
+  end if;
+
+  select coalesce(array_agg(distinct (col->>'index')::integer), '{}'::integer[])
+    into indexes from jsonb_array_elements(config) as col;
+  -- A malformed legacy configuration must never mean "delete everything".
+  if config is null or cardinality(indexes) <> jsonb_array_length(config)
+     or array_position(indexes, null) is not null then
+    raise exception 'Invalid review column indexes' using errcode = '22023';
+  end if;
+
+  delete from public.tabular_cells c
+    where c.review_id = p_review_id and not (c.column_index = any(indexes));
+
+  -- Skip known positions to avoid the insert trigger for unchanged cells.
+  -- ON CONFLICT protects races with writers outside the advisory lock.
+  insert into public.tabular_cells (review_id, row_id, document_id, column_index)
+  select p_review_id, r.id, r.document_id, idx
+  from public.tabular_review_rows r cross join unnest(indexes) idx
+  where r.review_id = p_review_id
+    and not exists (
+      select from public.tabular_cells c
+      where c.row_id = r.id and c.column_index = idx
+    )
+  on conflict (row_id, column_index) do nothing;
+end;
+$$;
+
+revoke all on function public.sync_tabular_cells(uuid) from public, anon, authenticated;
+grant execute on function public.sync_tabular_cells(uuid) to service_role;
+
+-- 20261212_13_tabular_chat_sources.sql
+-- Migration date: 2026-12-12
+-- Snapshot the rows exposed to the model on each user turn. Removed documents
+-- must stay in the snapshot. NULL identifies turns written before this change.
+alter table public.tabular_review_chat_messages
+  add column if not exists source_document_ids uuid[];
+
+-- 20261212_14_skill_creator_authorship.sql
+-- Migration date: 2026-12-12
+-- Legacy and imported skills have no proven author. Current sharing is
+-- not proof either: removing the last editor must not restore trust.
+alter table public.skills
+  add column if not exists creator_authored boolean not null default false;
+
+-- 20261212_15_allocate_document_version_numbers.sql
+-- Migration date: 2026-12-12
+-- contract: No change to existing service-only grants. Repeat the revoke for this exact signature.
+create or replace function public.create_document_version(
+  p_document_id uuid, p_version jsonb, p_activate boolean default true
+) returns jsonb
+language plpgsql security definer set search_path = ''
+as $$
+declare
+  v_id uuid := coalesce((p_version->>'id')::uuid, gen_random_uuid());
+  v_row public.document_versions%rowtype;
+  v_number integer;
+begin
+  perform 1 from public.documents where id = p_document_id for update;
+  if not found then raise exception 'document_not_found' using errcode = 'P0002'; end if;
+  select * into v_row from public.document_versions where id = v_id;
+  if found then
+    if v_row.document_id <> p_document_id or v_row.deleted_at is not null then
+      raise exception 'version_identity_conflict' using errcode = '23505';
+    end if;
+    -- An upload retry must not overwrite metadata or reactivate an older
+    -- version after somebody has already created a newer one.
+    return to_jsonb(v_row);
+  end if;
+  v_number := (p_version->>'version_number')::integer;
+  if v_number is null then
+    select coalesce(max(version_number), 1) + 1 into v_number
+    from public.document_versions
+    -- Every non-null number occupies a slot, regardless of source or deletion.
+    where document_id = p_document_id;
+  end if;
+  insert into public.document_versions(
+    id, document_id, storage_path, pdf_storage_path, source, version_number,
+    filename, file_type, size_bytes, page_count, textless_page_count,
+    content_sha256
+  ) values (
+    v_id, p_document_id, p_version->>'storage_path', p_version->>'pdf_storage_path',
+    coalesce(p_version->>'source', 'upload'), v_number,
+    p_version->>'filename', p_version->>'file_type',
+    (p_version->>'size_bytes')::integer, (p_version->>'page_count')::integer,
+    (p_version->>'textless_page_count')::integer,
+    p_version->>'content_sha256'
+  ) returning * into v_row;
+  if p_activate then
+    update public.documents set current_version_id = v_id, updated_at = now()
+      where id = p_document_id;
+  end if;
+  return to_jsonb(v_row);
+end;
+$$;
+revoke all on function public.create_document_version(uuid, jsonb, boolean) from public, anon, authenticated;
+grant execute on function public.create_document_version(uuid, jsonb, boolean) to service_role;
+
+-- 20261212_16_repair_duplicate_version_numbers.sql
+-- Migration date: 2026-12-12
+-- The June baseline can be recorded even when its uniqueness constraint is
+-- absent. Only the later occurrences of a non-null number need a new label.
+-- The parent lock is the same one acquired by create_document_version.
+do $$
+declare
+  affected_id uuid;
+begin
+  if exists (select from pg_constraint
+    where conrelid = 'public.document_versions'::regclass
+      and conname = 'document_versions_doc_version_unique' and contype = 'u') then
+    return;
+  end if;
+
+  for affected_id in
+    select distinct document_id from public.document_versions
+    where version_number is not null
+    group by document_id, version_number having count(*) > 1
+    order by document_id
+  loop
+    perform 1 from public.documents where id = affected_id for update;
+    -- Recompute after any wait. Allocate above every occupied number, including
+    -- deleted versions. Do not rewrite ids, storage keys, edit links or NULLs.
+    with ranked as (
+      select id, created_at,
+        row_number() over (partition by version_number order by created_at, id) as occurrence,
+        max(version_number) over () as highest
+      from public.document_versions
+      where document_id = affected_id and version_number is not null
+    ), repairs as (
+      select id, highest + row_number() over (order by created_at, id) as next_number
+      from ranked where occurrence > 1
+    )
+    update public.document_versions v set version_number = r.next_number
+    from repairs r where v.id = r.id;
+  end loop;
+end;
+$$;
+
+-- 20261212_17_index_document_version_numbers.sql
+-- Migration date: 2026-12-12
+-- Match the constraint name so a healthy installation needs no second index.
+create unique index if not exists document_versions_doc_version_unique
+  on public.document_versions (document_id, version_number);
+
+-- 20261212_18_enforce_document_version_numbers.sql
+-- Migration date: 2026-12-12
+-- IF NOT EXISTS in the previous migration checks only the name. Do not
+-- record success for an invalid index left behind by a cancelled build.
+do $$
+begin
+  if not exists (
+    select from pg_index
+    where indrelid = 'public.document_versions'::regclass
+      and indexrelid = to_regclass('public.document_versions_doc_version_unique')
+      and indisvalid and indisready and indisunique and indimmediate
+      and not indnullsnotdistinct and indpred is null and indexprs is null
+      and indnatts = 2 and indnkeyatts = 2
+      and pg_get_indexdef(indexrelid, 1, true) = 'document_id'
+      and pg_get_indexdef(indexrelid, 2, true) = 'version_number'
+  ) then
+    raise exception 'Invalid document version index. See docs/document-version-repair.md';
+  end if;
+  if not exists (
+    select from pg_constraint
+    where conrelid = 'public.document_versions'::regclass
+      and conname = 'document_versions_doc_version_unique'
+      and conindid = 'public.document_versions_doc_version_unique'::regclass
+      and contype = 'u' and convalidated
+  ) then
+    alter table public.document_versions
+      add constraint document_versions_doc_version_unique
+      unique using index document_versions_doc_version_unique;
+  end if;
+end;
+$$;
+
+-- 20261212_24_renew_db_job.sql
+-- Migration date: 2026-12-12
+-- contract: No prior release used this new function. Restrict access at creation.
+-- Keep the token opaque to the worker. A single UPDATE serializes renewal
+-- with claim_db_jobs and claim_db_job and rechecks the old token after a wait.
+create or replace function public.renew_db_job(
+  p_id uuid, p_attempts integer, p_claimed_at timestamptz
+)
+returns timestamptz language sql security invoker set search_path = '' as $$
+  update public.db_jobs
+    set claimed_at = greatest(clock_timestamp(), claimed_at + interval '1 microsecond')
+    where id = p_id and status = 'running'
+      and attempts = p_attempts and claimed_at = p_claimed_at
+      -- Same expiry as the runner's STALE_SECONDS. A paused process may
+      -- not bring its expired lease back to life, even before a reclaim.
+      and claimed_at >= clock_timestamp() - interval '600 seconds'
+    returning claimed_at;
+$$;
+revoke all on function public.renew_db_job(uuid, integer, timestamptz)
+  from public, anon, authenticated;
+grant execute on function public.renew_db_job(uuid, integer, timestamptz)
+  to service_role;
+
+-- 20261212_28_mcp_refresh_lease.sql
+-- Migration date: 2026-12-12
+-- contract: Neither RPC existed in a prior release. Restrict access at creation.
+alter table public.user_mcp_oauth_tokens
+  add column if not exists refresh_owner uuid,
+  add column if not exists refresh_until timestamptz;
+
+-- The UPDATE serializes contenders, then releases the row before network I/O.
+create or replace function public.claim_mcp_refresh(
+  p_connector uuid, p_grant uuid, p_previous text, p_owner uuid
+) returns boolean language plpgsql security invoker set search_path = '' as $$
+begin
+  update public.user_mcp_oauth_tokens
+    set refresh_owner = p_owner, refresh_until = clock_timestamp() + interval '60 seconds'
+    where connector_id = p_connector and grant_id = p_grant
+      and encrypted_refresh_token = p_previous and p_owner is not null
+      and (refresh_until is null or refresh_until <= clock_timestamp());
+  return found;
+end;
+$$;
+
+-- Null patch releases a failed attempt. A successful rotation always
+-- re-encrypts even a retained refresh token, advancing the comparison value.
+create or replace function public.finish_mcp_refresh(
+  p_connector uuid, p_grant uuid, p_previous text, p_owner uuid, p_patch jsonb
+) returns boolean language plpgsql security invoker set search_path = '' as $$
+begin
+  if p_patch is null then
+    update public.user_mcp_oauth_tokens set refresh_owner = null, refresh_until = null
+      where connector_id = p_connector and grant_id = p_grant and refresh_owner = p_owner;
+    return found;
+  end if;
+  update public.user_mcp_oauth_tokens set
+    encrypted_access_token = p_patch->>'encrypted_access_token',
+    access_token_iv = p_patch->>'access_token_iv',
+    access_token_tag = p_patch->>'access_token_tag',
+    encrypted_refresh_token = p_patch->>'encrypted_refresh_token',
+    refresh_token_iv = p_patch->>'refresh_token_iv',
+    refresh_token_tag = p_patch->>'refresh_token_tag',
+    token_type = p_patch->>'token_type',
+    expires_at = (p_patch->>'expires_at')::timestamptz,
+    scope = coalesce(p_patch->>'scope', scope),
+    updated_at = clock_timestamp(),
+    refresh_owner = null, refresh_until = null
+    where connector_id = p_connector and grant_id = p_grant and refresh_owner = p_owner
+      and encrypted_refresh_token = p_previous and refresh_until > clock_timestamp();
+  return found;
+end;
+$$;
+revoke all on function public.claim_mcp_refresh(uuid, uuid, text, uuid) from public, anon, authenticated;
+revoke all on function public.finish_mcp_refresh(uuid, uuid, text, uuid, jsonb) from public, anon, authenticated;
+grant execute on function public.claim_mcp_refresh(uuid, uuid, text, uuid) to service_role;
+grant execute on function public.finish_mcp_refresh(uuid, uuid, text, uuid, jsonb) to service_role;
+
+-- 20261212_31_tabular_selection.sql
+-- Migration date: 2026-12-12
+-- contract: New functions have no prior callers. Restrict them to the backend.
+-- Caller authenticates and applies the document and workspace policy before
+-- supplying the proposed rows. PostgreSQL commits one complete grid or none.
+-- A stale plan requires fresh input. PT409 tells PostgREST to return a conflict without retrying.
+create or replace function public.save_tabular_selection(
+  p_review_id uuid, p_expected_updated_at timestamptz, p_patch jsonb, p_rows jsonb
+) returns jsonb language plpgsql security invoker set search_path = '' as $$
+declare
+  saved public.tabular_reviews;
+  patch public.tabular_reviews;
+  expected uuid[];
+  actual uuid[];
+  prior_org uuid;
+  target_id uuid := coalesce(p_review_id, gen_random_uuid());
+begin
+  prior_org := public.lock_tabular_write(target_id, p_patch);
+  if p_review_id is null then
+    patch := jsonb_populate_record(null::public.tabular_reviews, p_patch);
+    insert into public.tabular_reviews(id,user_id,title,model,columns_config,document_ids,
+      project_id,skill_id,document_grouping,org_id)
+    values(target_id,patch.user_id,patch.title,patch.model,patch.columns_config,patch.document_ids,
+      patch.project_id,patch.skill_id,patch.document_grouping,patch.org_id)
+    returning * into saved;
+  else
+    select * into saved from public.tabular_reviews r where r.id=p_review_id for update;
+    if not found or saved.org_id is distinct from prior_org
+        or saved.updated_at is distinct from p_expected_updated_at then
+      raise exception 'Review changed while editing' using errcode = 'PT409';
+    end if;
+    patch := jsonb_populate_record(saved, p_patch);
+    update public.tabular_reviews r set title=patch.title, model=patch.model,
+      columns_config=patch.columns_config, document_ids=patch.document_ids,
+      project_id=patch.project_id, org_id=patch.org_id, document_grouping=patch.document_grouping,
+      updated_at=greatest(clock_timestamp(),saved.updated_at + interval '1 microsecond')
+    where r.id=p_review_id returning * into saved;
+  end if;
+
+  if p_rows is not null then
+    -- Retain an unchanged row by ID. Replacing its identity would cascade
+    -- delete all the paid-for cells attached to it.
+    delete from public.tabular_review_rows r where r.review_id=saved.id and not exists (
+      select from jsonb_to_recordset(p_rows) as plan(keep uuid) where plan.keep=r.id
+    );
+    update public.tabular_review_rows r set sort_index=plan.position
+      from jsonb_to_recordset(p_rows) as plan(keep uuid, position integer)
+      where r.review_id=saved.id and r.id=plan.keep and r.sort_index<>plan.position;
+    with plan as materialized (
+      select gen_random_uuid() new_id, p.* from jsonb_to_recordset(p_rows)
+        as p(keep uuid, position integer, label text, row_type text, folder_id uuid,
+             library_folder_id uuid, document_id uuid, sources uuid[])
+      where p.keep is null
+    ), inserted as (
+      insert into public.tabular_review_rows
+        (id,review_id,label,row_type,folder_id,library_folder_id,document_id,sort_index)
+      select new_id,saved.id,label,row_type,folder_id,library_folder_id,document_id,position from plan
+      returning tabular_review_rows.id
+    )
+    insert into public.tabular_review_row_sources(row_id,document_id,sort_index)
+      select i.id, s.doc, s.ord-1 from inserted i join plan p on i.id=p.new_id
+      cross join lateral unnest(p.sources) with ordinality s(doc,ord);
+  end if;
+
+  -- The JSON copy exists for rollback builds. A stale/missing document or
+  -- partial plan must never commit a copy different from the actual sources.
+  select array_agg(distinct d.doc::uuid order by d.doc::uuid) into expected
+    from jsonb_array_elements_text(saved.document_ids) d(doc);
+  select array_agg(distinct s.document_id order by s.document_id) into actual
+    from public.tabular_review_rows r join public.tabular_review_row_sources s on s.row_id=r.id
+    where r.review_id=saved.id;
+  if expected is distinct from actual then
+    raise exception 'Review sources changed' using errcode = 'PT409';
+  end if;
+  if p_rows is not null or p_patch ? 'columns_config' then
+    perform public.sync_tabular_cells(saved.id);
+  end if;
+  return to_jsonb(saved);
+end;
+$$;
+revoke all on function public.save_tabular_selection(uuid,timestamptz,jsonb,jsonb) from public,anon,authenticated;
+grant execute on function public.save_tabular_selection(uuid,timestamptz,jsonb,jsonb) to service_role;
+
+-- One legacy review per call, so an operator can repair large installations
+-- in small transactions before switching readers. Never replace a row/cell.
+create or replace function public.backfill_tabular_sources(p_review_id uuid)
+returns void language plpgsql security invoker set search_path = '' as $$
+declare
+  legacy jsonb;
+  prior_org uuid;
+  locked_org uuid;
+begin
+  prior_org := public.lock_tabular_write(p_review_id, null);
+  select document_ids,org_id into legacy,locked_org from public.tabular_reviews where id=p_review_id for update;
+  if not found then return; end if;
+  if locked_org is distinct from prior_org then
+    raise exception 'Review changed while editing' using errcode = 'PT409';
+  end if;
+  insert into public.tabular_review_row_sources(row_id,document_id)
+    select id,document_id from public.tabular_review_rows where review_id=p_review_id and document_id is not null
+    on conflict do nothing;
+
+  -- Match the previous ? predicate exactly: canonical, case-sensitive UUID
+  -- strings as elements, keys or a scalar. Skip malformed and deleted IDs.
+  with raw as (
+    select value #>> '{}' as key from jsonb_array_elements(
+      case when jsonb_typeof(legacy)='array' then legacy else '[]'::jsonb end)
+      where jsonb_typeof(value)='string'
+    union select jsonb_object_keys(case when jsonb_typeof(legacy)='object' then legacy else '{}'::jsonb end)
+    union select legacy #>> '{}' where jsonb_typeof(legacy)='string'
+  ), missing as (
+    select d.id, coalesce(nullif(v.filename,''),'Untitled document') label
+      from raw join public.documents d on d.id=case
+        when key ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then key::uuid end
+      left join public.document_versions v on v.id=d.current_version_id and v.document_id=d.id
+      where not exists (
+        select from public.tabular_review_rows r join public.tabular_review_row_sources s on s.row_id=r.id
+        where r.review_id=p_review_id and s.document_id=d.id
+      )
+  ), inserted as (
+    insert into public.tabular_review_rows(review_id,label,row_type,document_id,sort_index)
+    select p_review_id,label,'document',id,
+      coalesce((select max(sort_index) from public.tabular_review_rows where review_id=p_review_id),-1)
+        +row_number() over (order by id)
+      from missing returning id,document_id
+  )
+  insert into public.tabular_review_row_sources(row_id,document_id) select id,document_id from inserted;
+end;
+$$;
+revoke all on function public.backfill_tabular_sources(uuid) from public,anon,authenticated;
+grant execute on function public.backfill_tabular_sources(uuid) to service_role;
+
+-- Preserve array and scalar wire shapes. Each structured event/column carries
+-- its own version so a newly appended event can coexist with legacy events.
+create or replace function public.version_payload_objects(payload jsonb)
+returns jsonb language sql immutable strict set search_path = '' as $$
+  select case jsonb_typeof(payload)
+    when 'object' then '{"schema_version":1}'::jsonb || payload
+    when 'array' then coalesce((select jsonb_agg(case when jsonb_typeof(value)='object'
+      then '{"schema_version":1}'::jsonb || value else value end order by ordinality)
+      from jsonb_array_elements(payload) with ordinality), '[]'::jsonb)
+    else payload end;
+$$;
+revoke all on function public.version_payload_objects(jsonb) from public,anon,authenticated;
+grant execute on function public.version_payload_objects(jsonb) to service_role;
+
+create or replace function public.version_review_and_chat_json()
+returns trigger language plpgsql security invoker set search_path = '' as $$
+begin
+  if tg_table_name='tabular_reviews' then
+    new.columns_config := public.version_payload_objects(new.columns_config);
+  else
+    new.content := public.version_payload_objects(new.content);
+  end if;
+  return new;
+end;
+$$;
+revoke all on function public.version_review_and_chat_json() from public,anon,authenticated;
+grant execute on function public.version_review_and_chat_json() to service_role;
+drop trigger if exists version_columns on public.tabular_reviews;
+create trigger version_columns before insert or update of columns_config on public.tabular_reviews
+  for each row execute function public.version_review_and_chat_json();
+do $$
+declare tbl text;
+begin
+  foreach tbl in array array['chat_messages','word_chat_messages','tabular_review_chat_messages'] loop
+    execute format('drop trigger if exists version_chat_content on public.%I',tbl);
+    execute format('create trigger version_chat_content before insert or update of content on public.%I
+      for each row execute function public.version_review_and_chat_json()',tbl);
+  end loop;
+end;
+$$;
+
+-- 20261212_32_review_source_readers.sql
+-- Migration date: 2026-12-12
+-- contract: Existing function signatures and execute grants remain unchanged.
+-- Copy only missing references. Large installations can run the per-review
+-- helper in batches after migration 31. Refuse an unbounded repair here.
+do $$
+declare
+  item uuid;
+  pending uuid[];
+begin
+  select array_agg(id) into pending from (
+    select t.id from public.tabular_reviews t where
+      exists(select from public.tabular_review_rows r where r.review_id=t.id and r.document_id is not null
+        and not exists(select from public.tabular_review_row_sources s where s.row_id=r.id and s.document_id=r.document_id))
+      or exists(
+        select from (
+          select value #>> '{}' k from jsonb_array_elements(
+            case when jsonb_typeof(t.document_ids)='array' then t.document_ids else '[]'::jsonb end)
+            where jsonb_typeof(value)='string'
+          union all select jsonb_object_keys(case when jsonb_typeof(t.document_ids)='object' then t.document_ids else '{}'::jsonb end)
+          union all select t.document_ids #>> '{}' where jsonb_typeof(t.document_ids)='string'
+        ) raw join public.documents d on d.id=case
+          when k ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then k::uuid end
+        where not exists (
+          select from public.tabular_review_rows r join public.tabular_review_row_sources s on s.row_id=r.id
+          where r.review_id=t.id and s.document_id=d.id))
+      limit 501
+  ) candidates;
+  if cardinality(pending)>500 then
+    raise exception 'Backfill reviews in batches with public.backfill_tabular_sources(uuid) before retrying';
+  end if;
+  foreach item in array coalesce(pending,'{}'::uuid[]) loop
+    perform public.backfill_tabular_sources(item);
+  end loop;
+end;
+$$;
+
+create or replace function public.document_referencing_items(p_document_id uuid)
+returns table(kind text,item_id uuid,project_id uuid) language sql stable set search_path=public as $$
+  with refs as (
+    select 'chat'::text kind,m.chat_id item_id from public.chat_messages m
+      where m.files @> jsonb_build_array(jsonb_build_object('document_id',p_document_id::text))
+    union select 'tabular_review',row.review_id from public.tabular_review_row_sources source
+      join public.tabular_review_rows row on row.id=source.row_id where source.document_id=p_document_id
+  )
+  select refs.kind,refs.item_id,case refs.kind when 'chat' then c.project_id else r.project_id end
+  from refs
+  left join public.chats c on refs.kind='chat' and c.id=refs.item_id
+  left join public.tabular_reviews r on refs.kind='tabular_review' and r.id=refs.item_id;
+$$;
+
+create or replace function public.org_item_document_ids(p_kind text,p_item_id uuid)
+returns table(document_id uuid) language sql stable set search_path=public as $$
+  with item_chats as materialized (
+    select c.id from public.chats c where p_kind='project' and c.project_id=p_item_id
+    union all select p_item_id where p_kind='chat'
+  ), item_reviews as materialized (
+    select r.id from public.tabular_reviews r
+    where (p_kind='project' and r.project_id=p_item_id) or (p_kind='tabular_review' and r.id=p_item_id)
+  ), references_raw as (
+    select d.id::text id from public.documents d where p_kind='project' and d.project_id=p_item_id
+    union all select d.id::text from public.documents d where p_kind='skill' and d.skill_id=p_item_id
+    union all select f.value->>'document_id'
+      from item_chats c join public.chat_messages m on m.chat_id=c.id
+      cross join lateral jsonb_array_elements(case when jsonb_typeof(m.files)='array' then m.files else '[]'::jsonb end) f
+      where jsonb_typeof(f.value->'document_id')='string'
+    union all select source.document_id::text from item_reviews r join public.tabular_review_rows row on row.review_id=r.id
+      join public.tabular_review_row_sources source on source.row_id=row.id
+  ), reference_ids as (
+    select distinct case when id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then id::uuid end id
+    from references_raw
+  )
+  select d.id from reference_ids ref
+  cross join lateral (
+    select existing.id from public.documents existing where existing.id=ref.id offset 0
+  ) d;
+$$;
+
+create or replace function public.get_tabular_reviews_overview(
+  p_user_id text,
+  p_user_email text,
+  p_project_id text,
+  p_scope text,
+  p_limit integer,
+  p_offset integer,
+  p_search_term text,
+  p_sort_key text,
+  p_sort_direction text,
+  p_workspace text default null,
+  p_owner_user_id text default null
+)
+returns table (
+  id uuid,
+  project_id uuid,
+  user_id text,
+  title text,
+  columns_config jsonb,
+  document_ids jsonb,
+  skill_id uuid,
+  created_at timestamptz,
+  updated_at timestamptz,
+  is_owner boolean,
+  access_role text,
+  document_count integer
+)
+language sql
+stable
+set search_path=public,pg_temp
+as $$
+  with visible_reviews as (
+    select tr.*,access.role as list_access_role
+    from public.review_list_access(p_user_id,p_user_email,p_project_id,p_workspace) access
+    join public.tabular_reviews tr on tr.id=access.review_id
+    where (p_project_id is null or tr.project_id = (case when p_project_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_project_id::uuid end))
+      and public.workspace_matches(p_workspace, tr.org_id)
+      and (p_owner_user_id is null or tr.user_id = (case when p_owner_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_owner_user_id::uuid end))
+      and (
+        coalesce(p_scope, 'all') = 'all'
+        or (p_scope = 'in-project' and tr.project_id is not null)
+        or (p_scope = 'standalone' and tr.project_id is null)
+      )
+      and (
+        p_search_term is null
+        or p_search_term = ''
+        or lower(tr.title) like
+          '%' ||
+          replace(
+            replace(
+              replace(lower(p_search_term), '\', '\\'),
+              '%',
+              '\%'
+            ),
+            '_',
+            '\_'
+          ) ||
+          '%'
+          escape '\'
+      )
+  ),
+  -- Page first. Document counts are computed for every visible review only
+  -- when the caller sorts by them; otherwise only for the page's rows.
+  page as materialized (
+    select * from (
+      select vr.*,
+        case when p_sort_key = 'documents' then (
+            select count(distinct s.document_id)::integer
+            from public.tabular_review_rows r join public.tabular_review_row_sources s on s.row_id=r.id
+            where r.review_id=vr.id
+          ) end as sort_document_count
+      from visible_reviews vr
+    ) vr
+    order by
+    case when p_sort_key = 'name' and p_sort_direction = 'asc' then lower(coalesce(vr.title, '')) else null end asc,
+    case when p_sort_key = 'name' and p_sort_direction = 'desc' then lower(coalesce(vr.title, '')) else null end desc,
+    case when p_sort_key = 'columns' and p_sort_direction = 'asc' then jsonb_array_length(coalesce(vr.columns_config, '[]'::jsonb)) else null end asc,
+    case when p_sort_key = 'columns' and p_sort_direction = 'desc' then jsonb_array_length(coalesce(vr.columns_config, '[]'::jsonb)) else null end desc,
+    case when p_sort_key = 'documents' and p_sort_direction = 'asc' then vr.sort_document_count else null end asc,
+    case when p_sort_key = 'documents' and p_sort_direction = 'desc' then vr.sort_document_count else null end desc,
+    case when p_sort_key = 'updated' and p_sort_direction = 'asc' then coalesce(vr.updated_at, vr.created_at) else null end asc,
+    case when p_sort_key = 'updated' and p_sort_direction = 'desc' then coalesce(vr.updated_at, vr.created_at) else null end desc,
+    case when p_sort_key = 'created' and p_sort_direction = 'asc' then vr.created_at else null end asc,
+    case when p_sort_key = 'created' and p_sort_direction = 'desc' then vr.created_at else null end desc,
+    vr.created_at desc,
+    vr.id asc
+    limit greatest(coalesce(p_limit, 20), 1)
+    offset greatest(coalesce(p_offset, 0), 0)
+  )
+  select
+    vr.id,
+    vr.project_id,
+    vr.user_id::text as user_id,
+    vr.title,
+    vr.columns_config,
+    coalesce((select jsonb_agg(distinct s.document_id order by s.document_id)
+       from public.tabular_review_rows r join public.tabular_review_row_sources s on s.row_id=r.id
+       where r.review_id=vr.id), '[]'::jsonb),
+    vr.skill_id,
+    vr.created_at,
+    vr.updated_at,
+    coalesce(vr.user_id::text = p_user_id, false) as is_owner,
+    vr.list_access_role as access_role,
+    coalesce(vr.sort_document_count, (
+            select count(distinct s.document_id)::integer
+            from public.tabular_review_rows r join public.tabular_review_row_sources s on s.row_id=r.id
+            where r.review_id=vr.id
+          )) as document_count
+  from page vr
+  order by
+    case when p_sort_key = 'name' and p_sort_direction = 'asc' then lower(coalesce(vr.title, '')) else null end asc,
+    case when p_sort_key = 'name' and p_sort_direction = 'desc' then lower(coalesce(vr.title, '')) else null end desc,
+    case when p_sort_key = 'columns' and p_sort_direction = 'asc' then jsonb_array_length(coalesce(vr.columns_config, '[]'::jsonb)) else null end asc,
+    case when p_sort_key = 'columns' and p_sort_direction = 'desc' then jsonb_array_length(coalesce(vr.columns_config, '[]'::jsonb)) else null end desc,
+    case when p_sort_key = 'documents' and p_sort_direction = 'asc' then vr.sort_document_count else null end asc,
+    case when p_sort_key = 'documents' and p_sort_direction = 'desc' then vr.sort_document_count else null end desc,
+    case when p_sort_key = 'updated' and p_sort_direction = 'asc' then coalesce(vr.updated_at, vr.created_at) else null end asc,
+    case when p_sort_key = 'updated' and p_sort_direction = 'desc' then coalesce(vr.updated_at, vr.created_at) else null end desc,
+    case when p_sort_key = 'created' and p_sort_direction = 'asc' then vr.created_at else null end asc,
+    case when p_sort_key = 'created' and p_sort_direction = 'desc' then vr.created_at else null end desc,
+    vr.created_at desc,
+    vr.id asc;
+$$;
+
+-- 20261212_38_document_hash_history.sql
+-- Migration date: 2026-12-12
+-- contract: Neither this new history table nor its trigger was accessible in any prior release.
+create table if not exists public.document_version_hashes (
+  id bigint generated always as identity primary key,
+  version_id uuid not null references public.document_versions(id) on delete cascade,
+  content_sha256 text,
+  observed_at timestamptz not null default clock_timestamp(),
+  baseline boolean not null default false
+);
+create index if not exists document_version_hashes_version_idx
+  on public.document_version_hashes(version_id,id);
+alter table public.document_version_hashes enable row level security;
+revoke all on public.document_version_hashes from public, anon, authenticated, service_role;
+grant select,insert on public.document_version_hashes to service_role;
+
+create or replace function public.record_document_version_hash()
+returns trigger language plpgsql security invoker set search_path = '' as $$
+begin
+  if tg_op = 'UPDATE' then
+    if old.content_sha256 is not distinct from new.content_sha256 then return null; end if;
+    -- First write after upgrade. Capture the last known value without a
+    -- table-wide backfill or claiming to know when those bytes were saved.
+    if not exists (select from public.document_version_hashes where version_id = old.id) then
+      insert into public.document_version_hashes(version_id,content_sha256,baseline)
+        values(old.id,old.content_sha256,true);
+    end if;
+  end if;
+  insert into public.document_version_hashes(version_id,content_sha256)
+    values(new.id,new.content_sha256);
+  return null;
+end;
+$$;
+revoke all on function public.record_document_version_hash() from public, anon, authenticated;
+grant execute on function public.record_document_version_hash() to service_role;
+
+drop trigger if exists record_document_version_hash on public.document_versions;
+create trigger record_document_version_hash after insert or update of content_sha256
+  on public.document_versions for each row execute function public.record_document_version_hash();
+
+-- 20261212_39_version_owner_key.sql
+-- Migration date: 2026-12-12
+-- PostgreSQL requires a unique key over exactly the referenced columns.
+create unique index if not exists document_versions_id_owner_key
+  on public.document_versions(id, document_id);
+
+-- 20261212_40_failed_upload_cleanup.sql
+-- Migration date: 2026-12-12
+-- contract: Restrict this new function on creation. Existing binaries never call it.
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conrelid = 'public.documents'::regclass
+                 and conname = 'documents_current_version_owner_fk') then
+    -- Preserve ON DELETE SET NULL regardless of trigger order. Only the
+    -- pointer is nullable, never the document id (PostgreSQL 15+).
+    alter table public.documents add constraint documents_current_version_owner_fk
+      foreign key (current_version_id, id)
+      references public.document_versions(id, document_id)
+      on delete set null (current_version_id) not valid;
+  end if;
+end $$;
+
+-- A missing reply is ambiguous. Retrying the same conditional delete can
+-- never enqueue work for a document with a published version.
+create or replace function public.remove_failed_created_document(
+  p_document_id uuid, p_user_id uuid, p_keys text[]
+) returns uuid
+language plpgsql security invoker set search_path = ''
+as $$
+declare
+  job_id uuid;
+begin
+  if coalesce(cardinality(p_keys),0) <> 2
+     or p_keys[1] is null or p_keys[2] is null
+     or p_keys[1] !~ ('^documents/' || p_user_id || '/' || p_document_id || '/source[.][a-zA-Z0-9]+$')
+     or p_keys[2] <> 'converted-pdfs/' || p_user_id || '/' || p_document_id || '.pdf' then
+    raise exception 'invalid failed upload keys' using errcode = '22023';
+  end if;
+  delete from public.documents
+    where id = p_document_id and user_id = p_user_id
+      and status = 'error' and current_version_id is null;
+  if not found then return null; end if;
+  insert into public.db_jobs(kind, payload, max_attempts)
+    values ('storage.cleanup', jsonb_build_object('keys', p_keys, 'prefixes','[]'::jsonb), 8)
+    returning id into job_id;
+  return job_id;
+end $$;
+revoke execute on function public.remove_failed_created_document(uuid,uuid,text[]) from public, anon, authenticated;
+grant execute on function public.remove_failed_created_document(uuid,uuid,text[]) to service_role;
+
+-- 20261212_41_validate_current_version_owner.sql
+-- Migration date: 2026-12-12
+-- Separate transaction. Stop on inconsistent history rather than guessing
+-- which version is authoritative or silently breaking a live pointer.
+alter table public.documents validate constraint documents_current_version_owner_fk;
+
+-- 20261212_51_library_id_seek.sql
+-- Migration date: 2026-12-12
+-- A matching prefix and range for standalone library bulk selection.
+create index if not exists documents_library_user_seek_idx
+  on public.documents(user_id,id) where project_id is null;
+
+-- 20261212_52_bulk_id_seek.sql
+-- Migration date: 2026-12-12
+-- contract: The grants apply only to these new server-side RPCs. Keep all
+-- offset signatures for running binaries and rollback.
+-- Bulk selection consumes a set. UUID order is unique and immutable even
+-- while documents are edited. Retain all access, workspace and search filters.
+
+create or replace function public.get_project_ids_overview_after(
+  p_user_id text,
+  p_user_email text,
+  p_scope text,
+  p_search_term text,
+  p_practice text,
+  p_owner_user_id text,
+  p_limit integer,
+  p_after_id uuid,
+  p_workspace text default null
+)
+returns table (
+  id uuid,
+  user_id text
+)
+language sql
+stable
+set search_path=public,pg_temp
+as $$
+  select p.id, p.user_id::text as user_id
+  from public.project_list_access(p_user_id,p_user_email,p_workspace) access
+    join public.projects p on p.id=access.project_id
+  where true
+    and public.workspace_matches(p_workspace, p.org_id)
+    and (
+      coalesce(p_scope, 'all') = 'all'
+      or (p_scope = 'mine' and p.user_id = (case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end))
+      or (p_scope = 'shared' and (p.user_id is null or p.user_id::text <> p_user_id))
+      or (
+        p_scope = 'collaborative'
+        and (
+          p.user_id is null
+          or p.user_id::text <> p_user_id
+          or public.project_access_scope(p.id, p.org_id, p.visibility) <> 'private'
+        )
+      )
+      or (
+        p_scope = 'private'
+        and p.user_id = (case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end)
+        and public.project_access_scope(p.id, p.org_id, p.visibility) = 'private'
+      )
+      -- The Public and Private tabs: public is open to the whole
+      -- organization; everything else, shared with individuals or not, is
+      -- private.
+      or (
+        p_scope = 'public'
+        and public.project_access_scope(p.id, p.org_id, p.visibility) = 'organization'
+      )
+      or (
+        p_scope = 'nonpublic'
+        and public.project_access_scope(p.id, p.org_id, p.visibility) <> 'organization'
+      )
+    )
+    and (
+      p_search_term is null
+      or p_search_term = ''
+      or lower(coalesce(p.name, '')) like
+        '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
+        escape '\'
+      or lower(coalesce(p.cm_number, '')) like
+        '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
+        escape '\'
+      or lower(coalesce(p.practice, '')) like
+        '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
+        escape '\'
+    )
+    and (p_practice is null or p.practice = p_practice)
+    and (p_owner_user_id is null or p.user_id = (case when p_owner_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_owner_user_id::uuid end))
+    and (p_after_id is null or p.id > p_after_id)
+  order by p.id
+  limit greatest(1,least(coalesce(p_limit,1000),1000));
+$$;
+revoke all on function public.get_project_ids_overview_after(text,text,text,text,text,text,integer,uuid,text) from public,anon,authenticated;
+grant execute on function public.get_project_ids_overview_after(text,text,text,text,text,text,integer,uuid,text) to service_role;
+
+create or replace function public.get_tabular_review_ids_overview_after(
+  p_user_id text,
+  p_user_email text,
+  p_project_id text,
+  p_scope text,
+  p_search_term text,
+  p_limit integer,
+  p_after_id uuid,
+  p_workspace text default null,
+  p_owner_user_id text default null
+)
+returns table (
+  id uuid,
+  user_id text
+)
+language sql
+stable
+set search_path=public,pg_temp
+as $$
+  select tr.id, tr.user_id::text as user_id
+  from public.review_list_access(p_user_id,p_user_email,p_project_id,p_workspace) access
+    join public.tabular_reviews tr on tr.id=access.review_id
+  where (p_project_id is null or tr.project_id = (case when p_project_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_project_id::uuid end))
+    and public.workspace_matches(p_workspace, tr.org_id)
+    and (p_owner_user_id is null or tr.user_id = (case when p_owner_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_owner_user_id::uuid end))
+    and (
+      coalesce(p_scope, 'all') = 'all'
+      or (p_scope = 'in-project' and tr.project_id is not null)
+      or (p_scope = 'standalone' and tr.project_id is null)
+    )
+    and (
+      p_search_term is null
+      or p_search_term = ''
+      or lower(tr.title) like
+        '%' ||
+        replace(
+          replace(
+            replace(lower(p_search_term), '\', '\\'),
+            '%',
+            '\%'
+          ),
+          '_',
+          '\_'
+        ) ||
+        '%'
+        escape '\'
+    )
+    and (p_after_id is null or tr.id > p_after_id)
+  order by tr.id
+  limit greatest(1,least(coalesce(p_limit,1000),1000));
+$$;
+revoke all on function public.get_tabular_review_ids_overview_after(text,text,text,text,text,integer,uuid,text,text) from public,anon,authenticated;
+grant execute on function public.get_tabular_review_ids_overview_after(text,text,text,text,text,integer,uuid,text,text) to service_role;
+
+create or replace function public.get_library_document_ids_after(
+  p_user_id text,
+  p_library_kind text,
+  p_search_term text,
+  p_file_type text,
+  p_limit integer,
+  p_after_id uuid,
+  p_workspace text default null
+)
+returns table (
+  id uuid,
+  user_id text
+)
+language sql
+stable
+set search_path=public,pg_temp
+as $$
+  select d.id, d.user_id::text as user_id
+  from public.documents d
+  left join public.document_versions v
+    on v.id = d.current_version_id
+   and v.deleted_at is null
+  where d.user_id=(case when p_user_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then p_user_id::uuid end)
+    and (case when p_workspace is null then true when p_workspace='personal' then d.org_id is null else d.org_id=p_workspace::uuid end)
+    and d.project_id is null
+    and (
+      (p_library_kind = 'file' and coalesce(d.library_kind, 'file') = 'file')
+      or d.library_kind = p_library_kind
+    )
+    and (
+      p_search_term is null
+      or p_search_term = ''
+      or lower(coalesce(v.filename, '')) like
+        '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
+        escape '\'
+    )
+    and (
+      p_file_type is null
+      or lower(coalesce(v.file_type, '')) = lower(p_file_type)
+    )
+    and (p_after_id is null or d.id > p_after_id)
+  order by d.id
+  limit greatest(1,least(coalesce(p_limit,1000),1000));
+$$;
+revoke all on function public.get_library_document_ids_after(text,text,text,text,integer,uuid,text) from public,anon,authenticated;
+grant execute on function public.get_library_document_ids_after(text,text,text,text,integer,uuid,text) to service_role;
+
+create or replace function public.get_skill_ids_overview_after(
+  p_user_id text,
+  p_user_email text,
+  p_type text,
+  p_scope text,
+  p_search_term text,
+  p_practice text,
+  p_language text,
+  p_jurisdiction text,
+  p_limit integer,
+  p_after_id uuid,
+  p_workspace text default null
+)
+returns table (
+  id uuid,
+  user_id text
+)
+language sql
+stable
+set search_path=public,pg_temp
+as $$
+  with accessible as materialized (
+    select w.*,access.role as list_role
+    from public.skill_list_access(p_user_id,p_user_email,p_workspace) access
+    join public.skills w on w.id=access.skill_id
+    where p_after_id is null or w.id>p_after_id
+  ), owned as (
+    select
+      w.id, w.user_id::text as user_id,
+      public.skill_access_scope(w.id, w.org_id, w.visibility) as access_scope,
+      w.title, w.practice, w.language, w.jurisdictions,
+      w.created_at, 0 as sort_bucket
+    from accessible w
+    where w.user_id::text = p_user_id
+      and w.list_role is not null
+      and (p_type is null or w.type = p_type)
+      and public.workspace_matches(p_workspace, w.org_id)
+  ),
+  shared as (
+    select
+      w.id, w.user_id::text as user_id, 'shared'::text as access_scope,
+      w.title, w.practice, w.language, w.jurisdictions,
+      w.created_at, 1 as sort_bucket
+    from public.skill_shares ws
+    join accessible w
+      on w.id = ws.skill_id
+    where lower(ws.shared_with_email) = lower(coalesce(p_user_email, ''))
+      and w.org_id is null
+      and (p_type is null or w.type = p_type)
+      and public.workspace_matches(p_workspace, w.org_id)
+  ),
+  org_shared as (
+    -- Same org-membership arm as get_skills_overview: the ids RPC must
+    -- compute the same visible set, or "select all matching" silently
+    -- omits org-shared rows the list view shows.
+    select
+      w.id, w.user_id::text as user_id, public.skill_access_scope(w.id, w.org_id, w.visibility) as access_scope,
+      w.title, w.practice, w.language, w.jurisdictions,
+      w.created_at, 2 as sort_bucket
+    from accessible w
+    where w.org_id is not null
+      and (w.user_id is null or w.user_id::text <> p_user_id)
+      and (p_type is null or w.type = p_type)
+      and public.workspace_matches(p_workspace, w.org_id)
+      and w.list_role is not null
+  ),
+  visible_skills as (
+    select * from owned
+    union all
+    select * from shared
+    union all
+    select * from org_shared
+  )
+  select distinct vw.id, vw.user_id
+  from visible_skills vw
+  where (
+      coalesce(p_scope, 'all') = 'all'
+      or (p_scope = 'owned' and vw.sort_bucket = 0)
+      or (p_scope = 'shared' and vw.sort_bucket in (1, 2))
+      or (p_scope = 'private' and vw.access_scope = 'private')
+      or (
+        p_scope = 'collaborative'
+        and vw.access_scope in ('shared', 'organization')
+      )
+      or (p_scope = 'public' and vw.access_scope = 'organization')
+      or (p_scope = 'nonpublic' and vw.access_scope <> 'organization')
+    )
+    and (
+      p_search_term is null
+      or p_search_term = ''
+      or lower(vw.title) like
+        '%' || replace(replace(replace(lower(p_search_term), '\', '\\'), '%', '\%'), '_', '\_') || '%'
+        escape '\'
+    )
+    and (p_practice is null or vw.practice = p_practice)
+    and (p_language is null or vw.language = p_language)
+    and (p_jurisdiction is null or vw.jurisdictions @> array[p_jurisdiction])
+  order by vw.id
+  limit greatest(1,least(coalesce(p_limit,1000),1000));
+$$;
+revoke all on function public.get_skill_ids_overview_after(text,text,text,text,text,text,text,text,integer,uuid,text) from public,anon,authenticated;
+grant execute on function public.get_skill_ids_overview_after(text,text,text,text,text,text,text,text,integer,uuid,text) to service_role;
+
+-- 20261212_80_skill_prompt_revision.sql
+-- Migration date: 2026-12-12
+-- contract: The new trigger function has no prior callers. Only the backend can execute it directly.
+-- Add the default separately to avoid rewriting existing rows. NULL is the
+-- initial guard for an existing row until its first prompt change.
+alter table public.skills add column if not exists prompt_revision_id uuid;
+alter table public.skills alter column prompt_revision_id set default gen_random_uuid();
+
+-- Older writers also invalidate in-flight saves. Metadata-only updates and
+-- identical prompt writes leave other editors' guards valid.
+create or replace function public.rotate_skill_prompt_revision()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  if old.prompt_md is distinct from new.prompt_md then
+    new.prompt_revision_id := gen_random_uuid();
+  else
+    new.prompt_revision_id := old.prompt_revision_id;
+  end if;
+  return new;
+end;
+$$;
+
+revoke all on function public.rotate_skill_prompt_revision() from public, anon, authenticated;
+grant execute on function public.rotate_skill_prompt_revision() to service_role;
+
+drop trigger if exists skill_prompt_revision on public.skills;
+create trigger skill_prompt_revision
+  before update of prompt_md, prompt_revision_id on public.skills
+  for each row execute function public.rotate_skill_prompt_revision();
+
 insert into public.schema_migrations (filename) values
   ('20260419_tabular_chat_jsonb.sql'),
   ('20260421_01_docx_editing.sql'),
@@ -12804,5 +14520,29 @@ insert into public.schema_migrations (filename) values
   ('20261201_40_member_removal_auth_probe.sql'),
   ('20261209_01_api_key_usage.sql'),
   ('20261210_01_api_key_usage_batches.sql'),
-  ('20261210_02_rename_workflows_to_skills.sql')
+  ('20261210_02_rename_workflows_to_skills.sql'),
+  ('20261212_04_chat_overview_indexes.sql'),
+  ('20261212_05_chat_overview_pages.sql'),
+  ('20261212_06_publish_document_edits.sql'),
+  ('20261212_07_folder_path_case.sql'),
+  ('20261212_10_sync_tabular_cells.sql'),
+  ('20261212_11_tabular_cell_positions.sql'),
+  ('20261212_12_upsert_tabular_cells.sql'),
+  ('20261212_13_tabular_chat_sources.sql'),
+  ('20261212_14_skill_creator_authorship.sql'),
+  ('20261212_15_allocate_document_version_numbers.sql'),
+  ('20261212_16_repair_duplicate_version_numbers.sql'),
+  ('20261212_17_index_document_version_numbers.sql'),
+  ('20261212_18_enforce_document_version_numbers.sql'),
+  ('20261212_24_renew_db_job.sql'),
+  ('20261212_28_mcp_refresh_lease.sql'),
+  ('20261212_31_tabular_selection.sql'),
+  ('20261212_32_review_source_readers.sql'),
+  ('20261212_38_document_hash_history.sql'),
+  ('20261212_39_version_owner_key.sql'),
+  ('20261212_40_failed_upload_cleanup.sql'),
+  ('20261212_41_validate_current_version_owner.sql'),
+  ('20261212_51_library_id_seek.sql'),
+  ('20261212_52_bulk_id_seek.sql'),
+  ('20261212_80_skill_prompt_revision.sql')
 on conflict (filename) do nothing;

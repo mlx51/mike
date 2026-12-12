@@ -37,7 +37,7 @@ begin
 end;
 $$;
 do $$
-declare a record; w record; expected uuid[]; actual uuid[];
+declare a record; w record; expected uuid[]; actual uuid[]; page uuid[];
 begin
   for a in select * from skill_actors loop
     for w in select * from skill_workspaces loop
@@ -47,6 +47,17 @@ begin
       assert actual is not distinct from expected,'skill overview authorization parity';
       select array_agg(id order by id) into actual from public.get_skill_ids_overview(a.uid,a.email,null,'all',null,null,null,null,2000,0,w.workspace);
       assert actual is not distinct from expected,'skill ids parity';
+      -- One actor can see more than 1,000 rows. Compare the whole traversal,
+      -- preserving each page's returned order, against the point-read oracle.
+      actual:=null;
+      loop
+        select array_agg(id) into page from public.get_skill_ids_overview_after(
+          a.uid,a.email,null,'all',null,null,null,null,500,actual[cardinality(actual)],w.workspace);
+        exit when page is null;
+        actual:=actual||page;
+        assert cardinality(actual)<=coalesce(cardinality(expected),0),'skill cursor failed to advance';
+      end loop;
+      assert actual is not distinct from expected,'bulk skill authorization parity';
     end loop;
     select array_agg(id order by id) into expected from public.skills item where public.skill_access_role(item.id,item.user_id,item.org_id,a.uid,a.email) is not null;
     select array_agg(id order by id) into actual from public.get_skills_overview(a.uid,a.email,null);

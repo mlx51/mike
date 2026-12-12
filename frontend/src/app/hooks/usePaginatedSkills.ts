@@ -1,11 +1,5 @@
-import {
-    useCallback,
-    useEffect,
-    useRef,
-    useState,
-    type Dispatch,
-    type SetStateAction,
-} from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { usePaginatedSelection } from "./usePaginatedSelection";
 import type { Skill } from "@/app/components/shared/types";
 import {
     listSystemSkills,
@@ -14,6 +8,7 @@ import {
 } from "@/app/lib/mikeApi";
 import { appendUniqueRows, paginationError, splitOverfetchedPage } from "@/app/lib/paginatedRows";
 import { useWorkspaceParam } from "@/app/contexts/WorkspaceContext";
+import { reportFault } from "@/app/lib/userFacingError";
 
 export type SkillSortKey = "name" | "type" | "created";
 export type SkillSortDirection = "asc" | "desc";
@@ -32,24 +27,9 @@ type SkillTypeFilter = "assistant" | "tabular" | undefined;
 
 const PAGE_SIZE = 30;
 
-/**
- * Server-side-paginated owned+shared skills, plus the always-eager,
- * always-fully-loaded static system-skill bucket (37 entries, no
- * user-data growth — never paginated, fetched once). Cloned from
- * usePaginatedProjects/usePaginatedTabularReviews, adapted for this hybrid
- * two-source merge: the consumer is expected to concatenate `systemSkills`
- * (filtered/sorted entirely client-side, as before) with `dbSkills` (the
- * paginated, server-filtered/sorted portion) for display.
- *
- * Selection is deliberately NOT one uniform "select all matching" the way
- * Projects/Tabular Reviews have it: bulk Delete only ever applies to owned
- * DB rows (needs `selectAllMatchingOwned`, which may hit the network),
- * while bulk Hide/Unhide only ever applies to system rows (always fully in
- * memory already — the consumer can select those directly via
- * `setSelectedSkillIds` with no hook involvement needed).
- */
+/** System skills are filtered locally, while the database list is paginated. */
 export function usePaginatedSkills(options: {
-  dbEnabled?: boolean;
+    dbEnabled?: boolean;
     systemEnabled?: boolean;
     type?: SkillTypeFilter;
     search?: string;
@@ -64,6 +44,7 @@ export function usePaginatedSkills(options: {
     } | null;
 }) {
     const [systemSkills, setSystemSkills] = useState<Skill[]>([]);
+    const [systemError, setSystemError] = useState<Error | null>(null);
     const [systemLoading, setSystemLoading] = useState(true);
 
     const [dbSkills, setDbSkills] = useState<Skill[]>([]);
@@ -72,14 +53,8 @@ export function usePaginatedSkills(options: {
     const [hasMore, setHasMore] = useState(true);
     const [error, setError] = useState<Error | null>(null);
     const [loadMoreError, setLoadMoreError] = useState<Error | null>(null);
-    const [selectingAllRequest, setSelectingAllRequest] = useState(false);
     const [retryVersion, setRetryVersion] = useState(0);
     const requestVersionRef = useRef(0);
-    // Select-all owns its own counter. requestVersionRef tracks the list
-    // query, and a search/scope/sort change bumps it while an ids request is
-    // still in flight — gating the "done" flag on that version left the
-    // header checkbox disabled until the next full reload.
-    const selectAllRequestRef = useRef(0);
     const loadingMoreRef = useRef(false);
     const loadMoreControllerRef = useRef<AbortController | null>(null);
 
@@ -95,8 +70,8 @@ export function usePaginatedSkills(options: {
         languageFilter = null,
         jurisdictionFilter = null,
         sort,
-    dbEnabled = true,
-    systemEnabled = true,
+        dbEnabled = true,
+        systemEnabled = true,
     } = options;
     const sortKey = sort?.key;
     const sortDirection = sort?.direction;
@@ -114,40 +89,41 @@ export function usePaginatedSkills(options: {
         sortKey ?? null,
         sortDirection ?? null,
     ]);
-    const [selection, setSelection] = useState<{
-        queryKey: string;
-        ids: string[];
-    }>({ queryKey, ids: [] });
-    const selectedSkillIds =
-        selection.queryKey === queryKey ? selection.ids : [];
-    const setSelectedSkillIds: Dispatch<SetStateAction<string[]>> =
-        useCallback(
-            (value) => {
-                setSelection((current) => {
-          const currentIds = current.queryKey === queryKey ? current.ids : [];
-          const ids = typeof value === "function" ? value(currentIds) : value;
-                    return { queryKey, ids };
-                });
-            },
-            [queryKey],
-        );
+    const {
+        selectedIds: selectedSkillIds,
+        setSelectedIds: setSelectedSkillIds,
+        getOwnerId: getSkillOwnerId,
+        selectAll,
+        selectingAll,
+        cancelSelectAll,
+    } = usePaginatedSelection({
+        rows: dbSkills,
+        hasMore,
+        queryKey,
+        selectionQueryPending,
+        errorMessage: "Unable to select all skills",
+        onError: setLoadMoreError,
+    });
+
     // System skills: fetched once, never re-fetched on filter change —
     // there are only 37 of them and they never grow from user data.
     useEffect(() => {
+        setSystemError(null);
         if (!systemEnabled) {
             setSystemSkills([]);
             setSystemLoading(false);
             return;
         }
         let cancelled = false;
+        setSystemLoading(true);
         void listSystemSkills()
             .then((rows) => {
                 if (!cancelled) setSystemSkills(rows);
             })
             .catch((error) => {
                 if (cancelled) return;
-                console.error("[skills] failed to load system skills", error);
-                setSystemSkills([]);
+                reportFault(error, { operation: "skills.list" });
+                setSystemError(paginationError(error, "Unable to load built-in skills"));
             })
             .finally(() => {
                 if (!cancelled) setSystemLoading(false);
@@ -155,7 +131,7 @@ export function usePaginatedSkills(options: {
         return () => {
             cancelled = true;
         };
-    }, [systemEnabled]);
+    }, [systemEnabled, retryVersion]);
 
     useEffect(() => {
         const requestVersion = ++requestVersionRef.current;
@@ -168,11 +144,11 @@ export function usePaginatedSkills(options: {
         setLoadingMore(false);
         setError(null);
         setLoadMoreError(null);
-    if (!dbEnabled) {
-      setDbLoading(false);
-      setHasMore(false);
-      return;
-    }
+        if (!dbEnabled) {
+            setDbLoading(false);
+            setHasMore(false);
+            return;
+        }
         setDbLoading(true);
 
         void listSkillsPage({
@@ -190,7 +166,7 @@ export function usePaginatedSkills(options: {
         })
             .then((rows) => {
                 if (requestVersion !== requestVersionRef.current) return;
-        const firstPage = splitOverfetchedPage(rows, PAGE_SIZE);
+                const firstPage = splitOverfetchedPage(rows, PAGE_SIZE);
                 setDbSkills(firstPage.rows);
                 setHasMore(firstPage.hasMore);
             })
@@ -200,8 +176,8 @@ export function usePaginatedSkills(options: {
                     requestVersion !== requestVersionRef.current
                 )
                     return;
-                console.error("[skills] failed to load", error);
-        setError(paginationError(error, "Unable to load skills"));
+                reportFault(error, { operation: "skills.list" });
+                setError(paginationError(error, "Unable to load skills"));
                 setHasMore(false);
             })
             .finally(() => {
@@ -214,8 +190,10 @@ export function usePaginatedSkills(options: {
         return () => {
             controller.abort();
             loadMoreControllerRef.current?.abort();
+            cancelSelectAll();
         };
     }, [
+        cancelSelectAll,
         type,
         retryVersion,
         scope,
@@ -226,11 +204,11 @@ export function usePaginatedSkills(options: {
         workspace,
         sortDirection,
         sortKey,
-    dbEnabled,
+        dbEnabled,
     ]);
 
     const loadMore = useCallback(async () => {
-    if (!dbEnabled || dbLoading || loadingMoreRef.current || !hasMore) return;
+        if (!dbEnabled || dbLoading || loadingMoreRef.current || !hasMore) return;
 
         const requestVersion = requestVersionRef.current;
         const offset = dbSkills.length;
@@ -258,16 +236,16 @@ export function usePaginatedSkills(options: {
             });
             if (requestVersion !== requestVersionRef.current) return;
 
-      const nextPage = splitOverfetchedPage(rows, PAGE_SIZE);
-      setDbSkills((current) => appendUniqueRows(current, nextPage.rows));
+            const nextPage = splitOverfetchedPage(rows, PAGE_SIZE);
+            setDbSkills((current) => appendUniqueRows(current, nextPage.rows));
             setHasMore(nextPage.hasMore);
         } catch (error) {
             if (
                 !controller.signal.aborted &&
                 requestVersion === requestVersionRef.current
             ) {
-                console.error("[skills] failed to load more", error);
-        setLoadMoreError(paginationError(error, "Unable to load skills"));
+                reportFault(error, { operation: "skills.list" });
+                setLoadMoreError(paginationError(error, "Unable to load skills"));
             }
         } finally {
             if (
@@ -281,7 +259,7 @@ export function usePaginatedSkills(options: {
         }
     }, [
         dbLoading,
-    dbEnabled,
+        dbEnabled,
         hasMore,
         type,
         dbSkills.length,
@@ -298,110 +276,30 @@ export function usePaginatedSkills(options: {
         setRetryVersion((current) => current + 1);
     }, []);
 
-  const [selectAllOwners, setSelectAllOwners] = useState<{
-    queryKey: string;
-    ownerById: Record<string, string>;
-  }>({ queryKey, ownerById: {} });
-  const getSkillOwnerId = useCallback(
-    (id: string): string | undefined => {
-      const loaded = dbSkills.find((skill) => skill.id === id);
-      if (loaded) return loaded.user_id ?? undefined;
-      return selectAllOwners.queryKey === queryKey
-        ? selectAllOwners.ownerById[id]
-        : undefined;
-    },
-    [dbSkills, queryKey, selectAllOwners],
-  );
-
-  // Select every DB-backed skill matching the active source scope and
-  // filters. System skill ids can be supplied by the caller because
-  // that static bucket is already fully loaded in memory.
-  const selectAllMatching = useCallback(
-    async (
-      additionalIds: string[] = [],
-      selectionScope: SkillScope = scope,
+    // System rows come from the caller. The database scope can be narrowed
+    // to just owned or shared rows for bulk actions.
+    const selectAllMatching = useCallback((
+        additionalIds: string[] = [],
+        selectionScope: SkillScope = scope,
     ) => {
-        if (selectionQueryPending) return;
-
-        if (!hasMore) {
-            const selectableSkills =
-              selectionScope === "owned"
-                ? dbSkills.filter((skill) => skill.is_owner !== false)
-                : selectionScope === "shared"
-                  ? dbSkills.filter((skill) => skill.is_owner === false)
-                  : dbSkills;
-            setSelectedSkillIds(
-          Array.from(
-            new Set([
-              ...additionalIds,
-              ...selectableSkills.map((skill) => skill.id),
-            ]),
-          ),
-            );
-            return;
-        }
-
-        const requestVersion = requestVersionRef.current;
-        const selectAllRequest = ++selectAllRequestRef.current;
-        setSelectingAllRequest(true);
-        try {
-            const rows = await listSkillIds({
-                type,
-                search: search || undefined,
-                workspace,
-          scope: selectionScope,
-                practice: practiceFilter || undefined,
-                language: languageFilter || undefined,
-                jurisdiction: jurisdictionFilter || undefined,
-            });
-            if (requestVersion !== requestVersionRef.current) return;
-
-        setSelectAllOwners({
-          queryKey,
-          ownerById: Object.fromEntries(
-            rows.map((row) => [row.id, row.user_id]),
-          ),
-        });
-        setSelectedSkillIds(
-          Array.from(new Set([...additionalIds, ...rows.map((row) => row.id)])),
-        );
-        } catch (error) {
-            // Call sites fire this with `void`, so without a catch a failed
-            // id fetch is an unhandled rejection and the checkbox just
-            // silently does nothing. Surface it the way loadMore does.
-            if (requestVersion === requestVersionRef.current) {
-                console.error(
-                    "[skills] failed to select all matching",
-                    error,
-                );
-                setLoadMoreError(
-                    paginationError(error, "Unable to select all skills"),
-                );
-            }
-        } finally {
-            // Clear for the request that set the flag, whatever the list
-            // query has moved on to meanwhile. A newer select-all owns the
-            // flag instead.
-            if (selectAllRequest === selectAllRequestRef.current) {
-                setSelectingAllRequest(false);
-            }
-        }
-    },
-    [
-        hasMore,
-      queryKey,
-        type,
-        dbSkills,
-      scope,
-        practiceFilter,
-        languageFilter,
-        jurisdictionFilter,
-        search,
-        workspace,
-        selectionQueryPending,
-        setSelectedSkillIds,
-    ],
-  );
+        const loaded = hasMore ? dbSkills
+            : selectionScope === "owned" ? dbSkills.filter((row) => row.is_owner !== false)
+            : selectionScope === "shared" ? dbSkills.filter((row) => row.is_owner === false)
+            : dbSkills;
+        return selectAll((signal) => listSkillIds({
+            type,
+            search: search || undefined,
+            workspace,
+            scope: selectionScope,
+            practice: practiceFilter || undefined,
+            language: languageFilter || undefined,
+            jurisdiction: jurisdictionFilter || undefined,
+            signal,
+        }), additionalIds, loaded);
+    }, [
+        dbSkills, hasMore, jurisdictionFilter, languageFilter, practiceFilter,
+        scope, search, selectAll, type, workspace,
+    ]);
 
     return {
         systemSkills,
@@ -410,14 +308,14 @@ export function usePaginatedSkills(options: {
         loading: systemLoading || dbLoading,
         loadingMore,
         hasMore,
-        error,
+        error: error ?? systemError,
         loadMoreError,
         loadMore,
         retry,
         selectedSkillIds,
         setSelectedSkillIds,
-    selectAllMatching,
-        selectingAll: selectingAllRequest || selectionQueryPending,
-    getSkillOwnerId,
+        selectAllMatching,
+        selectingAll,
+        getSkillOwnerId,
     };
 }

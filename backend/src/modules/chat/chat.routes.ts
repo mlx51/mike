@@ -1,3 +1,4 @@
+import { headOf } from "../../lib/sandbox/storableText";
 import { BACKEND_REPORTING_OWNER } from "../../lib/reportedUpstreamCodes";
 import { abortable } from "../../lib/abortable";
 import {
@@ -891,7 +892,7 @@ chatRouter.post("/", requireAuth, asyncRoute(async (req, res) => {
             throwIfTurnStopped(stream.signal, { fullText, events, citations });
 
             if (!chatTitle && lastUser?.content) {
-                const title = lastUser.content.slice(0, 120);
+                const title = headOf(lastUser.content, 120);
                 // The SSE response is already streaming, so a failure here
                 // cannot become an HTTP error — but it must not be announced
                 // either: an ignored error pushed a chat_title frame the

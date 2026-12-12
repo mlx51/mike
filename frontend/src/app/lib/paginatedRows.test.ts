@@ -24,6 +24,7 @@ describe("paginatedRows", () => {
                 [
                     { id: "one", value: 2 },
                     { id: "two", value: 2 },
+                    { id: "two", value: 3 },
                 ],
             ),
         ).toEqual([

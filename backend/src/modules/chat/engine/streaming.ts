@@ -20,7 +20,8 @@ import {
 import { UserFacingError } from "../../../lib/userFacingError";
 import { InvalidApiKeyError } from "../../../lib/llm/apiKeyErrors";
 import { markStage, markErrorHandled, reportError, isReported } from "../../../lib/observability/sentry";
-import { ProviderConfigurationError, isSelfServiceProviderRefusal, isUserProviderRefusal, providerFailureKind } from "../../../lib/llm/providerErrors";
+import { streamAbortedError } from "../../../lib/llm/shared";
+import { ProviderConfigurationError, isSelfServiceProviderRefusal, isTransientProviderFailure, isUserProviderRefusal, providerFailureKind } from "../../../lib/llm/providerErrors";
 import { reportModelFailure } from "../../../lib/llm/providerFailureReport";
 import { safeError } from "../../../lib/safeError";
 import type { Db } from "../../../lib/supabase";
@@ -71,6 +72,7 @@ import {
   withoutDocumentMutatingTools,
 } from "./tools/toolSchemas";
 import { limitCitationPayload } from "./citations";
+import { stableSystemPromptLength } from "./contextBuilders";
 import { runToolCalls } from "./tools/toolDispatcher";
 import {
   SCRIPT_TOOL_NAME,
@@ -214,6 +216,10 @@ function modelFailureEvent(
       ? { code: "invalid_api_key" as const }
       : safeToDisplay && isSelfServiceProviderRefusal(err)
         ? { code: "provider_account_refused" as const }
+      // A provider rate limit, outage or stall: the client offers Retry,
+      // and no support, for what only waiting or another model fixes.
+      : safeToDisplay && isTransientProviderFailure(err)
+        ? { code: "rate_limited" as const }
         : {}),
   };
 }
@@ -256,6 +262,7 @@ export class AssistantStreamAbortError extends AssistantStreamError {
   constructor(fullText: string, events: AssistantEvent[], citations: unknown[] = []) {
     super("Stream aborted.", fullText, events, undefined, citations);
     this.name = "AbortError";
+    markErrorHandled(this);
   }
 }
 
@@ -283,6 +290,7 @@ class AssistantStreamAskInputsPause extends Error {
   constructor() {
     super("Waiting for user input.");
     this.name = "AssistantStreamAskInputsPause";
+    markErrorHandled(this);
   }
 }
 
@@ -311,9 +319,7 @@ export function isAbortError(error: unknown): boolean {
 
 function throwIfAborted(signal?: AbortSignal) {
   if (!signal?.aborted) return;
-  const err = new Error("Stream aborted.");
-  err.name = "AbortError";
-  throw err;
+  throw streamAbortedError();
 }
 
 export async function runLLMStream(params: {
@@ -361,7 +367,7 @@ export async function runLLMStream(params: {
   /** Tools executed by the connected client (Word add-in) instead of here. */
   clientTools?: ClientToolsAdapter;
   /**
-   * Tool-loop iteration budget (default 10). Surfaces whose tools are built
+   * Tool-loop iteration budget (defaults to DEFAULT_MAX_ITERATIONS). Surfaces whose tools are built
    * around retry round-trips (Word client edits: propose → fail → re-read →
    * retry) need headroom, or the loop ends before the model's summary.
    */
@@ -882,6 +888,7 @@ export async function runLLMStream(params: {
         type: "skill_applied",
         skill_id: applied.skill_id,
         title: applied.title,
+        shared: !skillStore?.get(applied.skill_id)?.privateToUser,
       });
     }
     for (const e of completed.docsEdited) {
@@ -944,6 +951,9 @@ export async function runLLMStream(params: {
     await streamChatWithTools({
       model: selectedModel,
       systemPrompt,
+      // The memory, web search and delegation prompts follow the document
+      // list, so the stable part is what buildMessages wrote before it.
+      systemStableLength: stableSystemPromptLength(baseSystemPrompt),
       messages: chatMessages,
       tools: turnTools as OpenAIToolSchema[],
       // Keep in step with DEFAULT_MAX_ITERATIONS in llm/aiSdk.ts. Deliberately

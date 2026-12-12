@@ -25,6 +25,7 @@ begin
   insert into public.documents(id,org_id,user_id) values(doc,org,member_id),(personal_doc,personal_org,member_id),(foreign_doc,other_org,outsider_id),(attached_doc,org,member_id);
   insert into public.tabular_reviews(id,org_id,user_id,title,document_ids) values(review,org,member_id,'Private review',jsonb_build_array(attached_doc::text,personal_doc::text,foreign_doc::text));
 
+  perform public.backfill_tabular_sources(review);
   perform pg_temp.assert_true(can_access_org_private_content(org,owner_id),'owners have permission');
   perform pg_temp.assert_true(not can_access_org_private_content(org,admin_id),'admins default off');
   perform pg_temp.assert_true(not can_access_org_private_content(org,member_id),'members excluded');

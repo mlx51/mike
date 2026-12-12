@@ -1,11 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, Check, Loader2, Search, Upload, X } from "lucide-react";
+import { collectUploadOutcomes, createSecureUuid, createUploadDocumentHandler } from "@mike/client";
 import type { Document, LibraryFolder, Project } from "../../types";
 import {
   getLibrary,
   getLibraryFolderChildren,
   getProjectDirectoryLevel,
-  failedUploadMessage,
   listProjects,
   uploadStandaloneDocuments,
   type UploadProgress,
@@ -13,6 +13,7 @@ import {
 import {
   partitionSupportedDocumentFiles,
   SUPPORTED_DOCUMENT_ACCEPT,
+  combineUploadWarnings,
 } from "../../lib/documentUpload";
 import { Modal } from "../primitives/Modal";
 import { Spinner } from "../../../shared/ui/spinner";
@@ -150,12 +151,16 @@ export function AddDocumentsModal({
   const [selectedDocuments, setSelectedDocuments] = useState<Document[]>([]);
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(false);
-  const [uploadingFilenames, setUploadingFilenames] = useState<string[]>([]);
+  const [uploadingFiles, setUploadingFiles] = useState<
+    { clientId: string; filename: string }[]
+  >([]);
   const [warning, setWarning] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const activeTabRef = useRef(activeTab);
-  activeTabRef.current = activeTab;
+  const query = search.trim();
+  // The project search RPC returns a lookahead row. Summary does not.
+  const projectPageSize = DIRECTORY_PAGE_SIZE + (query ? 0 : 1);
+  const requestGeneration = useRef(0);
 
   const initialSelectionKey = initialSelectedDocuments
     .map((document) => document.id)
@@ -174,8 +179,11 @@ export function AddDocumentsModal({
 
   useEffect(() => {
     if (!open) return;
-    let cancelled = false;
+    const generation = requestGeneration.current;
     setLoading(true);
+    setDocuments([]);
+    setProjects([]);
+    setLibraryFolders([]);
     setError(null);
     setExpandedLibraryFolders(new Set());
     setExpandedProjects(new Set());
@@ -192,23 +200,25 @@ export function AddDocumentsModal({
     setProjectsHasMore(false);
     setLoadingMoreProjects(false);
 
-    const request =
+    const fetchPage = () =>
       activeTab === "projects"
         ? listProjects({
-            limit: DIRECTORY_PAGE_SIZE + 1,
+            limit: projectPageSize,
+            search: query,
             workspace: workspaceId,
           }).then((items) => {
-            if (!cancelled) {
+            if (generation === requestGeneration.current) {
               setProjects((items ?? []).slice(0, DIRECTORY_PAGE_SIZE));
               setProjectsHasMore((items ?? []).length > DIRECTORY_PAGE_SIZE);
             }
           })
         : getLibrary(activeTab, {
             limit: DIRECTORY_PAGE_SIZE,
+            search: query,
             workspace: workspaceId,
           }).then(
             (collection) => {
-              if (!cancelled) {
+              if (generation === requestGeneration.current) {
                 setLibraryFolders(collection.folders ?? []);
                 setDocuments(
                   [...(collection.documents ?? [])].sort((a, b) =>
@@ -222,9 +232,9 @@ export function AddDocumentsModal({
             },
           );
 
-    request
-      .catch((reason: unknown) => {
-        if (cancelled) return;
+    const timer = window.setTimeout(() => {
+      void fetchPage().catch((reason: unknown) => {
+        if (generation !== requestGeneration.current) return;
         setError(
           reportFault(reason, {
             fallback: "Failed to load documents.",
@@ -233,33 +243,20 @@ export function AddDocumentsModal({
         );
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (generation === requestGeneration.current) setLoading(false);
       });
+    }, query ? 200 : 0);
 
     return () => {
-      cancelled = true;
+      requestGeneration.current++;
+      window.clearTimeout(timer);
     };
-  }, [activeTab, open, workspaceId]);
+  }, [activeTab, open, workspaceId, query, projectPageSize]);
 
   const selectedIds = useMemo(
     () => new Set(selectedDocuments.map((document) => document.id)),
     [selectedDocuments],
   );
-  const query = search.trim().toLowerCase();
-  const filteredDocuments = query
-    ? documents.filter((document) =>
-        document.filename.toLowerCase().includes(query),
-      )
-    : documents;
-  const filteredProjects = query
-    ? projects.filter((project) =>
-        [project.name, project.cm_number ?? ""]
-          .join(" ")
-          .toLowerCase()
-          .includes(query),
-      )
-    : projects;
-
   const toggleDocument = (document: Document): void => {
     setSelectedDocuments((current) => {
       if (current.some((item) => item.id === document.id)) {
@@ -287,6 +284,7 @@ export function AddDocumentsModal({
     parentFolderId: string | null,
     loadMore = false,
   ): Promise<void> => {
+    const generation = requestGeneration.current;
     const levelKey = `${projectId}:${parentFolderId ?? ROOT_LEVEL_KEY}`;
     if (!loadMore && loadedProjectLevels.has(levelKey)) return;
     if (loadingProjectLevels.has(levelKey)) return;
@@ -302,6 +300,7 @@ export function AddDocumentsModal({
         limit: DIRECTORY_PAGE_SIZE,
         offset,
       });
+      if (generation !== requestGeneration.current) return;
       setProjectDocuments((current) => ({
         ...current,
         [projectId]: mergeById(current[projectId] ?? [], level.documents),
@@ -316,6 +315,7 @@ export function AddDocumentsModal({
         [levelKey]: !!level.documentsHasMore,
       }));
     } catch (reason) {
+      if (generation !== requestGeneration.current) return;
       setError(
         reportFault(reason, {
           fallback: "Failed to load project documents.",
@@ -347,24 +347,29 @@ export function AddDocumentsModal({
     }
 
     setExpandedProjects((current) => new Set(current).add(projectId));
-    await loadProjectLevel(projectId, null);
+    if (!query || !projects.find(project => project.id === projectId)?.documents?.length) {
+      await loadProjectLevel(projectId, null);
+    }
   };
 
   const loadMoreProjects = async (): Promise<void> => {
     if (loadingMoreProjects || !projectsHasMore) return;
+    const generation = requestGeneration.current;
     setLoadingMoreProjects(true);
     try {
       const rows = await listProjects({
-        limit: DIRECTORY_PAGE_SIZE + 1,
+        limit: projectPageSize,
+        search: query,
         offset: projects.length,
         workspace: workspaceId,
       });
-      if (activeTabRef.current !== "projects") return;
+      if (generation !== requestGeneration.current) return;
       setProjects((current) =>
         mergeById(current, rows.slice(0, DIRECTORY_PAGE_SIZE)),
       );
       setProjectsHasMore(rows.length > DIRECTORY_PAGE_SIZE);
     } catch (reason) {
+      if (generation !== requestGeneration.current) return;
       setError(
         reportFault(reason, {
           fallback: "Failed to load projects.",
@@ -384,6 +389,7 @@ export function AddDocumentsModal({
     if (files.length === 0) return;
 
     const { supported, unsupported } = partitionSupportedDocumentFiles(files);
+    setError(null);
     setWarning(
       unsupported.length === 0
         ? null
@@ -391,54 +397,46 @@ export function AddDocumentsModal({
     );
     if (supported.length === 0) return;
 
-    setUploadingFilenames(supported.map((file) => file.name));
-    setError(null);
-    const addUploadedDocument = (document: Document) => {
+    // Two files in the same batch can have the same name.
+    const inputs = supported.map((file) => ({ file, clientId: createSecureUuid() }));
+    setUploadingFiles(inputs.map(({ clientId, file }) => ({ clientId, filename: file.name })));
+    const addUploadedDocuments = createUploadDocumentHandler<Document>((documents) => {
+      const ids = new Set(documents.map((document) => document.id));
       setDocuments((current) => [
-        document,
-        ...current.filter((item) => item.id !== document.id),
+        ...documents.slice().reverse(),
+        ...current.filter((item) => !ids.has(item.id)),
       ]);
-      setSelectedDocuments((current) =>
-        current.some((item) => item.id === document.id)
-          ? current
-          : [...current, document],
-      );
+      setSelectedDocuments((current) => mergeById(current, documents));
       setActiveTab("files");
-    };
+    });
     try {
-      const outcomes = await uploadStandaloneDocuments(supported, {
-        workspace: workspaceId,
-        onProgress: (progress: UploadProgress<Document>) => {
-          if (progress.status === "completed" || progress.status === "error") {
-            setUploadingFilenames((current) =>
-              current.filter((filename) => filename !== progress.filename),
-            );
-          }
-          if (progress.status === "completed" && progress.result) {
-            addUploadedDocument(progress.result);
-          }
-        },
-      });
-      const uploaded = outcomes.flatMap((outcome) =>
-        outcome.status === "completed" && outcome.result
-          ? [outcome.result]
-          : [],
+      const { uploaded, failureMessage } = await collectUploadOutcomes(
+        uploadStandaloneDocuments(inputs, {
+          workspace: workspaceId,
+          onProgress: (progress: UploadProgress<Document>) => {
+            if (progress.status === "completed" || progress.status === "error") {
+              setUploadingFiles((current) =>
+                current.filter((item) => item.clientId !== progress.clientId),
+              );
+            }
+            if (progress.status === "completed" && progress.result) {
+              addUploadedDocuments([progress.result]);
+            }
+          },
+        }),
       );
-      if (uploaded.length > 0) {
-        uploaded.forEach(addUploadedDocument);
-      }
-      if (outcomes.some((outcome) => outcome.status === "error")) {
-        setError(failedUploadMessage(outcomes));
+      addUploadedDocuments(uploaded);
+      if (failureMessage) {
+        setWarning((current) => combineUploadWarnings(current, failureMessage));
       }
     } catch (reason) {
-      setError(
-        reportFault(reason, {
-          fallback: "Documents could not be uploaded. Please try again.",
-          operation: "documents.upload",
-        }).message,
-      );
+      const message = reportFault(reason, {
+        fallback: "Documents could not be uploaded. Please try again.",
+        operation: "documents.upload",
+      }).message;
+      setWarning((current) => combineUploadWarnings(current, message));
     } finally {
-      setUploadingFilenames([]);
+      setUploadingFiles([]);
     }
   };
 
@@ -484,6 +482,7 @@ export function AddDocumentsModal({
     folderId: string,
     loadMore = false,
   ): Promise<void> => {
+    const generation = requestGeneration.current;
     if (!loadMore && loadedLibraryFolderIds.has(folderId)) return;
     if (loadingLibraryFolderIds.has(folderId)) return;
     setLoadingLibraryFolderIds((current) => new Set(current).add(folderId));
@@ -498,9 +497,9 @@ export function AddDocumentsModal({
         workspace: workspaceId,
       });
 
-      if (activeTabRef.current === kind) {
+      if (generation === requestGeneration.current) {
         setDocuments((current) => mergeById(current, level.documents));
-        setLibraryFolders((current) => mergeById(current, level.folders));
+        setLibraryFolders((current) => mergeById(current, level.folders ?? []));
         setLoadedLibraryFolderIds((current) => new Set(current).add(folderId));
         setLibraryHasMoreByLevel((current) => ({
           ...current,
@@ -552,23 +551,26 @@ export function AddDocumentsModal({
     if (activeTab === "projects") return;
     if (loadingMoreLibraryLevels.has(ROOT_LEVEL_KEY)) return;
     const kind = activeTab;
+    const generation = requestGeneration.current;
     setLoadingMoreLibraryLevels((current) =>
       new Set(current).add(ROOT_LEVEL_KEY),
     );
     try {
       const level = await getLibrary(kind, {
         limit: DIRECTORY_PAGE_SIZE,
-        offset: folderDocuments(documents, null).length,
+        search: query,
+        offset: query ? documents.length : folderDocuments(documents, null).length,
         workspace: workspaceId,
       });
-      if (activeTabRef.current !== kind) return;
+      if (generation !== requestGeneration.current) return;
       setDocuments((current) => mergeById(current, level.documents));
-      setLibraryFolders((current) => mergeById(current, level.folders));
+      setLibraryFolders((current) => mergeById(current, level.folders ?? []));
       setLibraryHasMoreByLevel((current) => ({
         ...current,
         [ROOT_LEVEL_KEY]: !!level.documentsHasMore,
       }));
     } catch (reason) {
+      if (generation !== requestGeneration.current) return;
       setError(
         reportFault(reason, {
           fallback: "Failed to load documents.",
@@ -798,20 +800,20 @@ export function AddDocumentsModal({
       onClose={onClose}
       title="Add Documents"
       secondaryAction={{
-        label: uploadingFilenames.length > 0 ? "Uploading…" : "Upload",
+        label: uploadingFiles.length > 0 ? "Uploading…" : "Upload",
         icon:
-          uploadingFilenames.length > 0 ? (
+          uploadingFiles.length > 0 ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
           ) : (
             <Upload className="h-3.5 w-3.5" />
           ),
         onClick: () => fileInputRef.current?.click(),
-        disabled: uploadingFilenames.length > 0,
+        disabled: uploadingFiles.length > 0,
       }}
       primaryAction={{
         label: "Confirm",
         disabled:
-          selectedDocuments.length === 0 || uploadingFilenames.length > 0,
+          selectedDocuments.length === 0 || uploadingFiles.length > 0,
         onClick: () => {
           onSelect(selectedDocuments);
           onClose();
@@ -834,7 +836,7 @@ export function AddDocumentsModal({
           className="mb-2 flex items-center gap-2 rounded-lg border border-red-100 bg-red-50 px-3 py-2 text-xs text-gray-900"
         >
           <AlertCircle className="h-3.5 w-3.5 shrink-0 text-red-600" />
-          <span className="min-w-0 flex-1">{warning ?? error}</span>
+          <span className="min-w-0 flex-1">{combineUploadWarnings(warning, error)}</span>
           <button
             type="button"
             onClick={() => {
@@ -890,23 +892,25 @@ export function AddDocumentsModal({
             <div className="flex h-full items-center justify-center">
               <Spinner label="Loading documents…" />
             </div>
-          ) : activeTab === "projects" ? (
-            filteredProjects.length === 0 ? (
+          ) : error && !documents.length && !projects.length ? null : activeTab === "projects" ? (
+            projects.length === 0 ? (
               <p className="py-8 text-center text-sm text-gray-400">
                 {query ? "No matches found" : "No projects yet"}
               </p>
             ) : (
               <div className="space-y-px">
-                {filteredProjects.map((project) => {
+                {projects.map((project) => {
                   const expanded = expandedProjects.has(project.id);
-                  const items = projectDocuments[project.id] ?? [];
+                  const matches = project.documents ?? [];
+                  const showMatches = !!query && matches.length > 0;
+                  const items = showMatches ? matches : projectDocuments[project.id] ?? [];
                   const index = projectIndexes.get(project.id);
                   const rootItems = index?.directDocuments.get(null) ?? [];
                   const rootKey = projectLevelKey(project.id, null);
                   const projectLoading = loadingProjectLevels.has(rootKey);
                   const projectLoaded = loadedProjectLevels.has(rootKey);
                   const projectSelectionReady =
-                    projectLoaded &&
+                    !showMatches && projectLoaded &&
                     !projectHasMoreByLevel[rootKey] &&
                     (index?.children.get(null) ?? []).every((folder) =>
                       index!.summaries.get(folder.id)?.loaded,
@@ -974,18 +978,11 @@ export function AddDocumentsModal({
                           </div>
                         ) : (
                           <div>
-                            {!query &&
+                            {!showMatches &&
                               renderProjectFolderRows(project.id, null, 1)}
-                            {(query ? items : rootItems)
-                              .filter(
-                                (document) =>
-                                  !query ||
-                                  document.filename
-                                    .toLowerCase()
-                                    .includes(query),
-                              )
+                            {(showMatches ? items : rootItems)
                               .map((document) => renderDocument(document, 1))}
-                            {!query && (
+                            {!showMatches && (
                               <DirectoryLoadMoreRow
                                 hasMore={!!projectHasMoreByLevel[rootKey]}
                                 loading={projectLoading}
@@ -1006,21 +1003,19 @@ export function AddDocumentsModal({
                     </div>
                   );
                 })}
-                {!query && (
-                  <DirectoryLoadMoreRow
-                    hasMore={projectsHasMore}
-                    loading={loadingMoreProjects}
-                    onLoadMore={() => void loadMoreProjects()}
-                  />
-                )}
+                <DirectoryLoadMoreRow
+                  hasMore={projectsHasMore}
+                  loading={loadingMoreProjects}
+                  onLoadMore={() => void loadMoreProjects()}
+                />
               </div>
             )
           ) : (
             <>
               {activeTab === "files" &&
-                uploadingFilenames.map((filename) => (
+                uploadingFiles.map(({ clientId, filename }) => (
                   <div
-                    key={filename}
+                    key={clientId}
                     className={`px-2 py-2 text-xs text-gray-400 ${DIRECTORY_GRID_CLASS}`}
                   >
                     <span className="h-3.5 w-3.5 rounded border border-gray-300" />
@@ -1029,23 +1024,23 @@ export function AddDocumentsModal({
                   </div>
                 ))}
               {query ? (
-                filteredDocuments.map((document) => renderDocument(document))
+                documents.map((document) => renderDocument(document))
               ) : (
                 <>
                   {renderFolderRows(libraryFolders, null)}
                   {(libraryIndex.directDocuments.get(null) ?? []).map((document) =>
                     renderDocument(document),
                   )}
-                  <DirectoryLoadMoreRow
-                    hasMore={!!libraryHasMoreByLevel[ROOT_LEVEL_KEY]}
-                    loading={loadingMoreLibraryLevels.has(ROOT_LEVEL_KEY)}
-                    onLoadMore={() => void loadMoreLibraryRoot()}
-                  />
                 </>
               )}
-              {filteredDocuments.length === 0 &&
+              <DirectoryLoadMoreRow
+                hasMore={!!libraryHasMoreByLevel[ROOT_LEVEL_KEY]}
+                loading={loadingMoreLibraryLevels.has(ROOT_LEVEL_KEY)}
+                onLoadMore={() => void loadMoreLibraryRoot()}
+              />
+              {documents.length === 0 &&
                 libraryFolders.length === 0 &&
-                uploadingFilenames.length === 0 && (
+                uploadingFiles.length === 0 && (
                   <p className="py-8 text-center text-sm text-gray-400">
                     {query ? "No matches found" : `No ${activeTab} yet`}
                   </p>

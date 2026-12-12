@@ -1,4 +1,5 @@
-import { BACKEND_REPORTING_OWNER } from "@mike/client";
+import { HttpError, readHttpFailure } from "./httpFailure";
+import { takeUnseenRows } from "./paginatedRows";
 import type { Operation } from "@mike/client";
 import { settleWithConcurrency } from "@mike/client";
 import type {
@@ -35,8 +36,6 @@ import {
     reportApiFailure,
     reportGatewayLimit,
     reportError,
-    reportNetworkFailure,
-    trackPendingRequest,
 } from "@/app/lib/errorReporting";
 import {
     UploadBatchError,
@@ -126,56 +125,12 @@ interface ServerChatDetailOut {
 }
 
 export const API_BASE = "/api";
-/**
- * Every API call goes through here so a transport failure (the request
- * never got an HTTP response) is reported once, tagged with the endpoint,
- * before it propagates as the bare TypeError the browser throws.
- */
-const apiFetch = async (input: RequestInfo | URL, init?: RequestInit, operation?: Operation): Promise<Response> => {
-    const release = trackPendingRequest();
-    try {
-        return await authenticatedFetch(input, init);
-    } catch (error) {
-        // Stopping a stream or leaving a screen is expected. Abort reasons
-        // may be arbitrary values, so the signal also covers custom reasons.
-        if (init?.signal?.aborted) {
-            throw error;
-        }
-        reportNetworkFailure(error, {
-            method: init?.method ?? "GET",
-            url: String(input),
-            operation,
-        });
-        throw error;
-    } finally {
-        release();
-    }
-};
-const isDev = process.env.NODE_ENV !== "production";
-const devLog = (...args: Parameters<typeof console.log>) => {
-    if (isDev) console.log(...args);
-};
+/** Authenticated API calls share the transport reporter and keep their operation label. */
+const apiFetch = (input: string, init?: RequestInit, operation?: Operation): Promise<Response> =>
+    authenticatedFetch(input, init, { operation });
 
-export class MikeApiError extends Error {
-    status: number;
-    code: string | null;
-    requestId: string | null;
-    reportingOwner?: typeof BACKEND_REPORTING_OWNER;
-
-    constructor(args: {
-        message: string;
-        status: number;
-        code?: string | null;
-        requestId?: string | null;
-        reportingOwner?: typeof BACKEND_REPORTING_OWNER;
-    }) {
-        super(args.message);
-        this.name = "MikeApiError";
-        this.status = args.status;
-        this.code = args.code ?? null;
-        this.requestId = args.requestId ?? null;
-        this.reportingOwner = args.reportingOwner;
-    }
+export class MikeApiError extends HttpError {
+    override name = "MikeApiError";
 }
 
 export const INTERNAL_ERROR_MESSAGE = "Something went wrong. Please try again.";
@@ -198,19 +153,13 @@ export function isMfaRequiredError(error: unknown) {
     );
 }
 
-async function apiRequest<T>(operation: Operation, path: string, init?: RequestInit): Promise<T> {
-    const { headers: initHeaders, ...restInit } = init ?? {};
-    const response = await apiFetch(`${API_BASE}${path}`, {
+export async function apiRequest<T>(operation: Operation, path: string, init?: RequestInit): Promise<T> {
+    const response = await authenticatedFetch(`${API_BASE}${path}`, {
         cache: "no-store",
-        ...restInit,
-        headers: {
-            Accept: "application/json",
-            ...(initHeaders as Record<string, string> | undefined),
-        },
-    }, operation);
-
+        ...init,
+    }, { operation, defaultJsonHeader: "Accept" });
     if (!response.ok) {
-        throw await toApiError(response, path, restInit.method ?? "GET", operation);
+        throw await toApiError(response, path, init?.method ?? "GET", operation);
     }
 
     if (
@@ -256,6 +205,28 @@ export async function uploadFilesWithSession<T>(args: {
     });
 }
 
+// Prefer the UTF-8 value the storage service sends alongside its ASCII
+// fallback. A quoted filename can itself contain semicolons and escapes.
+function dispositionFilename(header: string): string | null {
+    let fallback: string | null = null;
+    const parameters = /(?:^|;)\s*filename(\*?)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;]*))/gi;
+    for (const match of header.matchAll(parameters)) {
+        const value = match[2]?.replace(/\\(.)/g, "$1") ?? match[3].trim();
+        if (!match[1]) {
+            fallback = value || null;
+            continue;
+        }
+        const encoded = value.match(/^utf-8'[^']*'(.+)$/i)?.[1];
+        if (!encoded) continue;
+        try {
+            return decodeURIComponent(encoded);
+        } catch {
+            // Malformed percent encoding. Keep the plain filename.
+        }
+    }
+    return fallback;
+}
+
 async function apiBlobRequest(operation: Operation, path: string): Promise<{
     blob: Blob;
     filename: string | null;
@@ -272,10 +243,9 @@ async function apiBlobRequest(operation: Operation, path: string): Promise<{
     }
 
     const disposition = response.headers.get("content-disposition") ?? "";
-    const filenameMatch = disposition.match(/filename="?([^";]+)"?/i);
     return {
         blob: await response.blob(),
-        filename: filenameMatch?.[1] ?? null,
+        filename: dispositionFilename(disposition),
     };
 }
 
@@ -285,100 +255,26 @@ async function toApiError(
     method = "GET",
     operation?: Operation,
 ) {
-    const text = await response.text();
-    try {
-        const parsed = JSON.parse(text) as {
-            reporting_owner?: unknown;
-            detail?: unknown;
-            code?: unknown;
-            request_id?: unknown;
-        };
-        const requestId =
-            typeof parsed.request_id === "string"
-                ? parsed.request_id
-                : response.headers.get("x-request-id");
-        devLog("[mike-api] non-ok response", {
-            path,
-            status: response.status,
-            code: parsed.code,
-            requestId,
+    const { status, code, resource, requestId, reportingOwner, detail, responseKind } = await readHttpFailure(response);
+    const apiError = new MikeApiError({
+        status,
+        code,
+        resource,
+        requestId,
+        reportingOwner,
+        message: reportedUpstreamMessage(code) ?? detail ??
+            (status >= 500 ? INTERNAL_ERROR_MESSAGE : MALFORMED_ERROR_RESPONSE_MESSAGE),
+    });
+    if (status >= 500) {
+        reportApiFailure({
+            operation, path, method, status, code, requestId, reportingOwner, error: apiError,
+            ...(responseKind && { responseKind }),
         });
-        const code = typeof parsed.code === "string" ? parsed.code : null;
-        // A code the backend or gateway already reported carries our fixed
-        // sentence for it (never the body's `detail`); reportApiFailure
-        // below only marks it, so no screen files it a second time.
-        const upstreamMessage = code ? reportedUpstreamMessage(code) : null;
-        const apiError = new MikeApiError({
-            status: response.status,
-            code,
-            requestId,
-            ...(parsed.reporting_owner === BACKEND_REPORTING_OWNER ? { reportingOwner: BACKEND_REPORTING_OWNER } : {}),
-            // A 4xx whose body carries no usable `detail` is a malformed
-            // error response, and it is treated as one. `API error: 409` used
-            // to be produced here instead — and because a 4xx message is the
-            // one userFacingApiError shows VERBATIM (on the assumption that a
-            // 4xx says something the user can act on), it reached the screen:
-            // "Account not deleted / API error: 409". The catch arm below
-            // already has the right sentence for "the server did not tell us
-            // what went wrong"; this arm now uses it too.
-            message:
-                upstreamMessage ??
-                (response.status >= 500
-                    ? INTERNAL_ERROR_MESSAGE
-                    : typeof parsed.detail === "string" && parsed.detail
-                      ? parsed.detail
-                      : MALFORMED_ERROR_RESPONSE_MESSAGE),
-        });
-        // 4xx are intentional answers (validation, permissions) and are
-        // shown to the user; 5xx are failures worth an alert, correlated to
-        // the backend's own event by request id.
-        if (response.status >= 500) {
-            reportApiFailure({
-                operation,
-                path,
-                method,
-                status: response.status,
-                code: apiError.code,
-                requestId,
-                error: apiError,
-                reportingOwner: apiError.reportingOwner,
-            });
-        } else if (response.status === 413 && !code) {
-            // The backend names its own size limits with a code. A 413
-            // without one was refused in front of it (see reportGatewayLimit).
-            reportGatewayLimit("payload-too-large", { path, method, status: 413, requestId });
-        }
-        return apiError;
-    } catch {
-        devLog("[mike-api] non-ok non-json response", {
-            path,
-            status: response.status,
-            requestId: response.headers.get("x-request-id"),
-        });
-        const apiError = new MikeApiError({
-            status: response.status,
-            requestId: response.headers.get("x-request-id"),
-            message:
-                response.status >= 500
-                    ? INTERNAL_ERROR_MESSAGE
-                    : MALFORMED_ERROR_RESPONSE_MESSAGE,
-        });
-        if (response.status >= 500) {
-            reportApiFailure({
-                path,
-                method,
-                status: response.status,
-                requestId: apiError.requestId,
-                error: apiError,
-                reportingOwner: apiError.reportingOwner,
-            });
-        } else if (response.status === 413) {
-            // Not JSON, so not the backend's own 413: a proxy's or host's
-            // request-size cap (see reportGatewayLimit).
-            reportGatewayLimit("payload-too-large", { path, method, status: 413, requestId: apiError.requestId });
-        }
-        return apiError;
+    } else if (status === 413 && !code) {
+        // The backend names its own size limits. An unnamed limit is the gateway's.
+        reportGatewayLimit("payload-too-large", { path, method, status, requestId });
     }
+    return apiError;
 }
 
 // ---------------------------------------------------------------------------
@@ -398,13 +294,17 @@ export async function listProjects(options?: {
     // need the full list, including projects beyond its default first page.
     if (options?.includeDocuments || (options?.workspace && !options.participatingOnly)) {
         const projects: Project[] = [];
+        const seen = new Set<string>();
         const pageSize = 100;
         params.set("limit", String(pageSize));
-        for (;;) {
-            params.set("offset", String(projects.length));
+        for (let offset = 0; ; offset += pageSize) {
+            params.set("offset", String(offset));
             const page = await apiRequest<Project[]>("projects.manage", `/projects?${params.toString()}`);
-            projects.push(...page);
+            const additions = takeUnseenRows(seen, page);
+            projects.push(...additions);
             if (page.length < pageSize) return projects;
+            // A repeated full page would otherwise keep the picker fetching forever.
+            if (!additions.length) throw new Error("Project list did not advance");
         }
     }
     const query = params.size ? `?${params.toString()}` : "";
@@ -768,6 +668,7 @@ export async function startUserExport(
     type: UserExportType,
     params?: Record<string, unknown>,
 ): Promise<{ export_id: string }> {
+    if (type === "audit-csv" && params) params = { ...params, ...auditDateBounds(params) };
     return apiRequest<{ export_id: string }>("export.build", "/user/exports", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -809,7 +710,8 @@ export interface PersonalisationDetails {
     jurisdiction?: string | null;
     practiceSetting?: PracticeSetting | null;
     professionalTitle?: ProfessionalTitle | null;
-    practiceAreas?: string[];}
+    practiceAreas?: string[];
+}
 
 export interface UserProfile extends RouterProfileLists {
     profilePhoto?: string | null;
@@ -896,6 +798,20 @@ export interface AuditEvent {
     detail: Record<string, unknown> | null;
 }
 
+// History and its CSV use the same inclusive range. Resolve each endpoint
+// locally (offsets can differ across DST), including the last microsecond
+// PostgreSQL can store on the selected day.
+function auditDateBounds({ from, to }: Record<string, unknown>) {
+    return {
+        ...(typeof from === "string" && from && { from: new Date(`${from}T00:00:00`).toISOString() }),
+        ...(typeof to === "string" && to && {
+            // 24:00 is the next local midnight. The hour before it may
+            // repeat or disappear entirely when the clock changes.
+            to: new Date(Date.parse(`${to}T24:00:00`) - 1).toISOString().replace("Z", "999Z"),
+        }),
+    };
+}
+
 export async function getAuditHistory(
     params: {
         orgId?: string;
@@ -929,8 +845,9 @@ export async function getAuditHistory(
     if (params.action) qs.set("action", params.action);
     if (params.status) qs.set("status", params.status);
     if (params.surface) qs.set("surface", params.surface);
-    if (params.from) qs.set("from", params.from);
-    if (params.to) qs.set("to", params.to);
+    const bounds = auditDateBounds(params);
+    if (bounds.from) qs.set("from", bounds.from);
+    if (bounds.to) qs.set("to", bounds.to);
     if (params.sortBy) qs.set("sort_by", params.sortBy);
     if (params.sortDirection) qs.set("sort_dir", params.sortDirection);
     if (params.page) qs.set("page", String(params.page));
@@ -1480,16 +1397,18 @@ export async function refreshMcpConnectorTools(
     );
 }
 
-export async function startMcpConnectorOAuth(connectorId: string): Promise<{
+type McpOAuthStart = {
     authorizationUrl: string | null;
     alreadyAuthorized: boolean;
     callbackOrigin: string;
-}> {
-    return apiRequest<{
-        authorizationUrl: string | null;
-        alreadyAuthorized: boolean;
-        callbackOrigin: string;
-    }>("settings.connectors", `/user/mcp-connectors/${connectorId}/oauth/start`, { method: "POST" });
+    stateTtlMs?: number;
+};
+
+export async function startMcpConnectorOAuth(connectorId: string): Promise<McpOAuthStart> {
+    return apiRequest<McpOAuthStart>(
+        "settings.connectors", `/user/mcp-connectors/${connectorId}/oauth/start`,
+        { method: "POST" },
+    );
 }
 
 export async function setMcpToolEnabled(
@@ -3676,6 +3595,10 @@ export interface TRCitationAnnotation {
     ref: number;
     col_index: number;
     row_index: number;
+    /** Older messages only have prompt positions and display names. */
+    row_id?: string;
+    column_index?: number;
+    cell_id?: string;
     col_name: string;
     doc_name: string;
     quote: string;
@@ -4021,6 +3944,7 @@ export async function updateSkill(
             practice?: string | null;
             jurisdictions?: string[] | null;
         };
+        expected_prompt_revision?: string;
         skill_md?: string;
         columns_config?: { index: number; name: string; prompt: string }[];
         visibility?: ContentVisibility;
@@ -4627,7 +4551,7 @@ export async function updatePlaybook(
     playbookId: string,
     content: PlaybookContent,
     /** Sharing has its own calls (sharePlaybook); only visibility rides along. */
-    access?: Pick<Playbook, "visibility">,
+    access: { visibility?: Playbook["visibility"]; expectedUpdatedAt: string },
 ): Promise<Playbook> {
     return apiRequest("playbooks.save", `/playbooks/${encodeURIComponent(playbookId)}`, {
         method: "PUT",
@@ -4707,8 +4631,10 @@ export async function reviewDocumentWithPlaybook(
 
 export async function listPlaybookRuns(
     playbookId: string,
+    includeRunId?: string | null,
 ): Promise<PlaybookRun[]> {
-    return apiRequest("playbooks.review", `/playbooks/${encodeURIComponent(playbookId)}/runs`);
+    const query = includeRunId ? `?include=${encodeURIComponent(includeRunId)}` : "";
+    return apiRequest("playbooks.review", `/playbooks/${encodeURIComponent(playbookId)}/runs${query}`);
 }
 
 /** A run listed across playbooks, named after the playbook it reviewed. */
@@ -4748,12 +4674,14 @@ export async function listPlaybookRunHistory(options: {
     workspace?: string | null;
     /** The `startedAt` of the last run already read. */
     before?: string;
+    beforeId?: string;
     limit?: number;
     signal?: AbortSignal;
 }): Promise<PlaybookRunHistoryItem[]> {
     const params = new URLSearchParams();
     if (options.workspace) params.set("workspace", options.workspace);
     if (options.before) params.set("before", options.before);
+    if (options.beforeId) params.set("before_id", options.beforeId);
     if (options.limit) params.set("limit", String(options.limit));
     const query = params.toString();
     return apiRequest("playbooks.review", `/playbooks/runs/history${query ? `?${query}` : ""}`, {

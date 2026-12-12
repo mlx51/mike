@@ -46,14 +46,15 @@ import {
     reportGatewayLimit,
     reportingDestination,
     reportNetworkFailure,
+    reportSessionOutage,
     resetApiUnreachableWindow,
     scrubEvent,
     serverSentryOptions,
     setReportingUser,
     trackPendingRequest,
 } from "./errorReporting";
-import { MIKE_SENTRY_DSN } from "@mike/client";
-import { diagnosticEvent } from "@mike/client";
+import { browserFrameAttribution } from "./browserFrameAttribution";
+import { createEventScrubber, diagnosticEnvelope, diagnosticEvent, MIKE_SENTRY_DSN } from "@mike/client";
 import { MikeApiError, downloadDocumentsZip, updateSkill } from "./mikeApi";
 import { notifyError } from "./userFacingError";
 
@@ -63,6 +64,31 @@ afterEach(() => {
     state.scopes.length = 0;
     vi.clearAllMocks();
     vi.unstubAllGlobals();
+});
+
+describe("reportSessionOutage", () => {
+    it("defers capture while reporting is disabled or the page is leaving", () => {
+        const error = new Error("session failed");
+        expect(reportSessionOutage(error)).toBe(false);
+        state.enabled = true;
+        window.dispatchEvent(new Event("pagehide"));
+        try {
+            expect(reportSessionOutage(error)).toBe(false);
+            expect(Sentry.captureException).not.toHaveBeenCalled();
+        } finally {
+            window.dispatchEvent(new Event("pageshow"));
+        }
+        expect(reportSessionOutage(error)).toBe(true);
+        expect(Sentry.captureException).toHaveBeenCalledExactlyOnceWith(error);
+        expect(state.scopes[0].setLevel).toHaveBeenCalledWith("error");
+        expect(state.scopes[0].setTag).toHaveBeenCalledWith("stage", "session-unavailable");
+    });
+
+    it("counts a failed capture attempt without interrupting session retries", () => {
+        state.enabled = true;
+        vi.mocked(Sentry.captureException).mockImplementationOnce(() => { throw new Error("SDK failed"); });
+        expect(reportSessionOutage(new Error("session failed"))).toBe(true);
+    });
 });
 
 describe("reportError", () => {
@@ -327,6 +353,77 @@ describe("setReportingUser", () => {
     });
 });
 
+describe("browser frame attribution", () => {
+    const app = `${window.location.origin}/_next/static/chunks/own.js`;
+    const foreign = "https://cdn.example/_next/static/chunks/own.js";
+    it("checks both frame paths when present and keeps source-map coordinates when they agree", () => {
+        const event = browserFrameAttribution.processEvent({ stacktrace: { frames: [
+            { filename: app, abs_path: foreign }, { abs_path: app, lineno: 42 }, { filename: app, abs_path: app, lineno: 5 },
+        ] } });
+        expect(event.tags?.script_origin).toBe("mixed");
+        const path = "app:///_next/static/chunks/own.js";
+        expect(event.stacktrace?.frames).toEqual([
+            { filename: path, abs_path: path, lineno: 42 }, { filename: path, abs_path: path, lineno: 5 },
+        ]);
+    });
+
+    it("keeps an unknown report when the URL is invalid, missing, or just a page on our origin", () => {
+        const event = browserFrameAttribution.processEvent({ stacktrace: { frames: [
+            {}, { filename: "https://[" }, { filename: `${window.location.origin}/documents/200.js` },
+            { filename: app, abs_path: foreign },
+            { filename: app, abs_path: `${window.location.origin}/_next/static/chunks/other.js` },
+        ] } });
+        expect(event.tags?.script_origin).toBe("unknown");
+        expect(event.stacktrace?.frames).toEqual([]);
+    });
+
+    it("keeps only application exception frames and their matching source maps", () => {
+        const path = "app:///_next/static/chunks/own.js";
+        const id = "00000000-0000-4000-8000-000000000001";
+        const original = { filename: app, lineno: 5 };
+        const event = browserFrameAttribution.processEvent({
+            exception: { values: [
+                { stacktrace: { frames: [original, { filename: "chrome-extension://example/injected.js" }] } },
+                { stacktrace: { frames: [{ filename: "inline" }] } },
+                {},
+            ] },
+            debug_meta: { images: [
+                { type: "sourcemap", code_file: app, debug_id: id },
+                { type: "sourcemap", code_file: foreign, debug_id: id },
+            ] },
+        });
+        expect(original.filename).toBe(app);
+        expect(event.tags?.script_origin).toBe("mixed");
+        expect(event.exception?.values).toEqual([
+            { stacktrace: { frames: [{ filename: path, lineno: 5 }] } },
+            { stacktrace: undefined },
+            { stacktrace: undefined },
+        ]);
+        expect(event.debug_meta?.images).toEqual([{ type: "sourcemap", code_file: path, debug_id: id }]);
+    });
+
+    it("removes nested console stacks before sending browser reports", () => {
+        const options = browserSentryOptions({});
+        const safe = options.beforeSend?.({
+            type: undefined,
+            message: "failure",
+            extra: { error_stack: "Error: document text" },
+        }, {});
+        expect(safe).toBeTruthy();
+        expect(safe).not.toHaveProperty("extra.error_stack");
+    });
+
+    it("leaves events without stack information unattributed", () => {
+        const event = { message: "application event", tags: { runtime: "browser" } };
+        expect(browserFrameAttribution.processEvent(event)).toEqual(event);
+    });
+
+    it("leaves transactions alone", () => {
+        const transaction = { type: "transaction" } as const;
+        expect(browserFrameAttribution.processEvent(transaction)).toBe(transaction);
+    });
+});
+
 describe("browserSentryOptions", () => {
     it("is ON BY DEFAULT with the Mike project DSN and never turns on PII or replay", () => {
         const options = browserSentryOptions({ nodeEnv: "test" });
@@ -348,7 +445,10 @@ describe("browserSentryOptions", () => {
             frameContextLines: 0,
         });
         expect(options.tracesSampleRate).toBe(0);
-        expect(options.beforeSend).toBe(scrubEvent);
+        expect(options.enhanceFetchErrorMessages).toBe(false);
+        const error = new Error("already reported");
+        markErrorHandled(error);
+        expect(options.beforeSend?.({ type: undefined, exception: { values: [{ mechanism: { type: "onerror", handled: false } }] } }, { originalException: error })).toBeNull();
         expect(options).not.toHaveProperty("replaysOnErrorSampleRate");
         // Every envelope goes through the Next server, which applies the
         // deployment's runtime opt-out and DSN (app/monitoring/route.ts).
@@ -374,9 +474,37 @@ describe("browserSentryOptions", () => {
                 install: "community",
             },
         });
+        const integrations = options.integrations;
+        if (typeof integrations !== "function") throw new Error("Expected configurable browser integration order");
+        const filter = { name: "EventFilters" };
+        const next = { name: "NextjsClientStackFrameNormalization" };
+        expect(integrations([filter, next]).map(integration => integration.name)).toEqual([
+            "EventFilters", "MikeBrowserFrameAttribution", next.name, "MikePrivacyBoundary", "CaptureConsole",
+        ]);
+        expect(integrations([filter])[0]).toBe(browserFrameAttribution);
         expect(Sentry.captureConsoleIntegration).toHaveBeenCalledWith({
             levels: ["error"],
         });
+    });
+
+    // MIKE-FRONTEND-A2: the reason a component's own AbortController created
+    // when it unmounted reached the global handlers as an unhandled error.
+    it("drops an unhandled abort but keeps other unhandled errors and explicit reports", () => {
+        const options = browserSentryOptions({});
+        const unhandled = { type: undefined, exception: { values: [{ type: "AbortError", mechanism: { type: "onunhandledrejection", handled: false } }] } };
+        const controller = new AbortController();
+        controller.abort();
+        expect(options.beforeSend?.(structuredClone(unhandled), { originalException: controller.signal.reason })).toBeNull();
+        expect(options.beforeSend?.(structuredClone(unhandled), { originalException: new DOMException("Timed out", "TimeoutError") })).not.toBeNull();
+        expect(options.beforeSend?.(structuredClone(unhandled), { originalException: new TypeError("boom") })).not.toBeNull();
+        // An abort with a cause: Sentry lists the cause first, marked handled.
+        const chained = { type: undefined, exception: { values: [
+            { type: "Error", mechanism: { type: "chained", handled: true } },
+            { type: "AbortError", mechanism: { type: "onunhandledrejection", handled: false } },
+        ] } };
+        expect(options.beforeSend?.(chained, { originalException: new DOMException("Aborted", "AbortError") })).toBeNull();
+        const explicit = { type: undefined, exception: { values: [{ type: "AbortError", mechanism: { type: "generic", handled: true } }] } };
+        expect(options.beforeSend?.(explicit, { originalException: new DOMException("Aborted", "AbortError") })).not.toBeNull();
     });
 
     it("marks the official deployment", () => {
@@ -653,24 +781,20 @@ describe("reportNetworkFailure when the API is unreachable", () => {
     const failAt = (url: string) =>
         reportNetworkFailure(new TypeError("Failed to fetch"), { method: "GET", url });
 
-    /** What the SDK would send for scope N, after beforeSend and the privacy boundary. */
-    function sentEvent(index: number) {
+    // Apply the scope as the SDK does, then exercise beforeSend AND the
+    // transport envelope. Dropping the scope fingerprint here tests a
+    // different (default) grouping path.
+    function sentEvent(index: number, beforeSend = scrubEvent) {
         const scope = state.scopes[index];
-        const tags = Object.fromEntries(scope.setTag.mock.calls);
-        const eventCall = vi.mocked(Sentry.captureEvent).mock.calls[index];
-        const exceptionCall = vi.mocked(Sentry.captureException).mock.calls[index];
-        const original = eventCall ? eventCall[1]?.originalException : exceptionCall?.[0];
-        const event = eventCall
-            ? { ...(eventCall[0] as object), tags }
-            : {
-                  level: "warning",
-                  tags,
-                  exception: {
-                      values: [{ type: "TypeError", value: "Failed to fetch", mechanism: { type: "generic", handled: true } }],
-                  },
-              };
-        const scrubbed = scrubEvent(event, { originalException: original });
-        return diagnosticEvent(scrubbed);
+        const [event, hint] = vi.mocked(Sentry.captureEvent).mock.calls[index];
+        expect(hint).toBeUndefined();
+        const scrubbed = beforeSend({
+            ...event,
+            tags: Object.fromEntries(scope.setTag.mock.calls),
+            fingerprint: scope.setFingerprint.mock.calls[0]?.[0],
+        });
+        expect(scrubbed).not.toBeNull();
+        return diagnosticEnvelope([{}, [[{ type: "event" }, scrubbed]]])![1][0][1] as Record<string, unknown>;
     }
 
     it("files the mount-time fan-out of one outage as ONE issue, not one per route", () => {
@@ -696,20 +820,59 @@ describe("reportNetworkFailure when the API is unreachable", () => {
         expect(state.scopes[0].setTag).toHaveBeenCalledWith("network_failure_count", 1);
     });
 
-    it("groups two outages that hit different routes into the same issue after the privacy boundary", () => {
+    it.each(["official", "community"] as const)("preserves the historical fingerprint through the %s privacy boundary without reading exception text", (install) => {
         vi.useFakeTimers();
         state.enabled = true;
-        failAt("/api/models/configured");
-        vi.advanceTimersByTime(API_UNREACHABLE_WINDOW_MS);
-        failAt("/api/projects/8f1c2a3e-1234-4bcd-9e0f-1234567890ab");
+        const beforeSend = createEventScrubber({ install }).scrubEvent;
+        const messages = [
+            "Failed to fetch (private.example)",
+            "Échec de la requête",
+            "Future browser wording",
+        ];
+        for (const [index, message] of messages.entries()) {
+            const failure = new TypeError(message, { cause: Object.assign(new Error(), { code: "ECONNRESET" }) });
+            reportNetworkFailure(failure, { method: "GET", url: `/api/projects/${index}?key=private` });
+            expect(isReported(failure)).toBe(true);
+            const sent = sentEvent(index, beforeSend);
+            expect(sent).toMatchObject({
+                fingerprint: ["api-unreachable", "mike-api", "fetch_failed"],
+                message: "Failure in mike-api / api-unreachable / fetch_failed",
+                tags: { component: "mike-api", network: true, failure_code: "fetch_failed" },
+                level: "warning",
+            });
+            expect(sent).not.toHaveProperty("exception");
+            expect(sent).not.toHaveProperty("stacktrace");
+            expect(JSON.stringify(sent)).not.toMatch(/private|ECONNRESET|Future browser|Échec/);
+            vi.advanceTimersByTime(API_UNREACHABLE_WINDOW_MS);
+        }
+    });
 
-        const [first, second] = [sentEvent(0), sentEvent(1)];
-        expect(first.fingerprint).toEqual(second.fingerprint);
-        expect(first.message).toEqual(second.message);
-        expect(first.exception).toBeUndefined();
-        expect(first.stacktrace).toBeUndefined();
-        expect(first.level).toBe("warning");
-        expect(first.tags).toMatchObject({ component: "mike-api", network: true, failure_code: "fetch_failed" });
+    it("allows a failed sign-in through a session probe's window while bounding both groups", () => {
+        vi.useFakeTimers();
+        state.enabled = true;
+        const attempt = (operation: "auth.signin" | "auth.session") =>
+            reportNetworkFailure(new TypeError("Failed to fetch"), {
+                method: operation === "auth.signin" ? "POST" : "GET",
+                url: operation === "auth.signin" ? "/api/auth/login" : "/api/auth/session",
+                operation,
+            });
+        attempt("auth.session");
+        failAt("/api/projects");
+        attempt("auth.signin");
+        attempt("auth.signin");
+        attempt("auth.session");
+        expect(Sentry.captureEvent).toHaveBeenCalledTimes(2);
+        const first = sentEvent(0);
+        const second = sentEvent(1);
+        expect(first.tags).toMatchObject({ operation: "auth.session", network_failure_count: 1 });
+        expect(second.tags).toMatchObject({ operation: "auth.signin", network_failure_count: 1 });
+        expect(second.fingerprint).toEqual(first.fingerprint);
+
+        vi.advanceTimersByTime(API_UNREACHABLE_WINDOW_MS);
+        attempt("auth.signin");
+        attempt("auth.session");
+        expect(sentEvent(2).tags).toMatchObject({ operation: "auth.signin", network_failure_count: 2 });
+        expect(sentEvent(3).tags).toMatchObject({ operation: "auth.session", network_failure_count: 3 });
     });
 
     it("does not report while the browser is offline, and does not open a window", () => {
@@ -752,6 +915,74 @@ it('reports only bounded browser network state', () => {
     expect(state.scopes[1].setTag).toHaveBeenCalledWith('request_origin', 'cross-origin');
     expect(JSON.stringify(state.scopes.flatMap(scope => scope.setTag.mock.calls))).not.toContain('private');
     expect(JSON.stringify(vi.mocked(Sentry.captureEvent).mock.calls.map(call => call[0]))).not.toContain('private');
+});
+
+// MIKE-FRONTEND-9: one isolated failure per page, online and same-origin, at
+// scattered times. How long the request ran and how long the page had been in
+// the foreground separate a waking device from an API that is down.
+it('reports how long the request ran and how long the page had been visible, as buckets', () => {
+    vi.useFakeTimers();
+    try {
+        state.enabled = true;
+        const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+        document.dispatchEvent(new Event('visibilitychange'));
+        vi.advanceTimersByTime(2_000);
+        const startedAt = performance.now();
+        vi.advanceTimersByTime(40);
+        // A clock correction while the request is pending is not request time.
+        vi.setSystemTime(Date.now() + 60_000);
+        reportNetworkFailure(new TypeError('Failed to fetch'), { method: 'GET', url: '/api/auth/session', operation: 'auth.session', startedAt });
+        const tags = Object.fromEntries(state.scopes[0].setTag.mock.calls);
+        expect(tags).toMatchObject({ request_elapsed: 'lt_100ms', visible_for: 'lt_5s' });
+        const sent = diagnosticEvent(scrubEvent({ message: 'API unreachable', tags, fingerprint: ['api-unreachable'] })!);
+        expect(sent.tags).toMatchObject({ request_elapsed: 'lt_100ms', visible_for: 'lt_5s' });
+
+        resetApiUnreachableWindow();
+        visibility.mockReturnValue('hidden');
+        document.dispatchEvent(new Event('visibilitychange'));
+        reportNetworkFailure(new TypeError('Failed to fetch'), { method: 'GET', url: '/api/auth/session', startedAt: performance.now() - 45_000 });
+        expect(state.scopes[1].setTag).toHaveBeenCalledWith('request_elapsed', 'gte_30s');
+        expect(state.scopes[1].setTag).toHaveBeenCalledWith('visible_for', 'hidden');
+
+        resetApiUnreachableWindow();
+        visibility.mockReturnValue('visible');
+        document.dispatchEvent(new Event('visibilitychange'));
+        vi.advanceTimersByTime(500);
+        reportNetworkFailure(new TypeError('Failed to fetch'), { method: 'GET', url: '/api/auth/session', startedAt: performance.now() - 10_000 });
+        expect(state.scopes[2].setTag).toHaveBeenCalledWith('request_elapsed', 'lt_30s');
+        expect(state.scopes[2].setTag).toHaveBeenCalledWith('visible_for', 'lt_1s');
+
+        // The pageshow of an ordinary load leaves the clock alone: a tab that
+        // has been visible throughout is not one that was just restored.
+        resetApiUnreachableWindow();
+        vi.advanceTimersByTime(10_000);
+        window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: false }));
+        reportNetworkFailure(new TypeError('Failed to fetch'), { method: 'GET', url: '/api/auth/session' });
+        expect(state.scopes[3].setTag).toHaveBeenCalledWith('visible_for', 'lt_30s');
+
+        // The wall clock jumping (a night's sleep, a time correction) is not
+        // time in the foreground: only the page's own clock is read.
+        resetApiUnreachableWindow();
+        document.dispatchEvent(new Event('visibilitychange'));
+        vi.advanceTimersByTime(40);
+        vi.setSystemTime(Date.now() + 8 * 3_600_000);
+        reportNetworkFailure(new TypeError('Failed to fetch'), { method: 'GET', url: '/api/auth/session' });
+        expect(state.scopes[4].setTag).toHaveBeenCalledWith('visible_for', 'lt_100ms');
+        vi.setSystemTime(Date.now() - 9 * 3_600_000);
+        resetApiUnreachableWindow();
+        reportNetworkFailure(new TypeError('Failed to fetch'), { method: 'GET', url: '/api/auth/session' });
+        expect(state.scopes[5].setTag).toHaveBeenCalledWith('visible_for', 'lt_100ms');
+
+        // A restore from the back/forward cache does bring it back.
+        resetApiUnreachableWindow();
+        window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+        reportNetworkFailure(new TypeError('Failed to fetch'), { method: 'GET', url: '/api/auth/session' });
+        expect(state.scopes[6].setTag).toHaveBeenCalledWith('visible_for', 'lt_100ms');
+    } finally {
+        vi.restoreAllMocks();
+        document.dispatchEvent(new Event('visibilitychange'));
+        vi.useRealTimers();
+    }
 });
 
 it('tolerates unavailable browser network state', () => {
@@ -840,6 +1071,40 @@ describe("reportNetworkFailure while the page is being left", () => {
                 url: "/api/chat",
             }),
         ).toBeNull();
+    });
+
+    it("counts a page that was visible at startup from when it was opened", async () => {
+        // A bundle that took 15 s to arrive must not make its first failed
+        // request look like one made just after the tab came back.
+        vi.resetModules();
+        vi.spyOn(performance, "now").mockReturnValue(15_000);
+        const fresh = await import("./errorReporting");
+        state.enabled = true;
+        const before = state.scopes.length;
+        fresh.reportNetworkFailure(new TypeError("Failed to fetch"), { method: "GET", url: "/api/auth/session" });
+        expect(state.scopes[before].setTag).toHaveBeenCalledWith("visible_for", "lt_30s");
+        vi.restoreAllMocks();
+        vi.resetModules();
+    });
+
+    it("counts a tab opened in the background from when it was last shown", async () => {
+        // Opened 45 s ago, hidden, then shown 40 ms before the bundle ran: a
+        // recent return to the foreground, not a long-visible page.
+        vi.resetModules();
+        vi.useFakeTimers();
+        vi.spyOn(performance, "now").mockReturnValue(45_000);
+        vi.spyOn(performance, "getEntriesByType").mockReturnValue([
+            { name: "hidden", startTime: 0 },
+            { name: "visible", startTime: 44_960 },
+        ] as PerformanceEntryList);
+        const fresh = await import("./errorReporting");
+        state.enabled = true;
+        const before = state.scopes.length;
+        fresh.reportNetworkFailure(new TypeError("Failed to fetch"), { method: "GET", url: "/api/auth/session" });
+        expect(state.scopes[before].setTag).toHaveBeenCalledWith("visible_for", "lt_100ms");
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+        vi.resetModules();
     });
 
     it("tolerates a double release and a missing window", async () => {

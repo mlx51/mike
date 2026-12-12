@@ -1,10 +1,36 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { authenticatedFetch } from "@/app/lib/authEvents";
+import * as reporting from "@/app/lib/errorReporting";
 import { invalidateDocxBytes, useFetchDocxBytes } from "./useFetchDocxBytes";
 
 vi.mock("@/app/lib/authEvents", () => ({ authenticatedFetch: vi.fn() }));
 vi.mock("@/app/lib/mikeApi", () => ({ getDocumentFileUrl: (id: string) => `/file/${id}` }));
+
+it("reports a failed shared preview once with its backend request id and no private detail", async () => {
+    const report = vi.spyOn(reporting, "reportError").mockReturnValue(null);
+    const fetch = vi.mocked(authenticatedFetch);
+    fetch.mockClear();
+    fetch.mockResolvedValueOnce(Response.json({
+        code: "internal_error", request_id: "req-document", detail: "PRIVATE_DIAGNOSTIC",
+    }, { status: 500, headers: { "X-Request-ID": "req-gateway" } }));
+    try {
+        const first = renderHook(() => useFetchDocxBytes("unavailable"));
+        const second = renderHook(() => useFetchDocxBytes("unavailable"));
+        await waitFor(() => expect(second.result.current.error).toBeTruthy());
+        expect(first.result.current.error).toBe("This document could not be loaded. Please try again.");
+        expect(fetch).toHaveBeenCalledOnce();
+        expect(report).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ status: 500, message: "HTTP 500" }),
+            expect.objectContaining({ tags: expect.objectContaining({
+                operation: "documents.open", request_id: "req-document", error_code: "internal_error",
+            }) }),
+        );
+    } finally {
+        report.mockRestore();
+        fetch.mockClear();
+    }
+});
 
 it("does not let a pre-save fetch repopulate the cache with stale document bytes", async () => {
     let finishOld!: (value: Response) => void;

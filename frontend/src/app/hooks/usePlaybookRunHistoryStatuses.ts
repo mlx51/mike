@@ -65,10 +65,12 @@ export function usePlaybookRunHistoryStatuses(
         let timer: ReturnType<typeof setTimeout>;
         const poll = async () => {
             try {
-                const snapshots = await getPlaybookRunStatuses(
-                    ids.slice(0, 100),
-                    controller.signal,
-                );
+                const snapshots = [];
+                for (let offset = 0; offset < ids.length; offset += 100) {
+                    snapshots.push(...await getPlaybookRunStatuses(
+                        ids.slice(offset, offset + 100), controller.signal,
+                    ));
+                }
                 if (controller.signal.aborted) return;
                 const byId = new Map(snapshots.map((run) => [run.id, run]));
                 setStatuses((current) => {

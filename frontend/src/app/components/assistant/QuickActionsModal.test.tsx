@@ -29,6 +29,13 @@ const action: QuickAction = {
 describe("QuickActionsModal", () => {
     beforeEach(() => listSkillsMock.mockClear());
 
+    it("does not offer to add actions while the existing list is unknown", async () => {
+        listSkillsMock.mockResolvedValueOnce([action.skill]);
+        render(<QuickActionsModal open actions={[]} loading onSave={vi.fn()} onCreate={vi.fn()} onClose={vi.fn()} />);
+        expect(await screen.findByText(/loading quick actions/i)).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Add" })).toBeDisabled();
+    });
+
     it("only enables Save after an editable field changes", async () => {
         const onSave = vi.fn().mockResolvedValue(undefined);
         render(

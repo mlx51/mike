@@ -69,12 +69,14 @@ import { WarningPopup } from "@/app/components/popups/WarningPopup";
 import { UploadOverlay } from "@/app/components/assistant/UploadOverlay";
 import { ConfirmPopup } from "@/app/components/popups/ConfirmPopup";
 import {
+    reportFault,
     UserVisibleError,
     notifyError,
     notifyPartialFailure,
     uploadBatchFault,
 } from "@/app/lib/userFacingError";
 import { useAssignLatest } from "@/app/hooks/useLatestRef";
+import { useSelectAllRequest } from "@/app/hooks/usePaginatedSelection";
 import { restoreOptimisticallyDeletedRows } from "@/app/lib/optimisticRows";
 import { useRemountPersistentState } from "@/app/hooks/useRemountPersistentState";
 import {
@@ -279,7 +281,7 @@ interface DocTableProps {
     serverQueryLoadingMore?: boolean;
     onLoadMoreServerDocuments?: () => void;
     onServerQueryChange?: (query: DocTableQuery) => void;
-    onSelectAllMatching?: (query: DocTableQuery) => Promise<string[]>;
+    onSelectAllMatching?: (query: DocTableQuery, signal: AbortSignal) => Promise<string[]>;
     documentTypeOptions?: TableFilterOption<string>[];
     autoLoadOnScroll?: boolean;
     defaultSort?: DocumentSort | null;
@@ -473,7 +475,6 @@ export function DocTable({
         () => new Set(),
     );
     const [selectionCameFromSelectAll, setSelectionCameFromSelectAll] = useState(false);
-    const [selectingAllDocuments, setSelectingAllDocuments] = useState(false);
     const [confirmDeleteAllOpen, setConfirmDeleteAllOpen] = useState(false);
     const [typeFilter, setTypeFilter] = useState<string | null>(null);
     const [creatorFilter, setCreatorFilter] = useState<string | null>(null);
@@ -1272,7 +1273,6 @@ export function DocTable({
                 setPendingDeleteFolderStatus("idle");
             }, 650);
         } catch (err) {
-            console.error("delete folder failed", err);
             setFolders((current) =>
                 restoreOptimisticallyDeletedRows(
                     current,
@@ -3592,7 +3592,7 @@ export function DocTable({
                     await operations.deleteFolder(folderId);
                     return { folderId, deleted: true };
                 } catch (error) {
-                    console.error("delete selected folder failed", error);
+                    reportFault(error, { operation: "folders.delete" });
                     return { folderId, deleted: false };
                 }
             }),
@@ -4027,6 +4027,14 @@ export function DocTable({
         selectedFolderIds,
     );
 
+    const {
+        run: selectMatching,
+        cancel: cancelSelectAll,
+        pending: selectingAllDocuments,
+    } = useSelectAllRequest(JSON.stringify([scopeKey, search, typeFilter, creatorFilter, sort, viewedFolderId]));
+    // A row click or a folder selection supersedes a pending bulk selection.
+    useEffect(() => cancelSelectAll, [cancelSelectAll, selectedDocIds, selectedFolderIds]);
+
     const retryToggleAllDocumentsRef = useRef<(() => void) | null>(null);
     const handleToggleAllDocuments = useCallback(async () => {
         selectionAnchorKeyRef.current = null;
@@ -4052,33 +4060,28 @@ export function DocTable({
             return;
         }
 
-        setSelectingAllDocuments(true);
-        try {
-            const ids = await onSelectAllMatching({
-                search,
-                fileType: typeFilter,
-                sort,
-            });
-            setSelectedDocIds(selectAllDocumentIds(ids));
-            setSelectedFolderIds(new Set(selectAllFolderIds));
-            setSelectionCameFromSelectAll(true);
-        } catch (error) {
-            notifyError(error, {
+        await selectMatching(
+            (signal) => onSelectAllMatching({ search, fileType: typeFilter, sort }, signal),
+            (ids) => {
+                setSelectedDocIds(selectAllDocumentIds(ids));
+                setSelectedFolderIds(new Set(selectAllFolderIds));
+                setSelectionCameFromSelectAll(true);
+            },
+            (error) => notifyError(error, {
                 action: "select every matching file",
                 fallback:
                     "All matching files could not be selected. Please try again.",
                 // Through the ref: the search, filter and sort this reads
                 // may have changed while the request was in flight.
                 onRetry: () => retryToggleAllDocumentsRef.current?.(),
-            });
-        } finally {
-            setSelectingAllDocuments(false);
-        }
+            }),
+        );
     }, [
         allVisibleRowsSelected,
         filteredDocs,
         onSelectAllMatching,
         search,
+        selectMatching,
         selectAllDocumentIds,
         selectAllFolderIds,
         selectionCameFromSelectAll,

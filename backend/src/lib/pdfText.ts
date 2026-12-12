@@ -241,13 +241,7 @@ type PdfReadResult =
   /** pdf.js rejected the bytes; `cause` is its error, for the one report. */
   | { pages: null; cause: unknown };
 
-/**
- * The warning for a PDF pdf.js could not open, filed by the callers that
- * swallow the failure (an empty string or a null count is their contract).
- * Without it a corrupt or encrypted PDF was indistinguishable from a blank
- * one: readPdfPages returned null and nothing anywhere recorded why. The
- * strict index path throws instead, so its job runner reports it.
- */
+/** Page-count probes tolerate unreadable PDFs and log the cause locally. */
 function reportUnreadablePdf(cause: unknown): void {
   // Logged, not reported: an unreadable PDF is the user's file (encrypted,
   // truncated), and the strict index path throws once per document with
@@ -338,15 +332,20 @@ async function readPdfPages(buf: ArrayBuffer): Promise<PdfReadResult> {
   }
 }
 
-/** Strict extraction for persisted search: unreadable is not a successful blank. */
-export async function extractPdfTextForIndex(buf: ArrayBuffer): Promise<{ text: string; textlessPageCount: number }> {
+/** Only an explicit page-count probe may treat a parser failure as unknown. */
+async function requirePdfPages(buf: ArrayBuffer): Promise<PdfPageText[]> {
   const read = await readPdfPages(buf);
   if (!read.pages) {
     throw new AppError("extraction.pdf_parse_failed", "document_text_pdf_unreadable", {
       cause: read.cause,
     });
   }
-  const { pages } = read;
+  return read.pages;
+}
+
+/** Strict extraction for persisted search: unreadable is not a successful blank. */
+export async function extractPdfTextForIndex(buf: ArrayBuffer): Promise<{ text: string; textlessPageCount: number }> {
+  const pages = await requirePdfPages(buf);
   const textlessPageCount = pages.filter((page) => page.empty).length;
   return {
     text: textlessPageCount === pages.length ? "" : pages.map((page) => page.text).join("\n\n"),
@@ -355,12 +354,8 @@ export async function extractPdfTextForIndex(buf: ArrayBuffer): Promise<{ text: 
 }
 
 export async function extractPdfText(buf: ArrayBuffer): Promise<string> {
-  const read = await readPdfPages(buf);
-  if (!read.pages) {
-    reportUnreadablePdf(read.cause);
-    return "";
-  }
-  return read.pages.map((page) => page.text).join("\n\n");
+  const pages = await requirePdfPages(buf);
+  return pages.map((page) => page.text).join("\n\n");
 }
 
 /**
@@ -413,12 +408,7 @@ export function textLayerNotice(
  * with the notice in front.
  */
 export async function extractPdfTextForModel(buf: ArrayBuffer): Promise<string> {
-  const read = await readPdfPages(buf);
-  if (!read.pages) {
-    reportUnreadablePdf(read.cause);
-    return "";
-  }
-  const { pages } = read;
+  const pages = await requirePdfPages(buf);
   const text = pages.map((page) => page.text).join("\n\n");
   const emptyPages = pages.flatMap((page, i) => (page.empty ? [i + 1] : []));
   const notice = textLayerNotice(emptyPages, pages.length);

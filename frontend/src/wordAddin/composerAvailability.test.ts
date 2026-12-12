@@ -4,7 +4,9 @@
  */
 import { describe, expect, it, vi } from "vitest";
 import {
+    hasConfiguredModelProvider,
     isModelAvailable,
+    noModelsReason,
     unavailableModelMessage,
 } from "../../../word-addin/src/taskpane/lib/modelCatalog";
 import { loadWithRetry } from "../../../word-addin/src/taskpane/lib/composerPreflight";
@@ -72,6 +74,66 @@ describe("unavailableModelMessage", () => {
         ).toBe(
             "xAI is turned off. Turn it back on in API Keys before using this model.",
         );
+    });
+});
+
+describe("hasConfiguredModelProvider", () => {
+    it("counts a workspace whose only key is a router's", () => {
+        expect(hasConfiguredModelProvider(NO_KEYS)).toBe(false);
+        expect(
+            hasConfiguredModelProvider({ ...NO_KEYS, openrouter: true }),
+        ).toBe(true);
+        expect(
+            hasConfiguredModelProvider({ ...NO_KEYS, bedrock: true }),
+        ).toBe(true);
+    });
+
+    it("does not count a switched-off key or one that serves no models", () => {
+        expect(
+            hasConfiguredModelProvider({
+                ...NO_KEYS,
+                courtlistener: true,
+                enabled: { openrouter: false },
+            }),
+        ).toBe(false);
+    });
+});
+
+describe("noModelsReason", () => {
+    it("points at the organization's admins inside an organization", () => {
+        expect(noModelsReason(NO_KEYS, {}, true)).toBe("org-api-keys");
+        expect(
+            noModelsReason(
+                {
+                    ...NO_KEYS,
+                    openrouter: true,
+                    sources: { openrouter: "org" },
+                },
+                { openrouter: [] },
+                true,
+            ),
+        ).toBe("org-router-models");
+        expect(
+            noModelsReason(
+                {
+                    ...NO_KEYS,
+                    enabled: { claude: false },
+                    sources: { claude: "org" },
+                },
+                {},
+                true,
+            ),
+        ).toBe("org-providers-disabled");
+    });
+
+    it("keeps the personal reasons in Personal", () => {
+        expect(noModelsReason(NO_KEYS, {})).toBe("api-keys");
+        expect(
+            noModelsReason(
+                { ...NO_KEYS, openrouter: true, sources: { openrouter: "user" } },
+                { openrouter: [] },
+            ),
+        ).toBe("router-models");
     });
 });
 

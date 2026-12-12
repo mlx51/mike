@@ -293,6 +293,13 @@ async function handleSkillUpdate(
       return void res.status(400).json({ detail: result.detail });
     if (result.kind === "forbidden")
       return void res.status(403).json({ detail: result.detail });
+    if (result.kind === "prompt_conflict")
+      return void res.status(409).json({
+        code: "skill_prompt_conflict",
+        detail: "This prompt changed in another editor. Copy your edits, reload the skill, then reapply them.",
+      });
+    if (result.kind === "db_error")
+      return void sendInternalError(res, result.error);
     return void res
       .status(404)
       .json({ detail: "Skill not found or not editable" });

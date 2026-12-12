@@ -21,9 +21,7 @@ import {
     FolderPlus,
 } from "lucide-react";
 import {
-    UploadBatchError,
     deleteDocument,
-    failedUploadMessage,
     getDocument,
     getProject,
     listProjectChats,
@@ -113,9 +111,9 @@ import {
 import { can, roleFromLoaded } from "@/app/lib/permissions";
 import { LIQUID_GLASS_FLAT_CLASS } from "@/app/components/ui/liquid-surface";
 import { cn } from "@/app/lib/utils";
-import type { MessageExcerpt } from "@mike/client";
+import { collectUploadOutcomes, createUploadDocumentHandler, type MessageExcerpt } from "@mike/client";
 import { readDocumentDragPayload } from "@/app/lib/docTableSelection";
-import { userFacingApiError } from "@/app/lib/userFacingError";
+import { reportFault, reportUploadFault, userFacingApiError } from "@/app/lib/userFacingError";
 import {
     moveProjectItemOptimistically,
     notifyMoveFailure,
@@ -754,6 +752,7 @@ export default function ProjectAssistantChatPage({ params }: Props) {
         // Each file reports from its own transfer, so React would apply
         // every event as a separate render of the project tree. Buffer them
         // and apply each frame's events as one removal and one merge.
+        const addCompletedDocuments = createUploadDocumentHandler(addUploadedDocuments);
         const progressEvents = createFrameBatcher<UploadProgress<Document>>(
             (batch) => {
                 const finished = new Set(
@@ -772,7 +771,7 @@ export default function ProjectAssistantChatPage({ params }: Props) {
                         ),
                     );
                 }
-                addUploadedDocuments(
+                addCompletedDocuments(
                     batch.flatMap((progress) =>
                         progress.status === "completed" && progress.result
                             ? [progress.result]
@@ -828,7 +827,7 @@ export default function ProjectAssistantChatPage({ params }: Props) {
                 addResolvedFolders(resolution.folders);
             }
 
-            const outcomes = await uploadProjectDocuments(
+            const upload = uploadProjectDocuments(
                 projectId,
                 pendingUploads.map(({ clientId, entry }) => {
                     const folderSegments = documentUploadFolderSegments(entry);
@@ -845,37 +844,22 @@ export default function ProjectAssistantChatPage({ params }: Props) {
                 }),
                 { onProgress: progressEvents.push },
             );
+            const { uploaded, failureMessage } = await collectUploadOutcomes(upload);
             progressEvents.flush();
-            const uploaded = outcomes.flatMap((outcome) =>
-                outcome.status === "completed" && outcome.result
-                    ? [outcome.result]
-                    : [],
-            );
-            addUploadedDocuments(uploaded);
+            addCompletedDocuments(uploaded);
             if (openInViewer) uploaded.forEach(handleDocClick);
-            // Per-file outcomes, not an all-or-nothing batch: the files that
-            // landed stay in the tree and the ones that did not are named.
-            // Dropping the failures silently is what made a partly-failed bulk
-            // upload look like it simply did nothing (#8).
-            if (uploaded.length < outcomes.length) {
-                setUploadWarning(
-                    combineUploadWarnings(
-                        unsupportedWarning,
-                        failedUploadMessage(outcomes),
-                    ),
-                );
+            if (failureMessage) {
+                setUploadWarning(combineUploadWarnings(unsupportedWarning, failureMessage));
             }
         } catch (err) {
-            console.error("Upload failed:", err);
+            reportUploadFault(err);
             setUploadWarning(
                 combineUploadWarnings(
                     unsupportedWarning,
-                    err instanceof UploadBatchError
-                        ? failedUploadMessage(err.outcomes)
-                        : userFacingApiError(
-                              err,
-                              "Files could not be uploaded. Please try again.",
-                          ),
+                    userFacingApiError(
+                        err,
+                        "Files could not be uploaded. Please try again.",
+                    ),
                 ),
             );
         } finally {
@@ -1104,7 +1088,7 @@ export default function ProjectAssistantChatPage({ params }: Props) {
                 folderDeleteDismissTimerRef.current = null;
             }, 650);
         } catch (error) {
-            console.error("delete folder failed", error);
+            reportFault(error, { operation: "folders.delete" });
             dispatchFolderDeleteDialog({
                 type: "failed",
                 folderId: pending.folder.id,
@@ -1172,7 +1156,7 @@ export default function ProjectAssistantChatPage({ params }: Props) {
             await deleteDocument(docId);
         } catch (err) {
             // Keep the file and its live draft intact if deletion fails.
-            console.error("Delete failed:", err);
+            reportFault(err, { operation: "documents.delete" });
             setDocumentDropError(
                 userFacingApiError(
                     err,

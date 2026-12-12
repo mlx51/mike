@@ -14,7 +14,9 @@ export type DocStore = Map<
     storage_path: string;
     file_type: string;
     filename: string;
+    folder_path?: string;
     /** Identifies source material that must be copied before it is edited. */
+    untrusted_text?: boolean;
     source_kind?: "document" | "library_template" | "skill_asset";
     /**
      * Request-scoped plain text that is already available in memory. Inline
@@ -22,6 +24,8 @@ export type DocStore = Map<
      * the model when it chooses to read them.
      */
     inline_text?: string;
+    /** Server-generated read notice, never part of the source text used to verify quotes. */
+    inline_notice?: string;
     /** Search handles pin the source revision and reauthorize every subsequent read. */
     search_source?: { revision: string; userId: string; userEmail?: string | null };
     /**
@@ -39,6 +43,8 @@ export type SkillStore = Map<
   {
     title: string;
     skill_md: string;
+    /** Only private skills belonging to this user can use their opt-out. */
+    privateToUser?: boolean;
     listed?: boolean;
     assets?: {
       asset_id: string;
@@ -47,7 +53,12 @@ export type SkillStore = Map<
       storage_path: string;
     }[];
   }
->;
+> & {
+  /** Recheck selected skills even when another tool is called first. */
+  selectedSkillId?: string;
+  /** Shared across every batch and delegated call in one answer. */
+  sharedSkillUsed?: boolean;
+};
 
 export type DocIndex = Record<
   string,
@@ -66,7 +77,7 @@ export type TabularCellStore = {
   /** key: `${colIndex}:${docId}` */
   cells: Map<
     string,
-    { summary: string; flag?: string; reasoning?: string } | null
+    { id?: string; summary: string; flag?: string; reasoning?: string } | null
   >;
 };
 
@@ -157,6 +168,7 @@ export function createDocLabelResolver(
 
 export type { AskInputOption } from "@mike/contracts";
 
+export const MAX_ASK_INPUT_ID_LENGTH = 80;
 export const MAX_ASK_INPUT_TEXT_LENGTH = 5_000;
 export const MAX_ASK_INPUT_CHOICE_LENGTH = 1_000;
 /** What the user sees for a failed tool call; the raw error stays server-side. */

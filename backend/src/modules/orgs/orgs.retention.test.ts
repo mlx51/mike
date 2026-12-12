@@ -62,6 +62,11 @@ describe("organization archive services", () => {
         expect(mocks.capture).not.toHaveBeenCalled();
     });
     const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+    function archiveRows(rows: unknown[]) {
+        return Object.assign(Promise.resolve({ data: rows, error: null }), {
+            range: (from: number, to: number) => Promise.resolve({ data: rows.slice(from, to + 1), error: null }),
+        });
+    }
     const work = (n: number, extra: Record<string, unknown> = {}) => ({
         id: id(n), kind: "chat", item_id: id(100 + n), title: `Item ${n}`,
         archived_at: "2026-10-01T00:00:00+00:00", expires_at: "2026-10-31T00:00:00+00:00",
@@ -79,14 +84,14 @@ describe("organization archive services", () => {
     });
     it("groups archived work by departure, with what a project holds and no name for a deleted account", async () => {
         const db = database();
-        db.rpc.mockResolvedValue({ data: [
+        db.rpc.mockImplementation(() => archiveRows([
             work(1, { kind: "project", documents: 14, chats: 6, tabular_reviews: 0 }),
             work(2),
             // The same person leaving again later is a departure of its own.
             work(3, { archived_at: "2026-10-05T00:00:00+00:00", expires_at: "2026-11-04T00:00:00+00:00" }),
             work(4, { former_user_id: null, former_display_name: null, former_email: null,
                 archived_at: "2026-10-09T00:00:00+00:00", expires_at: "2026-11-08T00:00:00+00:00" }),
-        ], error: null });
+        ]));
         const result = await listDepartures(db as unknown as Db, actor);
         expect(db.rpc).toHaveBeenCalledWith("list_org_departure_work", { p_org_id: "org", p_actor_id: "owner", p_limit: 2001 });
         if (!result.ok) throw new Error("expected a listing");
@@ -105,7 +110,7 @@ describe("organization archive services", () => {
     });
     it("says when there was more archived work than one listing holds", async () => {
         const db = database();
-        db.rpc.mockResolvedValue({ data: Array.from({ length: 2001 }, (_, n) => work(n)), error: null });
+        db.rpc.mockImplementation(() => archiveRows(Array.from({ length: 2001 }, (_, n) => work(n))));
         const result = await listDepartures(db as unknown as Db, actor);
         if (!result.ok) throw new Error("expected a listing");
         expect(result.data.truncated).toBe(true);
@@ -152,4 +157,13 @@ describe("organization archive services", () => {
         expect(db.rpc).toHaveBeenCalledWith("expire_org_departure_archives", { p_limit: 100 });
         expect(mocks.complete).toHaveBeenCalledWith(db, ["file.pdf"]);
     });
+});
+
+it("pages archive work past a silent PostgREST cap", async () => {
+    const rows = Array.from({ length: 1100 }, (_, i) => ({ id: String(i), kind: "chat" }));
+    const db = { rpc: () => Object.assign(Promise.resolve({ data: rows.slice(0, 1000), error: null }), {
+        range: (start: number, end: number) => Promise.resolve({ data: rows.slice(start, Math.min(start + 1000, end + 1)), error: null }),
+    }) };
+    const result = await listDepartures(db as unknown as Db, actor);
+    expect(result.ok && result.data.departures[0].items.length).toBe(1100);
 });

@@ -35,6 +35,15 @@ describe("useQuickActions", () => {
         listQuickActions.mockResolvedValue([proofread]);
     });
 
+    it("keeps a failed load distinct from an empty list and retries it", async () => {
+        listQuickActions.mockRejectedValueOnce(new Error("offline"));
+        const { result } = renderHook(() => useQuickActions());
+        await waitFor(() => expect(result.current.loadFailed).toBe(true));
+        act(() => result.current.retry());
+        await waitFor(() => expect(result.current.quickActions).toEqual([proofread]));
+        expect(result.current.loadFailed).toBe(false);
+    });
+
     it("waits to load until it is enabled, then loads once", async () => {
         const { result, rerender } = renderHook(
             ({ enabled }) => useQuickActions(enabled),

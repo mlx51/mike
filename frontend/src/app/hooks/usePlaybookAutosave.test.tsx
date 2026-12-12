@@ -12,9 +12,9 @@ vi.mock("@/app/lib/userFacingError", () => ({ notifyError: vi.fn() }));
 const change = (name: string) => ({
   id: "book",
   content: { name } as PlaybookContent,
-  access: { visibility: "private" as const },
+  access: { visibility: "private" as const, expectedUpdatedAt: "base" },
 });
-const saved = (name: string) => ({ id: "book", name }) as Playbook;
+const saved = (name: string) => ({ id: "book", name, updatedAt: name }) as Playbook;
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((r) => {
@@ -136,11 +136,47 @@ describe("playbook autosave", () => {
     expect(updatePlaybook).toHaveBeenLastCalledWith(
       "book",
       { name: "Newest" },
-      change("").access,
+      { ...change("").access, expectedUpdatedAt: "First" },
     );
     expect(onSaved).toHaveBeenCalledExactlyOnceWith(saved("Newest"));
     expect(result.current.status).toBe("saved");
   });
+  it("carries its own saved version through overlapping edits", async () => {
+    const first = deferred<Playbook>();
+    const second = deferred<Playbook>();
+    vi.mocked(updatePlaybook)
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+      .mockResolvedValueOnce(saved("Third"));
+    const { result } = renderHook(() => usePlaybookAutosave(vi.fn()));
+    act(() => result.current.schedule(change("First")));
+    await act(async () => { await vi.advanceTimersByTimeAsync(800); });
+    act(() => result.current.schedule(change("Second")));
+    await act(async () => { first.resolve(saved("First")); });
+    act(() => result.current.schedule(change("Third")));
+    await act(async () => {
+      second.resolve(saved("Second"));
+      await result.current.flush();
+    });
+    expect(updatePlaybook).toHaveBeenLastCalledWith(
+      "book", { name: "Third" }, { ...change("").access, expectedUpdatedAt: "Second" },
+    );
+  });
+
+  it("keeps the unsaved draft without offering to retry a conflict", async () => {
+    const conflict = Object.assign(new Error("Changed elsewhere"), { status: 409 });
+    vi.mocked(updatePlaybook).mockRejectedValueOnce(conflict);
+    const { result } = renderHook(() => usePlaybookAutosave(vi.fn()));
+    act(() => result.current.schedule(change("Stale")));
+    await act(async () => { expect(await result.current.flush()).toBe(false); });
+    expect(result.current.status).toBe("error");
+    expect(vi.mocked(notifyError).mock.calls[0][1]?.onRetry).toBeUndefined();
+    const unload = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(unload);
+    expect(unload.defaultPrevented).toBe(true);
+    act(() => result.current.cancel("book"));
+  });
+
   it("keeps failed changes and retries the current content", async () => {
     vi.mocked(updatePlaybook)
       .mockRejectedValueOnce(new Error("offline"))

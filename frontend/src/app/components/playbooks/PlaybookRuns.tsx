@@ -145,7 +145,7 @@ export function PlaybookRuns({
   const [runs, setRuns] = useState<PlaybookRun[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(
-    latestRun?.id ?? initialRunId,
+    initialRunId ?? latestRun?.id ?? null,
   );
   // A run finished while this tab is open becomes the selection.
   const [seenLatestId, setSeenLatestId] = useState(latestRun?.id ?? null);
@@ -163,7 +163,7 @@ export function PlaybookRuns({
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let current = true;
-    listPlaybookRuns(playbookId).then(
+    listPlaybookRuns(playbookId, initialRunId).then(
       (items) => {
         if (!current) return;
         setRuns(items);
@@ -184,7 +184,7 @@ export function PlaybookRuns({
     return () => {
       current = false;
     };
-  }, [playbookId, attempt, latestRun?.id]);
+  }, [playbookId, attempt, latestRun?.id, initialRunId]);
 
   const all =
     runs === null
@@ -192,8 +192,9 @@ export function PlaybookRuns({
       : latestRun && !runs.some((run) => run.id === latestRun.id)
         ? [latestRun, ...runs]
         : runs;
-  const selected =
-    all?.find((run) => run.id === selectedId) ?? all?.[0] ?? null;
+  const selected = selectedId
+    ? all?.find((run) => run.id === selectedId) ?? null
+    : all?.[0] ?? null;
 
   // Reviews run on the server: reload the list while any is running, and
   // tell other lists, such as History, when one has finished.
@@ -411,8 +412,10 @@ export function PlaybookRuns({
             className={`flex min-h-0 flex-1 items-center justify-center ${PLAYBOOK_PANE_EMPTY_CLASS}`}
           >
             <EmptyState
-              title="No runs yet"
-              description="Run this playbook on a contract to see your findings here."
+              title={selectedId ? "Run unavailable" : "No runs yet"}
+              description={selectedId
+                ? "This run could not be opened. Choose a different run from the list."
+                : "Run this playbook on a contract to see your findings here."}
               action={
                 canRun && (
                   <PillButtonUI tone="black" onClick={onNewRun}>

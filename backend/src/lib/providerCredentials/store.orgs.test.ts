@@ -1,5 +1,8 @@
+import { vi } from "vitest";
+import * as sentry from "../observability/sentry";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+    checkStoredKeyConfiguration,
     getApiKeyStatusFor,
     getEffectiveApiKeyStatus,
     getEffectiveApiKeys,
@@ -44,6 +47,8 @@ function memoryDb(seed: { members?: Row[]; organizations?: Row[] } = {}) {
             return { data: found, error: null };
         };
         const builder = {
+            limit: () => builder,
+            abortSignal: () => builder,
             is: () => builder,
             eq(column: string, value: unknown) {
                 filters.push([column, value]);
@@ -125,6 +130,31 @@ afterEach(() => {
 });
 
 describe("an organization's keys are stored apart from a person's", () => {
+    it("reports a missing encryption secret once across boot, reads and writes", async () => {
+        const { db, tables } = firm();
+        delete process.env.USER_API_KEYS_ENCRYPTION_SECRET;
+        const report = vi.spyOn(sentry, "reportError");
+        try {
+            await checkStoredKeyConfiguration(db);
+            expect(report).not.toHaveBeenCalled();
+            tables.org_api_keys.push({ org_id: ORG, provider: "openai" });
+            await checkStoredKeyConfiguration(db);
+            expect(report).toHaveBeenCalledTimes(1);
+            tables.user_api_keys.push({ user_id: USER, provider: "openai", enabled: true });
+            await getUserApiKeys(USER, db);
+            await getUserApiKeys(USER, db);
+            await expect(saveApiKeyFor(userKeyOwner(USER), "openai", "new-key", db))
+                .rejects.toMatchObject({ kind: "configuration.encryption_secret_missing" });
+            expect(report).toHaveBeenCalledTimes(1);
+            expect(report).toHaveBeenCalledWith(
+                expect.objectContaining({ kind: "configuration.encryption_secret_missing" }),
+                expect.objectContaining({ level: "warning" }),
+            );
+        } finally {
+            report.mockRestore();
+        }
+    });
+
     it("writes to the organization's table, with who saved it", async () => {
         const { db, tables } = firm();
         await saveApiKeyFor(orgKeyOwner(ORG), "openai", "org-key", db, {}, USER);

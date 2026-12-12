@@ -201,6 +201,77 @@ describe("backend architecture", () => {
     expect(stale, "lower the baseline so the ratchet keeps its teeth").toEqual([]);
   });
 
+  it("uses logError instead of adding bare console.error calls (ratchet)", () => {
+    // Count every call, including those next to an explicit report. Having
+    // one report in a file must not excuse unrelated plain-object logs.
+    // Lower these counts when removing calls, as in rule 4 above.
+    const counts: Record<string, number> = {};
+    for (const file of PRODUCTION_FILES) {
+      const source = read(file).replace(/^\s*\/\/.*$/gm, "");
+      const n = source.match(/\bconsole\.error\s*\(/g)?.length;
+      if (n) counts[file] = n;
+    }
+    expect(counts).toEqual({
+      "app.ts": 1,
+      "application/accounts/deleteAccount.ts": 1,
+      "index.ts": 2,
+      "jobs/backfillDocumentText.ts": 1,
+      "jobs/syncSkills.ts": 1,
+      "lib/audit.ts": 2,
+      "lib/dbq/enqueue.ts": 3,
+      "lib/dbq/lifecycleGuard.ts": 1,
+      "lib/dbq/runner.ts": 10,
+      "lib/httpError.ts": 1,
+      "lib/integrations/googleAvailability.ts": 1,
+      "lib/integrations/googleDrive.ts": 1,
+      "lib/integrations/googleWorkspace.ts": 1,
+      "lib/llm/providerFailureReport.ts": 1,
+      "lib/llm/rawStreamLog.ts": 3,
+      "lib/llm/toolCallParsing.ts": 1,
+      "lib/log.ts": 2,
+      "lib/mcp/client.ts": 2,
+      "lib/mcp/servers.ts": 3,
+      "lib/processLifecycle.ts": 1,
+      "lib/projectAccess.ts": 2,
+      "lib/queue/connection.ts": 1,
+      "lib/queue/conversionQueue.ts": 1,
+      "middleware/asyncRoute.ts": 1,
+      "middleware/auth.ts": 2,
+      "modules/auth/auth.routes.ts": 1,
+      "modules/chat/chat.prepare.ts": 1,
+      "modules/chat/chat.routes.ts": 1,
+      "modules/chat/chat.title.ts": 1,
+      "modules/chat/engine/contextBuilders.ts": 5,
+      "modules/chat/engine/routeStreaming.ts": 1,
+      "modules/chat/engine/tools/connectorApprovals.ts": 1,
+      "modules/chat/engine/tools/toolDispatcher.ts": 3,
+      "modules/documents/documents.conversion.ts": 1,
+      "modules/documents/documents.indexing.ts": 1,
+      "modules/documents/documents.maintenance.ts": 3,
+      "modules/documents/documents.versions.ts": 1,
+      "modules/project-chat/projectChat.routes.ts": 1,
+      "modules/projects/projects.crud.ts": 1,
+      "modules/projects/projects.documents.ts": 1,
+      "modules/projects/projects.folders.ts": 1,
+      "modules/skills/skillAddons.routes.ts": 1,
+      "modules/tabular/tabular.extraction.ts": 3,
+      "modules/tabular/tabular.maintenance.ts": 4,
+      "modules/tabular/tabular.routes.ts": 6,
+      "modules/uploads/uploads.processing.ts": 3,
+      "modules/uploads/uploads.sessions.ts": 1,
+      "modules/user/user.mcp.ts": 1,
+      "modules/user/user.settings.ts": 1,
+      "modules/word-chat/wordChat.routes.ts": 1,
+      "modules/word-chat/wordChat.service.ts": 1,
+      "worker.ts": 2,
+      "workerRuntime.ts": 2,
+      "workerThread.ts": 1,
+      "workers/appJobsWorker.ts": 2,
+      "workers/conversion.transport.ts": 5,
+      "workers/extraction.transport.ts": 4,
+    });
+  });
+
   it("rule 5: facades re-export by name, never `export *`", () => {
     const offenders = MODULES.map((d) => `${facadeOf(d)}.ts`).filter((f) =>
       /^\s*export\s+\*\s+from/m.test(read(f)),
@@ -224,7 +295,7 @@ describe("backend architecture", () => {
 
   it("document version mutations belong to the documents module", () => {
     const directWrite = /\.from\(\s*["']document_versions["']\s*\)\s*\.(insert|upsert|update|delete)\s*\(/;
-    const lifecycleRpc = /\.rpc\(\s*["'](?:create_document_versions?|activate_document_version|delete_document_version)["']/;
+    const lifecycleRpc = /\.rpc\(\s*["'](?:create_document_versions?|activate_document_version|publish_document_edits|delete_document_version)["']/;
     const offenders = PRODUCTION_FILES.filter((file) =>
       !file.startsWith("modules/documents/") &&
       (directWrite.test(read(file)) || lifecycleRpc.test(read(file))),

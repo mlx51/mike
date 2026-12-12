@@ -205,6 +205,17 @@ describe("createCitation", () => {
         });
     });
 
+    it("uses the stored document type when a rename hides the extension", () => {
+        const [parsed] = parseEntries('[{"ref": 1, "doc_id": "doc-1", "quote": "q"}]');
+        const store: DocStore = new Map([["doc-1", {
+            storage_path: "contract.docx", file_type: "docx", filename: "SPA v2.1",
+        }]]);
+        const index = { "doc-1": { ...docIndex["doc-1"], filename: "SPA v2.1" } };
+        expect(createCitation(parsed, index, undefined, store)).toMatchObject({
+            document: { title: "SPA v2.1", type: "docx" },
+        });
+    });
+
     it("uses request-scoped document metadata for inline citations", () => {
         const [parsed] = parseEntries(
             '[{"ref": 1, "doc_id": "active-word-document", "quote": "q"}]',

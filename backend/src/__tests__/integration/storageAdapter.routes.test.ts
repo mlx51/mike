@@ -37,6 +37,7 @@ vi.mock("@aws-sdk/client-s3", async (importOriginal) => {
   };
 });
 
+const DOC = "11111111-1111-4111-8111-111111111111";
 const database = {
   from: vi.fn(() => {
     const query: Record<string, unknown> = {};
@@ -45,7 +46,7 @@ const database = {
     }
     query.single = vi.fn(async () => ({
       data: {
-        id: "document-1",
+        id: DOC,
         user_id: "user-1",
         project_id: null,
         org_id: null,
@@ -171,7 +172,7 @@ describe("documents file route on a registered StorageAdapter", () => {
     expect(storageEnabled).toBe(true);
 
     const response = await request(app)
-      .get("/single-documents/document-1/file")
+      .get(`/single-documents/${DOC}/file`)
       .buffer(true)
       .parse((res, done) => {
         const chunks: Buffer[] = [];
@@ -191,7 +192,7 @@ describe("documents file route on a registered StorageAdapter", () => {
   it("answers 404 when the adapter reports the object missing", async () => {
     objects.clear();
 
-    const response = await request(app).get("/single-documents/document-1/file");
+    const response = await request(app).get(`/single-documents/${DOC}/file`);
 
     expect(response.status).toBe(404);
     expect(adapter.headFile).toHaveBeenCalledWith(SOURCE_KEY);
@@ -202,7 +203,7 @@ describe("documents file route on a registered StorageAdapter", () => {
   it("does not touch the adapter when the caller cannot access the document", async () => {
     mocks.ensureDocAccess.mockResolvedValue({ ok: false });
 
-    const response = await request(app).get("/single-documents/document-1/file");
+    const response = await request(app).get(`/single-documents/${DOC}/file`);
 
     expect(response.status).toBe(404);
     expect(adapter.headFile).not.toHaveBeenCalled();

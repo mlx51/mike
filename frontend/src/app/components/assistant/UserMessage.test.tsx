@@ -1,3 +1,4 @@
+import { serializeExcerpts } from "@mike/client";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
@@ -54,7 +55,10 @@ describe("UserMessage", () => {
         render(
             <UserMessage
                 content={
-                    "> Notice is 30 days.\nNote: Is that standard?\n\n> Clause 4\n\nExplain."
+                    serializeExcerpts([
+                        { text: "Notice is 30 days.", note: "Is that standard?" },
+                        { text: "Clause 4" },
+                    ], "Explain.")
                 }
             />,
         );
@@ -80,7 +84,7 @@ describe("UserMessage", () => {
 
     it("shows only the pill for an annotated excerpt sent on its own", () => {
         const { container } = render(
-            <UserMessage content={"> Clause 4\nNote: Why?"} />,
+            <UserMessage content={serializeExcerpts([{ text: "Clause 4", note: "Why?" }], "")} />,
         );
 
         expect(screen.getByText("Annotated Excerpt")).toBeInTheDocument();

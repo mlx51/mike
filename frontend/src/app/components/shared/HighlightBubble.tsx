@@ -8,7 +8,9 @@ import {
     dockHighlightBubble,
     highlightRects,
     highlightViewport,
+    pdfTextLineTracker,
     placeHighlightBubble,
+    visibleRects,
 } from "./highlightBubblePlacement";
 
 /** How long a highlight may take to be painted before the bubble docks. */
@@ -64,6 +66,7 @@ export function HighlightBubble({
         const started = performance.now();
         let seen = false;
         let frame = 0;
+        const textLines = pdfTextLineTracker();
         // Pages paint late, and zoom and virtualization move or replace the
         // marks without any event to listen for, so follow them by frame.
         const follow = () => {
@@ -80,7 +83,16 @@ export function HighlightBubble({
                 (!hasMark || performance.now() - started > DOCK_DELAY_MS);
             const place = dock
                 ? dockHighlightBubble(viewport, size)
-                : placeHighlightBubble(rects, viewport, size);
+                : placeHighlightBubble(
+                      rects,
+                      viewport,
+                      size,
+                      // The page's other lines, measured only while the
+                      // highlight is in view and when its page changes.
+                      visibleRects(rects, viewport).length
+                          ? textLines(host, rects[0])
+                          : [],
+                  );
             setStyle(bubble, "visibility", place ? "visible" : "hidden");
             if (!place) return;
             const origin = host.getBoundingClientRect();

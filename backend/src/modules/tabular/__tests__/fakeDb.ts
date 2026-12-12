@@ -116,6 +116,11 @@ export function makeFakeDb(spec: FakeDbSpec = {}): FakeDb {
 
     const rpc = (fn: string, args: Record<string, unknown>) => {
         rpcCalls.push({ fn, args });
+        if (fn === "save_tabular_selection" && !spec.rpc) {
+            calls.push({ table: "tabular_reviews", op: args.p_review_id ? "update" : "insert",
+                payload: args.p_patch, filters: { id: args.p_review_id } });
+            return Promise.resolve(resultFor("tabular_reviews"));
+        }
         return Promise.resolve(spec.rpc ? spec.rpc(fn, args) : EMPTY);
     };
 

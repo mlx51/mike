@@ -193,6 +193,17 @@ describe("playbook runs", () => {
     expect(within(results).queryByRole("group", { name: "Findings to show" })).toBeNull();
   });
 
+  it("opens the requested History run even with a recent run in memory", async () => {
+    const latest = run({ id: "new" });
+    const older = run({ id: "old", summary: "Older findings." });
+    api.listPlaybookRuns.mockResolvedValue([latest, older]);
+    render(
+      <PlaybookRuns playbookId="pb" latestRun={latest} initialRunId={older.id} {...resultsProps()} />,
+    );
+    const results = screen.getByRole("region", { name: "Run results" });
+    await waitFor(() => expect(results).toHaveTextContent("Older findings."));
+  });
+
   it("follows a run asked for after it opened", async () => {
     api.listPlaybookRuns.mockResolvedValue([
       run({ id: "new", documentName: "New.docx" }),
@@ -384,7 +395,7 @@ describe("playbook runs", () => {
     expect(latest).toHaveAttribute("aria-pressed", "true");
     // One line per run: the document alone, without the outcome.
     expect(latest).toHaveTextContent(/^Supply agreement\.docx$/);
-    expect(api.listPlaybookRuns).toHaveBeenCalledWith("pb");
+    expect(api.listPlaybookRuns).toHaveBeenCalledWith("pb", null);
     const results = screen.getByRole("region", { name: "Run results" });
     // The heading names the pane; the selected row names the document.
     expect(
@@ -534,4 +545,13 @@ describe("playbook runs", () => {
     ).toBeVisible();
     expect(screen.getByText("The model timed out.")).toBeVisible();
   });
+});
+
+it("never opens a newer run in place of a selection missing from the list", async () => {
+  api.listPlaybookRuns.mockResolvedValue([run()]);
+  render(<PlaybookRuns playbookId="pb" latestRun={null} initialRunId="older" {...resultsProps()} />);
+  await screen.findByRole("button", { name: /Supply agreement.docx/ });
+  expect(screen.queryByText("One uncapped indemnity.")).toBeNull();
+  expect(screen.getByText("Run unavailable")).toBeVisible();
+  expect(api.listPlaybookRuns).toHaveBeenCalledWith("pb", "older");
 });

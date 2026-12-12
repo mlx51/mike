@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
     ROUTER_SLUGS,
     bedrockCatalogModel,
+    hasConfiguredModelProvider,
     isAllowedModelId,
     isRouterModelSelected,
     vertexCatalogModel,
@@ -134,6 +135,27 @@ describe("cloud platform options", () => {
             group: "OpenAI",
             source: "Azure",
         });
+    });
+});
+
+describe("hasConfiguredModelProvider", () => {
+    const on = { configured: true, enabled: true } as const;
+
+    it("counts every provider that serves chat models, routers included", () => {
+        for (const provider of ["claude", "gemini", "openai", "mistral", ...ROUTER_SLUGS]) {
+            expect(hasConfiguredModelProvider({ [provider]: on })).toBe(true);
+        }
+    });
+
+    it("does not count a key that is missing, switched off, or serves no models", () => {
+        expect(hasConfiguredModelProvider({})).toBe(false);
+        expect(
+            hasConfiguredModelProvider({
+                openrouter: { configured: true, enabled: false },
+                claude: { configured: false },
+                courtlistener: on,
+            }),
+        ).toBe(false);
     });
 });
 

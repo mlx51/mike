@@ -12,6 +12,7 @@
 // its ordering is delicate. Only the NON-streaming logic and the pre-stream
 // DB preparation live here. `prepareChatStream` returns the prepared data the
 // route needs to run the stream; it does not stream.
+import { AppError } from "../../lib/appError";
 import { type Db } from "../../lib/supabase";
 import { checkProjectAccess, ensureChatAccess } from "../../lib/access";
 import { can, type ProjectRole } from "../../lib/permissions";
@@ -87,7 +88,8 @@ export async function getAccessibleChat(
         .select("*")
         .eq("id", args.chatId)
         .maybeSingle();
-    if (error || !chat) return { ok: false };
+    if (error) throw new AppError("db.query_failed", "Chat lookup failed", { cause: error });
+    if (!chat) return { ok: false };
 
     const row = chat as AccessibleChat;
     const access = await ensureChatAccess(row, args.userId, args.userEmail, db);

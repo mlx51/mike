@@ -5,6 +5,7 @@ import { AuthApiError } from "@/app/lib/authApi";
 
 const {
     challengeMfa,
+    updateMfaOnLogin,
     enrollMfa,
     getMfaAssurance,
     listMfaFactors,
@@ -12,6 +13,7 @@ const {
     verifyMfa,
 } = vi.hoisted(() => ({
     challengeMfa: vi.fn(),
+    updateMfaOnLogin: vi.fn(),
     enrollMfa: vi.fn(),
     getMfaAssurance: vi.fn(),
     listMfaFactors: vi.fn(),
@@ -33,8 +35,8 @@ vi.mock("@/app/lib/authApi", async (importOriginal) => ({
 
 vi.mock("@/app/contexts/UserProfileContext", () => ({
     useUserProfile: () => ({
-        profile: { mfaOnLogin: false },
-        updateMfaOnLogin: vi.fn(async () => true),
+        profile: { mfaOnLogin: true },
+        updateMfaOnLogin,
     }),
 }));
 
@@ -52,6 +54,7 @@ vi.mock("@/app/components/settings/PasswordSettingsSection", () => ({
 describe("SecurityPage", () => {
     beforeEach(() => {
         challengeMfa.mockReset();
+        updateMfaOnLogin.mockReset().mockResolvedValue(true);
         enrollMfa.mockReset();
         getMfaAssurance.mockReset();
         listMfaFactors.mockReset();
@@ -62,6 +65,28 @@ describe("SecurityPage", () => {
             currentLevel: "aal1",
             nextLevel: "aal1",
         });
+    });
+
+    it("keeps login verification enabled when another authenticator remains", async () => {
+        const user = (await import("@testing-library/user-event")).default.setup();
+        const first = { id: "first", friendly_name: "Phone", factor_type: "totp" };
+        const second = { id: "second", friendly_name: "Tablet", factor_type: "totp" };
+        listMfaFactors.mockResolvedValueOnce({ totp: [first, second] }).mockResolvedValue({ totp: [first] });
+        render(<SecurityPage />);
+        await user.click(await screen.findByRole("button", { name: "Remove authenticator app (Tablet)" }));
+        await waitFor(() => expect(listMfaFactors).toHaveBeenCalledTimes(2));
+        expect(unenrollMfa).toHaveBeenCalledWith("second");
+        expect(await screen.findByText("Authenticator app removed.")).toBeInTheDocument();
+        expect(updateMfaOnLogin).not.toHaveBeenCalled();
+    });
+
+    it("turns off login verification only after confirming removal of the last factor", async () => {
+        const user = (await import("@testing-library/user-event")).default.setup();
+        listMfaFactors.mockResolvedValueOnce({ totp: [{ id: "only", factor_type: "totp" }] });
+        render(<SecurityPage />);
+        await user.click(await screen.findByRole("button", { name: "Remove authenticator app" }));
+        await waitFor(() => expect(updateMfaOnLogin).toHaveBeenCalledWith(false));
+        expect(await screen.findByText("MFA disabled.")).toBeInTheDocument();
     });
 
     it("says the connection failed when the settings can't be loaded", async () => {

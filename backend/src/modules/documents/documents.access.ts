@@ -5,8 +5,8 @@ import {
     attachActiveVersionPaths,
     attachLatestVersionNumbers,
 } from "../../lib/documentVersions";
-import { creatorScopedAllowed, ensureDocAccess } from "../../lib/access";
-import { can, type ProjectRole } from "../../lib/permissions";
+import { canManageDocument, ensureDocAccess } from "../../lib/access";
+import type { ProjectRole } from "../../lib/permissions";
 import { deleteDocumentAndVersionFiles, type Db } from "./documents.shared";
 
 type DocRow = {
@@ -63,25 +63,6 @@ export async function ensureDocumentAccess(
         isCreator: access.isCreator,
         projectRole: access.projectRole,
     };
-}
-
-/**
- * May the caller replace or delete this document (or one of its versions)?
- *
- * Two conditions, both required. The operation is authorship-scoped
- * (creatorScopedAllowed: the creator, or the container's Owners once the
- * creator's account is gone; skill documents are managed at the skill
- * share's edit tier instead). AND the caller must still hold content.edit
- * where the document lives now: being the author is provenance, not standing,
- * so a creator whose project role was reduced to Viewer has lost the right to
- * destroy content in that project like every other Viewer.
- */
-export function canManageDocument(
-    access: { isCreator: boolean; projectRole: ProjectRole },
-    doc: { user_id: string | null; skill_id?: string | null },
-): boolean {
-    if (!can(access.projectRole, "content.edit")) return false;
-    return creatorScopedAllowed(access, doc.user_id) || !!doc.skill_id;
 }
 
 /**

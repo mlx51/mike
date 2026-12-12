@@ -1,9 +1,12 @@
+import { isDeepStrictEqual } from "node:util";
+import { readableReviewChatSources } from "../../lib/tabularChatAccess";
 // Chat support for the tabular module: the review-chat records themselves
 // (list, delete, patch, messages), the prepare/persist halves of the streaming
 // chat endpoint, and building the system + history messages the agentic
 // review chat streams over. Its citations are recorded with cite_sources.
 // The streaming loop itself stays in tabular.routes.ts.
 
+import { headOf } from "../../lib/sandbox/storableText";
 import {
     generateSpotlightNonce,
     spotlightFilename,
@@ -15,7 +18,7 @@ import {
     type MessageTimeContext,
     type TabularCellStore,
 } from "../chat/chat.service";
-import { selectInBatches, selectAllByKey } from "../../lib/batchedQuery";
+import { queryFailureCause, selectAllByKey, selectAllPages, selectInBatches, sortRows } from "../../lib/batchedQuery";
 import { chunkArray } from "../../lib/arrays";
 import { MESSAGE_TIME_PROMPT, resolveRequestTimeZone } from "../../lib/userTime";
 import { type ReasoningLevel, type UserApiKeys } from "../../lib/llm";
@@ -36,6 +39,7 @@ import {
     failure,
     internalFailure,
     type ServiceFailure,
+    type ServiceResult,
 } from "../../lib/serviceResult";
 import {
     getUserModelSettings,
@@ -142,68 +146,109 @@ export type ReviewChatSummary = {
     user_id: string;
 };
 
+async function checkReviewChatVisibility(
+    db: Db,
+    reviewId: string,
+    userId: string,
+    userEmail: string | null | undefined,
+) {
+    const { data: review, error } = await db
+        .from("tabular_reviews")
+        .select("id, user_id, project_id, org_id, document_ids")
+        .eq("id", reviewId)
+        .maybeSingle();
+    if (error) return internalFailure(error);
+    if (!review) return failure("not_found", "Review not found");
+    const access = await ensureReviewAccess(review, userId, userEmail, db);
+    if (!access.ok) return failure("not_found", "Review not found");
+    return { ok: true as const, review };
+}
+
 export async function listTabularReviewChats(
     db: Db,
     args: { reviewId: string; userId: string; userEmail: string | undefined },
-): Promise<TabularResult<ReviewChatSummary[]>> {
+): Promise<TabularResult<ReviewChatSummary[]> & { orgId?: string | null }> {
     const { reviewId, userId, userEmail } = args;
+    const gate = await checkReviewChatVisibility(db, reviewId, userId, userEmail);
+    if (!gate.ok) return gate;
 
-    // Verify access (creator, direct grant, project access, or org).
-    const { data: review, error } = await db
-        .from("tabular_reviews")
-        .select("id, user_id, project_id, org_id")
-        .eq("id", reviewId)
-        .single();
-    if (error || !review) return failure("not_found", "Review not found");
-    const access = await ensureReviewAccess(review, userId, userEmail, db);
-    if (!access.ok) return failure("not_found", "Review not found");
-
-    // Show every member's chats for the review (collaborative), not just
-    // the requester's. Per-chat access is gated above by review access.
-    const { data: chats } = await db
-        .from("tabular_review_chats")
-        .select(
-            "id, title, model, reasoning_level, created_at, updated_at, user_id",
-        )
-        .eq("review_id", reviewId)
-        .order("updated_at", { ascending: false });
-
-    return { ok: true, data: (chats ?? []) as ReviewChatSummary[] };
+    const { review } = gate;
+    try {
+        const summaries = await selectAllByKey<ReviewChatSummary>("review chats", () =>
+            db.from("tabular_review_chats")
+                .select("id, title, model, reasoning_level, created_at, updated_at, user_id")
+                .eq("review_id", reviewId),
+        );
+        const readable = await readableReviewChatSources(
+            db, [review], summaries.map(chat => ({ ...chat, review_id: reviewId })), userId, userEmail,
+        );
+        const visible = summaries.filter(chat => readable.has(chat.id));
+        return { ok: true, data: sortRows(visible, "updated_at").reverse(), orgId: review.org_id ?? null };
+    } catch (error) {
+        return internalFailure(queryFailureCause(error));
+    }
 }
 
-/**
- * Review-chat READS share one preamble: the caller must be able to see the
- * review named in the URL, and the chat must actually belong to it. Reading
- * is collaborative — every member of the review sees every thread in it — so
- * there is no creator check here, unlike the write gate below.
- *
- * Exported because the turn-stream endpoint attaches to a live answer, which
- * is the same act as reading the transcript it will be stored in.
- */
-export async function ensureReviewChatReadAccess(
+async function checkChatSources(
+    db: Db,
+    review: Record<string, unknown>,
+    chat: Record<string, unknown>,
+    userId: string,
+    userEmail: string | null | undefined,
+): Promise<ServiceResult<Set<string>>> {
+    try {
+        const readable = await readableReviewChatSources(db, [review], [chat], userId, userEmail);
+        const ids = readable.get(chat.id as string);
+        return ids ? { ok: true, data: ids } : failure("not_found", "Chat not found");
+    } catch (error) {
+        return internalFailure(error);
+    }
+}
+
+/** The transcript and a live or replayed answer share the same source gate. */
+export async function readReviewChat(
     db: Db,
     reviewId: string,
     chatId: string,
     userId: string,
     userEmail: string | null | undefined,
-): Promise<{ ok: true } | ServiceFailure> {
-    const { data: review } = await db
-        .from("tabular_reviews")
-        .select("id, user_id, project_id, org_id")
-        .eq("id", reviewId)
-        .single();
-    if (!review) return failure("not_found", "Review not found");
-    const access = await ensureReviewAccess(review, userId, userEmail, db);
-    if (!access.ok) return failure("not_found", "Review not found");
+    mode: "stream" | "messages",
+): Promise<{ ok: true; data: Record<string, unknown>[]; orgId: string | null } | ServiceFailure> {
+    const gate = await checkReviewChatVisibility(db, reviewId, userId, userEmail);
+    if (!gate.ok) return gate;
+    const { review } = gate;
+    const orgId = review.org_id ?? null;
 
     const { data: chat, error: chatError } = await db
         .from("tabular_review_chats")
-        .select("id, review_id")
+        .select("id, review_id, user_id")
         .eq("id", chatId)
-        .single();
-    if (chatError || !chat || chat.review_id !== reviewId)
+        .maybeSingle();
+    if (chatError) return internalFailure(chatError);
+    if (!chat || chat.review_id !== reviewId)
         return failure("not_found", "Chat not found");
-    return { ok: true };
+
+    // Check sources after loading all messages, including any turns appended
+    // during a paged read. A streaming reservation is not a visible answer.
+    try {
+        const messages = mode === "messages"
+            ? await selectAllPages<Record<string, unknown>>(
+                "review chat messages",
+                (_, limit, offset) => db.from("tabular_review_chat_messages")
+                    .select("id, role, content, annotations, created_at, status, author_user_id")
+                    .eq("chat_id", chatId)
+                    .order("created_at", { ascending: true })
+                    .order("id", { ascending: true })
+                    .range(offset, offset + limit - 1),
+            )
+            : [];
+        const checked = await checkChatSources(db, review, chat, userId, userEmail);
+        if (!checked.ok) return checked;
+        const visible = messages.filter(m => m.status !== "streaming");
+        return { ok: true, orgId, data: visible.map(({ author_user_id, ...message }) => message) };
+    } catch (error) {
+        return internalFailure(queryFailureCause(error));
+    }
 }
 
 // Review-chat writes share one preamble: the caller must be able to access
@@ -216,10 +261,11 @@ export async function ensureReviewChatWriteAccess(
     chatId: string,
     userId: string,
     userEmail: string | null | undefined,
+    readsExistingTitle = false,
 ): Promise<{ ok: true; orgId: string | null } | ServiceFailure> {
     const { data: review } = await db
         .from("tabular_reviews")
-        .select("id, user_id, project_id, org_id")
+        .select("id, user_id, project_id, org_id, document_ids")
         .eq("id", reviewId)
         .single();
     if (!review) return failure("not_found", "Review not found");
@@ -260,6 +306,12 @@ export async function ensureReviewChatWriteAccess(
         )
     )
         return failure("forbidden", "Only the chat's creator can modify it");
+    // Changing settings echoes the existing title. Renaming, deleting and
+    // stopping disclose no old content, so admins can still manage orphans.
+    if (readsExistingTitle) {
+        const checked = await checkChatSources(db, review, chat, userId, userEmail);
+        if (!checked.ok) return checked;
+    }
     // The review's organization rides along: a model change is judged
     // against the keys the review runs on.
     return {
@@ -345,6 +397,7 @@ export async function updateTabularReviewChat(
         chatId,
         userId,
         userEmail,
+        !hasTitle,
     );
     if (!gate.ok) return gate;
     // Scoped by chat + review only — mirrors the delete above.
@@ -380,7 +433,7 @@ export async function updateTabularReviewChat(
     const selectedReasoningLevel =
         hasReasoning && parsedReasoning.ok ? parsedReasoning.value : undefined;
     const update = {
-        ...(hasTitle ? { title: title.slice(0, 200) } : {}),
+        ...(hasTitle ? { title: headOf(title, 200) } : {}),
         ...(selectedModel ? { model: selectedModel } : {}),
         ...(selectedReasoningLevel
             ? { reasoning_level: selectedReasoningLevel }
@@ -426,22 +479,7 @@ export async function listTabularReviewChatMessages(
 ): Promise<TabularResult<Record<string, unknown>[]>> {
     const { reviewId, chatId, userId, userEmail } = args;
 
-    const gate = await ensureReviewChatReadAccess(
-        db,
-        reviewId,
-        chatId,
-        userId,
-        userEmail,
-    );
-    if (!gate.ok) return gate;
-
-    const { data: messages } = await db
-        .from("tabular_review_chat_messages")
-        .select("id, role, content, annotations, created_at")
-        .eq("chat_id", chatId)
-        .order("created_at", { ascending: true });
-
-    return { ok: true, data: (messages ?? []) as Record<string, unknown>[] };
+    return readReviewChat(db, reviewId, chatId, userId, userEmail, "messages");
 }
 
 // ---------------------------------------------------------------------------
@@ -591,7 +629,22 @@ export async function prepareTabularChat(
         })),
         cells: new Map(),
     };
-    const cellSources = new Map<string, (typeof rows)[number]>();
+    // Every row label enters the prompt, including rows the final answer
+    // never cites. A later fetch cannot silently expand this turn's scope.
+    const sourceIds = new Set(rows.flatMap(row => row.source_document_ids ?? []));
+    const originalRows = new Map(rows.map(row => [row.id, row]));
+    const assertReadable = async (ids: string[]) => {
+        const latest = await loadReviewRows(db, reviewId, ids);
+        const readable = await filterReadableReviewRows(db, latest, [], userId, userEmail);
+        const byId = new Map(readable.rows.map(row => [row.id, row]));
+        for (const id of ids) {
+            const before = originalRows.get(id);
+            const current = byId.get(id);
+            if (!before || !current || !isDeepStrictEqual(
+                before.source_document_ids, current.source_document_ids,
+            )) throw new Error("Review rows are no longer accessible");
+        }
+    };
     tabularStore.loadCells = async (rowIds, columnIndices) => {
         if (!rowIds.length || !columnIndices.length) return;
         const current = await db.from("tabular_reviews").select("*").eq("id", reviewId).single();
@@ -599,21 +652,7 @@ export async function prepareTabularChat(
         if (!current.data || !(await ensureReviewAccess(current.data, userId, userEmail, db)).ok) {
             throw new Error("Review is no longer accessible");
         }
-        const requested = new Set(rowIds);
-        const latest = (await loadReviewRows(db, reviewId, rowIds)).filter(row => requested.has(row.id));
-        const original = rows.filter(row => requested.has(row.id));
-        // A row can change sources mid-turn. Authorize the sources behind cached
-        // content as well as the current row before returning either one.
-        const cachedSources = rowIds.flatMap(id => columnIndices.flatMap(index =>
-            cellSources.get(`${index}:${id}`) ?? [],
-        ));
-        const sources = [...original, ...latest, ...cachedSources];
-        const readable = await filterReadableReviewRows(db, sources, [], userId, userEmail);
-        if (original.length !== requested.size || latest.length !== requested.size ||
-            readable.rows.length !== sources.length) {
-            throw new Error("Review rows are no longer accessible");
-        }
-        const latestById = new Map(latest.map(row => [row.id, row]));
+        await assertReadable(rowIds);
         // Group rows with the same missing columns, including previously absent cells.
         const groups = new Map<string, { rows: string[]; columns: number[] }>();
         for (const id of rowIds) {
@@ -638,28 +677,17 @@ export async function prepareTabularChat(
                 // Source membership can change while the cell query is in flight.
                 // Reject that slice before caching any body under the old sources.
                 const wanted = new Set(group.rows);
-                const after = (await loadReviewRows(db, reviewId, group.rows)).filter(row => wanted.has(row.id));
-                const afterById = new Map(after.map(row => [row.id, row]));
-                const stillReadable = await filterReadableReviewRows(db, after, [], userId, userEmail);
-                if (stillReadable.rows.length !== after.length || group.rows.some(id => {
-                    const before = latestById.get(id);
-                    const current = afterById.get(id);
-                    return !before || !current ||
-                        JSON.stringify(before.source_document_ids ?? []) !== JSON.stringify(current.source_document_ids ?? []);
-                })) {
-                    throw new Error("Review rows are no longer accessible");
-                }
+                await assertReadable(group.rows);
                 for (const id of group.rows) {
-                    const source = latestById.get(id)!;
                     for (const index of columns) {
                         const key = `${index}:${id}`;
                         tabularStore.cells.set(key, null);
-                        cellSources.set(key, { ...source, source_document_ids: [...(source.source_document_ids ?? [])] });
                     }
                 }
                 for (const cell of found) {
                     if (wanted.has(cell.row_id) && columns.includes(cell.column_index)) {
-                        tabularStore.cells.set(`${cell.column_index}:${cell.row_id}`, parseCellContent(cell.content));
+                        const content = parseCellContent(cell.content);
+                        tabularStore.cells.set(`${cell.column_index}:${cell.row_id}`, content && { ...content, id: cell.id });
                     }
                 }
             }
@@ -678,20 +706,27 @@ export async function prepareTabularChat(
         // The chat must belong to this exact review and to the requester.
         // Review access alone is not enough: otherwise a user could reuse one
         // of their chats from a different review in this route.
-        const { data: existing } = await db
+        const { data: existing, error: chatError } = await db
             .from("tabular_review_chats")
             .select("id, title, model, reasoning_level, review_id, user_id")
             .eq("id", chatId)
-            .single();
-        const canUse =
-            !!existing &&
-            existing.review_id === reviewId &&
-            existing.user_id === userId;
-        if (!canUse || !existing) chatId = null;
-        else {
-            chatTitle = existing.title;
-            chatModel = existing.model;
-            chatReasoningLevel = existing.reasoning_level;
+            .maybeSingle();
+        if (chatError) return internalFailure(chatError);
+        if (existing?.review_id !== reviewId) {
+            chatId = null;
+        } else {
+            const previous = await checkChatSources(db, review, existing, userId, userEmail);
+            if (!previous.ok) return previous;
+            // Replying to a colleague starts a new thread with their
+            // transcript in context. Preserve its earlier sources too.
+            if (existing.user_id !== userId) {
+                for (const id of previous.data) sourceIds.add(id);
+                chatId = null;
+            } else {
+                chatTitle = existing.title;
+                chatModel = existing.model;
+                chatReasoningLevel = existing.reasoning_level;
+            }
         }
     }
 
@@ -762,6 +797,7 @@ export async function prepareTabularChat(
                 role: "user",
                 content: lastUserContent,
                 author_user_id: userId,
+                source_document_ids: [...sourceIds],
             });
         if (userMessageError) return internalFailure(userMessageError);
     }

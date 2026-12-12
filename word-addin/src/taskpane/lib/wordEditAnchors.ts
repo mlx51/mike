@@ -31,6 +31,8 @@ const WORD_APPLIED_EDITS_SETTING = "mike.wordAppliedEdits.v1";
 interface WordEditAnchor {
   bookmarkName: string;
   createdAt: string;
+  /** The saved proposal includes a verified automatic label omitted in Word. */
+  strippedListMarker?: boolean;
 }
 
 interface PersistedWordEditAnchorRegistry {
@@ -47,6 +49,17 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function readAnchor(stableEditId: string, value: unknown): WordEditAnchor | null {
+  if (!isPlainObject(value) ||
+      value.bookmarkName !== bookmarkNameForEdit(stableEditId) ||
+      typeof value.createdAt !== "string") return null;
+  return {
+    bookmarkName: value.bookmarkName,
+    createdAt: value.createdAt,
+    ...(value.strippedListMarker === true && { strippedListMarker: true }),
+  };
+}
+
 function readRegistry(
   settings: Office.Settings
 ): PersistedWordEditAnchorRegistry {
@@ -57,17 +70,8 @@ function readRegistry(
 
   const anchors: Record<string, WordEditAnchor> = {};
   for (const [stableEditId, candidate] of Object.entries(value.anchors)) {
-    const expectedBookmarkName = bookmarkNameForEdit(stableEditId);
-    if (
-      isPlainObject(candidate) &&
-      candidate.bookmarkName === expectedBookmarkName &&
-      typeof candidate.createdAt === "string"
-    ) {
-      anchors[stableEditId] = {
-        bookmarkName: candidate.bookmarkName,
-        createdAt: candidate.createdAt,
-      };
-    }
+    const anchor = readAnchor(stableEditId, candidate);
+    if (anchor) anchors[stableEditId] = anchor;
   }
   return { version: 1, anchors };
 }
@@ -138,7 +142,7 @@ export function getWordEditAnchors(): Readonly<Record<string, WordEditAnchor>> {
 
 /** Commit the anchors and replay markers for one serialized Word mutation together. */
 export async function persistWordEditState(
-  anchors: readonly { stableEditId: string; bookmarkName: string }[],
+  anchors: readonly { stableEditId: string; bookmarkName: string; strippedListMarker?: boolean }[],
   appliedIds: readonly string[],
 ): Promise<void> {
   // Validate the complete input before changing the Office settings working copy.
@@ -154,6 +158,7 @@ export async function persistWordEditState(
     const createdAt = new Date().toISOString();
     for (const anchor of anchors) registry.anchors[anchor.stableEditId] = {
       bookmarkName: anchor.bookmarkName, createdAt,
+      ...(anchor.strippedListMarker && { strippedListMarker: true }),
     };
     settings.set(WORD_EDIT_ANCHORS_SETTING, registry);
     changed = true;
@@ -181,12 +186,7 @@ export function getWordEditAnchor(stableEditId: string): WordEditAnchor | null {
   const value = Office.context.document.settings.get(WORD_EDIT_ANCHORS_SETTING) as unknown;
   if (!isPlainObject(value) || value.version !== 1 || !isPlainObject(value.anchors)) return null;
   if (!Object.prototype.hasOwnProperty.call(value.anchors, stableEditId)) return null;
-  const candidate = value.anchors[stableEditId];
-  return isPlainObject(candidate) &&
-    candidate.bookmarkName === bookmarkNameForEdit(stableEditId) &&
-    typeof candidate.createdAt === "string"
-    ? { bookmarkName: candidate.bookmarkName, createdAt: candidate.createdAt }
-    : null;
+  return readAnchor(stableEditId, value.anchors[stableEditId]);
 }
 
 /**

@@ -130,3 +130,52 @@ test("a citation quoting a list marker still selects the underlying text", async
       },
     ]);
 });
+
+test("numbered headings keep their clause label without inserting it twice", async ({ addin, page }) => {
+  const text = "Definitions";
+  await addin.mockChatStream([
+    wordEdits(replacementEdit("4.2 Definitions", "4.2 New terms", "Rename.")),
+  ]);
+  await addin.gotoTaskpane({
+    documentText: text,
+    documentBlocks: [{ text, listString: "4.2", listLevel: 1, styleBuiltIn: "Heading2" }],
+  });
+  await addin.expectAuthedShell();
+  await page.getByPlaceholder("How can I help?").fill("Rename clause 4.2");
+  const request = page.waitForRequest("**/word-chat");
+  await page.getByRole("button", { name: "Send" }).click();
+  expect((await request).postDataJSON().document_context).toContain("4.2 Definitions");
+  await page.getByRole("button", { name: "Apply", exact: true }).click();
+  await expect.poll(async () => (await addin.wordCalls()).trackedChanges).toEqual([
+    { text: "New terms", original: "Definitions", location: "After" },
+  ]);
+});
+
+test("a blank signature line is literal text, never a deletion", async ({ addin, page }) => {
+  const text = "John Smith";
+  await addin.mockChatStream([wordEdits(replacementEdit(text, "______________", "Leave blank."))]);
+  await addin.gotoTaskpane({ documentText: text, documentBlocks: [{ text }] });
+  await addin.expectAuthedShell();
+  await page.getByPlaceholder("How can I help?").fill("Leave the signature blank");
+  await page.getByRole("button", { name: "Send" }).click();
+  await page.getByRole("button", { name: "Apply", exact: true }).click();
+  await expect.poll(async () => (await addin.wordCalls()).trackedChanges).toEqual([
+    { text: "______________", original: text, location: "After" },
+  ]);
+});
+
+test("a mismatched clause number never authorizes deleting a different item", async ({ addin, page }) => {
+  const seller = "The Seller must supply proof of insurance.";
+  const buyer = "The Buyer must supply proof of insurance.";
+  await addin.mockChatStream([wordEdits(replacementEdit(`4.2 ${seller}`, "", "Delete clause 4.2."))]);
+  await addin.gotoTaskpane({
+    documentText: `${seller}\n${buyer}`,
+    documentBlocks: [{ text: seller, listString: "4.1" }, { text: buyer, listString: "4.2" }],
+  });
+  await addin.expectAuthedShell();
+  await page.getByPlaceholder("How can I help?").fill("Delete clause 4.2");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/source text (?:was not|could not be) found/i)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Apply", exact: true })).toHaveCount(0);
+  expect((await addin.wordCalls()).trackedChanges).toEqual([]);
+});

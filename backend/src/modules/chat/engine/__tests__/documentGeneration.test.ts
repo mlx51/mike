@@ -16,7 +16,7 @@ vi.mock("../../../../lib/downloadTokens", () => ({
   buildDownloadUrl: () => "/download/test-token",
 }));
 
-import { generateDocx } from "../tools/documentOps";
+import { buildXlsxWorkbook, generateDocx } from "../tools/documentOps";
 
 function fakeDb() {
   return {
@@ -159,4 +159,42 @@ describe("generateDocx numbering", () => {
     expect(second).not.toContain("- Second item");
     expect(numberingXml).toContain('<w:numFmt w:val="bullet"/>');
   });
+});
+
+it("numbers non-Latin headings", async () => {
+  const { documentXml } = await generatedXml({
+    numberSections: true,
+    sections: [{ heading: "定义" }, { heading: "付款" }],
+  });
+  for (const heading of ["定义", "付款"]) {
+    expect(paragraphContaining(documentXml, heading)).toContain("<w:numPr>");
+  }
+});
+
+it("keeps blank headers and numeric cells in Word tables", async () => {
+  const { documentXml } = await generatedXml({
+    sections: [{ table: { headers: ["", "Q1", "Q2"], rows: [["Revenue", 100, 200]] } }],
+  });
+  expect(documentXml.match(/<w:tc>/g)).toHaveLength(6);
+  expect(documentXml).toContain(">100<");
+  expect(documentXml).toContain(">200<");
+});
+
+it("keeps the row-label column in Excel when the first header is blank", async () => {
+  const workbook = await buildXlsxWorkbook("Test", [
+    { columns: ["", "Q1", "Q2"], rows: [["Revenue", 100, 200]] },
+  ]);
+  const sheet = await (await JSZip.loadAsync(workbook)).file("xl/worksheets/sheet1.xml")!.async("string");
+  expect(sheet).toContain('<dimension ref="A1:C2"');
+  expect(sheet).toContain('r="C2" t="inlineStr"><is><t>200</t>');
+});
+
+it("disambiguates Excel sheet names after truncation and cleaning, ignoring case", async () => {
+  const names = ["Indemnification Claims - Party A", "Indemnification Claims - Party B",
+    "Q1/Q2", "Q1:Q2", "Summary", "summary", "Summary (2)"];
+  const workbook = await buildXlsxWorkbook("Test", names.map(name => ({ name })));
+  const xml = await (await JSZip.loadAsync(workbook)).file("xl/workbook.xml")!.async("string");
+  const saved = [...xml.matchAll(/<sheet name="([^"]+)"/g)].map(match => match[1].toLowerCase());
+  expect(new Set(saved).size).toBe(names.length);
+  expect(saved.every(name => name.length <= 31 && name === name.trim())).toBe(true);
 });

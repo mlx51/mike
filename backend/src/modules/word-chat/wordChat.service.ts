@@ -1,3 +1,4 @@
+import { headOf } from "../../lib/sandbox/storableText";
 import { isUuid } from "../../lib/uuid";
 // Business logic + data-access for the word-chat module.
 //
@@ -30,6 +31,7 @@ import {
   buildSkillStore,
   attachPriorReasoning,
   createAssistantHistoryLoader,
+  loadChatHistoryRows,
   enrichWithPriorEvents,
   loadUserMessageSentTimes,
   generateSpotlightNonce,
@@ -57,11 +59,7 @@ import {
   resolveStandaloneOrgId,
 } from "../../lib/access";
 import { PERSONAL_WORKSPACE, type WorkspaceFilter } from "../../lib/workspace";
-import {
-  CHAT_ATTACHMENT_WORKSPACE_MISMATCH_DETAIL,
-  DOCUMENT_WORKSPACE_MISMATCH_CODE,
-  findNewAttachmentsOutsideWorkspace,
-} from "../../lib/documentWorkspace";
+import { validateChatAttachments } from "../../lib/documentWorkspace";
 import type { WordEditApplyMode } from "../chat/chat.service";
 import { withKind, type ErrorKind } from "../../lib/appError";
 import { reportError } from "../../lib/observability/sentry";
@@ -337,13 +335,13 @@ export async function getWordChatWithMessages(
   const chat = chatLookup.value;
   if (!chat) return { ok: false, kind: "not_found" };
 
-  const { data: messages, error } = await db
-    .from("word_chat_messages")
-    .select("*")
-    .eq("chat_id", args.chatId)
-    .order("created_at", { ascending: true });
-  if (error) return serviceFailure("db.query_failed", "Word chat messages load failed", error);
-  const visibleMessages = withoutEmptyAssistantReservations(messages ?? []);
+  let messages: Record<string, unknown>[];
+  try {
+    messages = await loadChatHistoryRows(db, args.chatId, "word_chat_messages");
+  } catch (error) {
+    return serviceFailure("db.query_failed", "Word chat messages load failed", queryFailureCause(error));
+  }
+  const visibleMessages = withoutEmptyAssistantReservations(messages);
   const assistantMessageIds = visibleMessages.flatMap((message) =>
     message.role === "assistant" && typeof message.id === "string"
       ? [message.id]
@@ -656,6 +654,7 @@ export async function prepareWordChatStream(
     // Trimmed `document_context` from the task pane: the live document as
     // structure-annotated markdown, or undefined when the pane sent none.
     documentContext: string | undefined;
+    documentContextNotice?: string;
     // `storage: "cloud"` — a local-only chat performs no persistence at all.
     persistChat: boolean;
     // Capability flag from the task pane. Only a pane that declares it can
@@ -788,17 +787,15 @@ export async function prepareWordChatStream(
   // Validate before model selection, persistence or memory scheduling. The
   // stored history is checked too, not only what the pane resent.
   try {
-    const outside = await findNewAttachmentsOutsideWorkspace(db, {
+    const attachments = await validateChatAttachments(db, {
+      userId, userEmail,
       messages,
       chatId: resuming ? chatId : null,
       orgId,
       messagesTable: "word_chat_messages",
       storedHistory: "checked",
     });
-    if (outside.length) {
-      return { ok: false, status: 400, code: DOCUMENT_WORKSPACE_MISMATCH_CODE,
-        detail: CHAT_ATTACHMENT_WORKSPACE_MISMATCH_DETAIL };
-    }
+    if (!attachments.ok) return attachments;
   } catch (error) {
     return {
       ok: false,
@@ -947,6 +944,7 @@ export async function prepareWordChatStream(
         file_type: "text/markdown",
         filename: activeDocumentName,
         inline_text: activeDocumentText,
+        inline_notice: args.documentContextNotice,
       });
     }
     const docAvailability = [
@@ -1017,7 +1015,7 @@ export async function prepareWordChatStream(
       { timeZone, now: new Date(), userSentAt },
       recordForUser,
     );
-    const skillStore = await buildSkillStore(userId, userEmail, db, orgId);
+    const skillStore = await buildSkillStore(userId, userEmail, db, orgId, lastUser?.skill?.id);
 
     return {
       ok: true,
@@ -1081,7 +1079,7 @@ export async function recordWordChatActivity(
   if (!args.persistChat) return null;
   const nextTitle =
     !args.chatTitle && args.lastUserContent
-      ? args.lastUserContent.slice(0, 120)
+      ? headOf(args.lastUserContent, 120)
       : null;
   const update = {
     ...(nextTitle ? { title: nextTitle } : {}),

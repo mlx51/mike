@@ -154,4 +154,39 @@ begin
     date_trunc('milliseconds',before_elapsed), date_trunc('milliseconds',after_elapsed);
 end;
 $$;
+-- A page of 11 should neither walk every newer tenant row nor collect a
+-- long caller history before sorting. Count table work as the other SQL
+-- performance regressions do, without depending on a machine's speed.
+set local statement_timeout = 0;
+create function pg_temp.chat_reads() returns bigint language sql as $$
+  select pg_stat_get_xact_tuples_returned('chats'::regclass)
+       + pg_stat_get_xact_tuples_fetched('chats'::regclass)
+       + coalesce(sum(pg_stat_get_xact_tuples_fetched(indexrelid)),0)::bigint
+    from pg_index where indrelid='chats'::regclass;
+$$;
+do $$
+declare
+  r record;
+  before_reads bigint;
+  page_count int;
+  reads bigint;
+begin
+  select * into r from repro;
+  insert into chats(user_id,title,updated_at)
+    select r.caller,'Older '||n,now()-interval '8 days'-n*interval '1 second'
+    from generate_series(1,10000) n;
+  analyze chats;
+  for page in 1..2 loop
+    before_reads := pg_temp.chat_reads();
+    select count(*) into page_count from public.get_chats_overview(
+      r.caller::text,r.email,11,0,
+      case when page=2 then now()-interval '8 days 2 hours' end,null,null);
+    reads := pg_temp.chat_reads() - before_reads;
+    raise notice 'page % read % chat rows', page, reads;
+    perform pg_temp.assert_true(page_count=11,'both pages are full');
+    perform pg_temp.assert_true(reads < 500,
+      format('an 11-chat page read %s chat rows (page %s)',reads,page));
+  end loop;
+end;
+$$;
 rollback;

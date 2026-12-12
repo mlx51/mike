@@ -24,6 +24,7 @@
  */
 
 import { createHash } from "node:crypto";
+import JSZip from "jszip";
 import type {
     DocEditReplayStep,
     EditFont,
@@ -268,30 +269,6 @@ class Session {
         return out;
     }
 
-    /**
-     * The model ranges of a paragraph that are link text. One query a
-     * character, because the engine answers a span's link only when a single
-     * link covers all of it.
-     */
-    linkRanges(paragraph: AutomationHandle, length: number): [number, number][] {
-        if (!length) return [];
-        const response = this.host.execute({
-            operations: Array.from({ length }, (_, offset): AutomationOperation => ({
-                op: "getHyperlink",
-                span: { start: { paragraph, offset }, end: { paragraph, offset: offset + 1 } },
-            })),
-        });
-        const ranges: [number, number][] = [];
-        response.results.forEach((result, offset) => {
-            const value = result.status === "ok" ? result.value : null;
-            if (value?.kind !== "text" || !value.text) return;
-            const last = ranges[ranges.length - 1];
-            if (last && last[1] === offset) last[1] = offset + 1;
-            else ranges.push([offset, offset + 1]);
-        });
-        return ranges;
-    }
-
     /** A batch that may be refused, answered as null instead of thrown. */
     private attempt(operations: AutomationOperation[]): AutomationBatchResponse | null {
         const response = this.host.execute({ operations });
@@ -354,16 +331,9 @@ const RESYNC_WINDOW = 600;
  * For each character of a paragraph's accepted-view text, the model offset of
  * the same character, or -1 where the model has none.
  *
- * The two texts are the same words read two ways. The model also counts what
- * the accepted view leaves out (pending deletions and link text — passed as
- * `hidden` — tabs, line breaks, and one placeholder per field or picture), and
- * the accepted view spells out a field's cached result where the model holds
- * the placeholder. So this walks both, and on a mismatch skips the shortest
- * stretch of either that brings them back in step.
- *
- * Whole stretches of words the view omits have to be named in `hidden`: left
- * to the walk, a link reading "Fee: $100." followed by the same words as
- * ordinary text would have those words matched to the link.
+ * Pending deletions are hidden. A field's cached result can occupy many
+ * characters in the accepted view but just one placeholder in the model.
+ * Skip the shortest stretch of either that brings them back in step.
  */
 export function alignViewToModel(
     view: string,
@@ -699,28 +669,18 @@ function refsOf(revisions: readonly Revision[]): Set<string> {
     return new Set(revisions.map((revision) => revision.handle.ref));
 }
 
-/**
- * The model ranges of one paragraph that its accepted view omits whole:
- * pending deletions and link text.
- */
+/** Only pending deletions are hidden in the accepted view. */
 function hiddenRanges(
-    session: Session,
     paragraph: AutomationHandle,
     revisions: readonly Revision[],
-    view: string,
     model: string,
 ): [number, number][] {
-    // A paragraph both read alike holds neither, and needs no looking up.
-    if (view === model) return [];
-    return [
-        ...revisions
-            .filter((revision) => revision.kind === "Delete")
-            .map((revision): [number, number] => [
-                revision.span.start.paragraph.ref === paragraph.ref ? revision.span.start.offset : 0,
-                revision.span.end.paragraph.ref === paragraph.ref ? revision.span.end.offset : model.length,
-            ]),
-        ...session.linkRanges(paragraph, model.length),
-    ];
+    return revisions
+        .filter((revision) => revision.kind === "Delete")
+        .map((revision) => [
+            revision.span.start.paragraph.ref === paragraph.ref ? revision.span.start.offset : 0,
+            revision.span.end.paragraph.ref === paragraph.ref ? revision.span.end.offset : model.length,
+        ]);
 }
 
 function applyText(
@@ -738,7 +698,7 @@ function applyText(
         const model = session.modelText(paragraph);
         const before = session.revisions({ paragraph });
         const view = views[item.para];
-        const map = alignViewToModel(view, model, hiddenRanges(session, paragraph, before, view, model));
+        const map = alignViewToModel(view, model, hiddenRanges(paragraph, before, model));
         const target = modelTarget(view, model.length, map, item.start, item.end, item.inserted);
         if (!target) return "This text sits inside a field or other content that cannot be edited here.";
         const text = inlineText(target.text);
@@ -809,7 +769,7 @@ function applyFormat(
     const model = session.modelText(paragraph);
     const before = session.revisions({ paragraph });
     const view = views[item.para];
-    const map = alignViewToModel(view, model, hiddenRanges(session, paragraph, before, view, model));
+    const map = alignViewToModel(view, model, hiddenRanges(paragraph, before, model));
     const target = modelTarget(view, model.length, map, item.start, item.end, "");
     if (!target || target.end <= target.start) {
         return "This text sits inside a field or other content that cannot be formatted here.";
@@ -1460,5 +1420,54 @@ export async function resolveDocxRevisions(
     } catch (error) {
         logError("docx-edit-engine", safeError(error));
         return resolveTrackedChange(bytes, [...wanted], mode);
+    }
+}
+
+/** Revision markup that would still show the reader a change to decide. */
+const REVISION_ELEMENT = /<w:(?:ins|del|moveFrom|moveTo|rPrChange|pPrChange)\b/;
+
+/** Whether the body of a package still holds any tracked change. */
+async function docxHasRevisions(bytes: Uint8Array): Promise<boolean> {
+    const zip = await JSZip.loadAsync(bytes);
+    const xml = await zip.file("word/document.xml")?.async("string");
+    return xml === undefined || REVISION_ELEMENT.test(xml);
+}
+
+/**
+ * The document with every change in its body accepted, for edits that are
+ * made outright rather than proposed. Null when a change would remain, so the
+ * caller can keep them as tracked changes instead.
+ *
+ * Everything in the body is accepted, not only `wIds`: the caller passes a
+ * package whose only changes are the ones it has just made. `wIds` are what
+ * the XML rewriter accepts when the engine cannot open the package.
+ */
+export async function acceptAllDocxRevisions(
+    bytes: Buffer,
+    wIds: readonly string[],
+): Promise<Buffer | null> {
+    let accepted: Buffer | null = null;
+    try {
+        const core = await loadCore();
+        const opened = core.automation.createServerAutomationHost(new Uint8Array(bytes));
+        if (opened.ok) {
+            try {
+                const session = Session.open(opened.host, "");
+                session.run([{ op: "acceptAllRevisions", body: session.body }]);
+                const saved = opened.host.save();
+                if (saved.ok) accepted = Buffer.from(saved.bytes);
+            } finally {
+                opened.host.dispose();
+            }
+        }
+    } catch (error) {
+        logError("docx-edit-engine", safeError(error));
+    }
+    try {
+        accepted ??= (await resolveTrackedChange(bytes, [...wIds], "accept")).bytes;
+        return (await docxHasRevisions(accepted)) ? null : accepted;
+    } catch (error) {
+        logError("docx-edit-engine", safeError(error));
+        return null;
     }
 }

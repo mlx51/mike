@@ -1,4 +1,6 @@
 import crypto from "crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+import { OAuthTokensSchema } from "@modelcontextprotocol/sdk/shared/auth.js";
 import {
     auth as runMcpOAuth,
     type OAuthClientProvider,
@@ -128,7 +130,7 @@ async function discoverProtectedResourceMetadataUrl(serverUrl: string) {
             // Try the next well-known form.
         }
     }
-    throw new McpOAuthRequiredError();
+    throw new Error("MCP server did not advertise OAuth metadata.");
 }
 
 /**
@@ -301,62 +303,6 @@ function tokenSecretPatch(prefix: string, value?: string | null) {
     };
 }
 
-async function storeOAuthToken(
-    connectorId: string,
-    config: Omit<OAuthStateConfig, "codeVerifier" | "redirectUri">,
-    token: Record<string, unknown>,
-    db: Db,
-) {
-    const expiresIn =
-        typeof token.expires_in === "number" ? token.expires_in : null;
-    const accessToken =
-        typeof token.access_token === "string" ? token.access_token : null;
-    if (!accessToken) throw new Error("OAuth token response did not include an access token.");
-    const refreshToken =
-        typeof token.refresh_token === "string" ? token.refresh_token : undefined;
-    const existing = await loadOAuthToken(connectorId, db);
-    const existingRefresh = existing
-        ? decryptString(
-              existing.encrypted_refresh_token,
-              existing.refresh_token_iv,
-              existing.refresh_token_tag,
-          )
-        : null;
-    const clientSecret = config.clientSecret;
-    const row = {
-        connector_id: connectorId,
-        ...tokenSecretPatch("access_token", accessToken),
-        ...tokenSecretPatch("refresh_token", refreshToken ?? existingRefresh),
-        token_type:
-            typeof token.token_type === "string" ? token.token_type : "Bearer",
-        scope: typeof token.scope === "string" ? token.scope : config.scope ?? null,
-        expires_at: expiresIn
-            ? new Date(Date.now() + expiresIn * 1000).toISOString()
-            : null,
-        authorization_server: config.authorizationServer,
-        token_endpoint: config.tokenEndpoint,
-        client_id: config.clientId,
-        ...tokenSecretPatch("client_secret", clientSecret),
-        resource: config.resource,
-        updated_at: new Date().toISOString(),
-    };
-    const { error } = await db
-        .from("user_mcp_oauth_tokens")
-        .upsert(row, { onConflict: "connector_id" });
-    if (error) throw error;
-    const { error: connectorError } = await db
-        .from("user_mcp_connectors")
-        .update({
-            auth_type: "oauth",
-            encrypted_auth_config: null,
-            auth_config_iv: null,
-            auth_config_tag: null,
-            updated_at: new Date().toISOString(),
-        })
-        .eq("id", connectorId);
-    if (connectorError) throw connectorError;
-}
-
 /**
  * Pull the RFC 6749 `error` code out of a token-endpoint error response. The
  * spec puts it in a JSON body ({"error":"invalid_grant"}); anything else is
@@ -386,15 +332,8 @@ const PERMANENT_OAUTH_ERROR_CODES = new Set([
     "unsupported_grant_type",
 ]);
 
-export async function refreshOAuthAccessToken(row: OAuthTokenRow, db: Db) {
-    const refreshToken = decryptString(
-        row.encrypted_refresh_token,
-        row.refresh_token_iv,
-        row.refresh_token_tag,
-    );
-    if (!refreshToken || !row.token_endpoint || !row.client_id) {
-        throw new McpOAuthRequiredError("OAuth reconnect is required for this MCP server.");
-    }
+function backgroundRefreshRequest(row: OAuthTokenRow, refreshToken: string) {
+    if (!row.token_endpoint || !row.client_id) throw new McpOAuthRequiredError();
     const clientSecret = decryptString(
         row.encrypted_client_secret,
         row.client_secret_iv,
@@ -407,14 +346,26 @@ export async function refreshOAuthAccessToken(row: OAuthTokenRow, db: Db) {
     });
     if (clientSecret) body.set("client_secret", clientSecret);
     if (row.resource) body.set("resource", row.resource);
-    const response = await guardedFetch(row.token_endpoint, {
-        method: "POST",
-        headers: {
-            Accept: "application/json",
-            "Content-Type": "application/x-www-form-urlencoded",
+    return {
+        input: row.token_endpoint,
+        init: {
+            method: "POST",
+            headers: {
+                Accept: "application/json",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            body,
         },
-        body,
-    });
+    };
+}
+
+type RefreshRequest = { input: Parameters<typeof fetch>[0]; init: RequestInit };
+
+async function exchangeRefreshToken(request: RefreshRequest) {
+    const deadline = AbortSignal.timeout(15_000);
+    const signal = request.init.signal
+        ? AbortSignal.any([deadline, request.init.signal]) : deadline;
+    const response = await guardedFetch(request.input, { ...request.init, signal });
     if (!response.ok) {
         // Same error class and same user-facing message as before — only the
         // retryability metadata is new. A 5xx/429 is the authorization server
@@ -431,23 +382,91 @@ export async function refreshOAuthAccessToken(row: OAuthTokenRow, db: Db) {
             { permanent: !transient, oauthErrorCode },
         );
     }
-    const token = (await response.json()) as Record<string, unknown>;
-    await storeOAuthToken(
-        row.connector_id,
-        {
-            authorizationServer: row.authorization_server ?? "",
-            tokenEndpoint: row.token_endpoint,
-            clientId: row.client_id,
-            clientSecret: clientSecret ?? undefined,
-            resource: row.resource ?? "",
-            scope: row.scope ?? undefined,
-        },
-        token,
-        db,
+    const token = OAuthTokensSchema.omit({ issuer: true }).parse(await response.json());
+    if (!token.access_token) throw new Error("OAuth refresh omitted the access token.");
+    return token;
+}
+
+// Worker and SDK requests compete for the same lease, including across
+// processes. A retry that read an old ciphertext consumes the winner's row.
+export async function refreshOAuthAccessToken(
+    row: OAuthTokenRow, db: Db, request?: RefreshRequest,
+): Promise<OAuthTokenRow> {
+    const refreshToken = decryptString(row.encrypted_refresh_token, row.refresh_token_iv, row.refresh_token_tag);
+    if (!refreshToken || !row.grant_id) throw new McpOAuthRequiredError();
+    // Some older grants have no stored endpoint. Only the SDK can discover
+    // it, so a worker lacking that information must not take the lease.
+    const exchange = request ?? backgroundRefreshRequest(row, refreshToken);
+    const claim = {
+        p_connector: row.connector_id,
+        p_grant: row.grant_id,
+        p_previous: row.encrypted_refresh_token,
+        p_owner: crypto.randomUUID(),
+    };
+    const { data: acquired, error } = await db.rpc("claim_mcp_refresh", claim);
+    if (error) throw error;
+    if (acquired) {
+        try {
+            const token = await exchangeRefreshToken(exchange);
+            const { data: committed, error: saveError } = await db.rpc("finish_mcp_refresh", {
+                ...claim,
+                p_patch: {
+                    ...tokenSecretPatch("access_token", token.access_token),
+                    ...tokenSecretPatch("refresh_token", token.refresh_token || refreshToken),
+                    token_type: token.token_type,
+                    scope: token.scope,
+                    expires_at: token.expires_in == null
+                        ? null : new Date(Date.now() + token.expires_in * 1000).toISOString(),
+                },
+            });
+            if (saveError) throw saveError;
+            if (!committed) throw new Error("MCP refresh lost ownership. Retry with the current grant.");
+        } catch (failure) {
+            // A release after a lost commit acknowledgement cannot overwrite
+            // the winner. A failed release is bounded by the database lease.
+            try { await db.rpc("finish_mcp_refresh", { ...claim, p_patch: null }); }
+            catch { /* preserve the original failure */ }
+            throw failure;
+        }
+    }
+    const until = performance.now() + 20_000;
+    for (let delay = 50; ; delay = Math.min(500, delay * 2)) {
+        const current = await loadOAuthToken(row.connector_id, db);
+        if (!current || current.grant_id !== row.grant_id || !current.encrypted_access_token) {
+            throw new McpOAuthRequiredError();
+        }
+        if (current.encrypted_refresh_token !== row.encrypted_refresh_token) return current;
+        if (!current.refresh_owner || performance.now() >= until) {
+            throw new Error("MCP refresh did not complete. Retry shortly.");
+        }
+        await sleep(delay);
+    }
+}
+
+function storedTokens(row: OAuthTokenRow | null): OAuthTokens | undefined {
+    if (!row?.encrypted_access_token) return undefined;
+    const accessToken = decryptString(
+        row.encrypted_access_token,
+        row.access_token_iv,
+        row.access_token_tag,
     );
-    const updated = await loadOAuthToken(row.connector_id, db);
-    if (!updated) throw new McpOAuthRequiredError();
-    return updated;
+    if (!accessToken) return undefined;
+    const refreshToken = decryptString(
+        row.encrypted_refresh_token,
+        row.refresh_token_iv,
+        row.refresh_token_tag,
+    );
+    const expiresAt = row.expires_at ? Date.parse(row.expires_at) : null;
+    const expiresIn = expiresAt
+        ? Math.max(0, Math.floor((expiresAt - Date.now()) / 1000))
+        : undefined;
+    return {
+        access_token: accessToken,
+        token_type: row.token_type ?? "Bearer",
+        ...(refreshToken ? { refresh_token: refreshToken } : {}),
+        ...(row.scope ? { scope: row.scope } : {}),
+        ...(expiresIn !== undefined ? { expires_in: expiresIn } : {}),
+    };
 }
 
 export class DbMcpOAuthProvider implements OAuthClientProvider {
@@ -506,6 +525,8 @@ export class DbMcpOAuthProvider implements OAuthClientProvider {
     }
 
     async saveClientInformation(info: OAuthClientInformationMixed) {
+        // SDK issuer binding also calls this after a successful refresh.
+        if (this.refreshSaved) return;
         const clientSecret =
             "client_secret" in info && typeof info.client_secret === "string"
                 ? info.client_secret
@@ -522,34 +543,56 @@ export class DbMcpOAuthProvider implements OAuthClientProvider {
         if (error) throw error;
     }
 
+    private refreshSource: OAuthTokenRow | null = null;
+    private rejected: OAuthTokenRow | null = null;
+    private refreshSaved = false;
+    private refreshError: Error | undefined;
+
     async tokens(): Promise<OAuthTokens | undefined> {
-        const row = await loadOAuthToken(this.connector.id, this.db);
-        if (!row?.encrypted_access_token) return undefined;
-        const accessToken = decryptString(
-            row.encrypted_access_token,
-            row.access_token_iv,
-            row.access_token_tag,
-        );
-        if (!accessToken) return undefined;
-        const refreshToken = decryptString(
-            row.encrypted_refresh_token,
-            row.refresh_token_iv,
-            row.refresh_token_tag,
-        );
-        const expiresAt = row.expires_at ? Date.parse(row.expires_at) : null;
-        const expiresIn = expiresAt
-            ? Math.max(0, Math.floor((expiresAt - Date.now()) / 1000))
-            : undefined;
-        return {
-            access_token: accessToken,
-            token_type: row.token_type ?? "Bearer",
-            ...(refreshToken ? { refresh_token: refreshToken } : {}),
-            ...(row.scope ? { scope: row.scope } : {}),
-            ...(expiresIn !== undefined ? { expires_in: expiresIn } : {}),
-        };
+        this.refreshSource = await loadOAuthToken(this.connector.id, this.db);
+        return storedTokens(this.refreshSource);
     }
 
+    // The SDK builds the refresh POST only after a 401, including the
+    // discovered endpoint and provider-specific client authentication.
+    // Keep discovery, tool requests and authorization code exchange intact.
+    readonly fetch: typeof fetch = async (input, init) => {
+        if (!(init?.body instanceof URLSearchParams) || init.body.get("grant_type") !== "refresh_token") {
+            const sent = this.refreshSource;
+            const response = await guardedFetch(input, init);
+            if (response.status === 401 && sent &&
+                new Headers(init?.headers).get("authorization") === `Bearer ${storedTokens(sent)?.access_token}`) {
+                this.rejected = sent;
+            }
+            return response;
+        }
+        try {
+            const row = this.refreshSource;
+            if (!row || storedTokens(row)?.refresh_token !== init.body.get("refresh_token") ||
+                (this.rejected && this.rejected.grant_id !== row.grant_id)) {
+                throw new McpOAuthRequiredError();
+            }
+            // The worker may already have rotated the token while the SDK
+            // was discovering the endpoint after the earlier 401.
+            const current = this.rejected && this.rejected.encrypted_refresh_token !== row.encrypted_refresh_token
+                ? row : await refreshOAuthAccessToken(row, this.db, { input, init });
+            this.rejected = null;
+            this.refreshError = undefined;
+            this.refreshSaved = true;
+            return Response.json(storedTokens(current));
+        } catch (error) {
+            this.refreshError = error instanceof McpOAuthRequiredError && !error.permanent
+                ? new Error("MCP token refresh temporarily unavailable.")
+                : error instanceof Error ? error : new Error("MCP token refresh failed.");
+            throw error;
+        }
+    };
+
     async saveTokens(tokens: OAuthTokens) {
+        // A refresh was already published under the old-token fence. A
+        // second, unconditional upsert could resurrect a disconnected grant.
+        if (this.refreshSaved) return;
+        const authConfig = decryptAuthConfig(this.connector, "update");
         const existing = await loadOAuthToken(this.connector.id, this.db);
         const existingRefresh = existing
             ? decryptString(
@@ -564,7 +607,9 @@ export class DbMcpOAuthProvider implements OAuthClientProvider {
             typeof tokens.expires_in === "number" ? tokens.expires_in : null;
         const row = {
             connector_id: this.connector.id,
-            ...(this.mode === "initiate" ? { grant_id: crypto.randomUUID() } : {}),
+            ...(this.mode === "initiate" ? {
+                grant_id: crypto.randomUUID(), refresh_owner: null, refresh_until: null,
+            } : {}),
             ...tokenSecretPatch("access_token", tokens.access_token),
             ...tokenSecretPatch(
                 "refresh_token",
@@ -590,7 +635,6 @@ export class DbMcpOAuthProvider implements OAuthClientProvider {
             .from("user_mcp_oauth_tokens")
             .upsert(row, { onConflict: "connector_id" });
         if (error) throw error;
-        const authConfig = decryptAuthConfig(this.connector);
         const { error: connectorError } = await this.db
             .from("user_mcp_connectors")
             .update({
@@ -619,6 +663,12 @@ export class DbMcpOAuthProvider implements OAuthClientProvider {
     }
 
     async saveCodeVerifier(codeVerifier: string) {
+        // The SDK falls back to interactive authorization on a failed refresh.
+        // A transient failure must not clear tokens or force a reconnect.
+        if (this.refreshError && (this.mode === "use" ||
+            !(this.refreshError instanceof McpOAuthRequiredError && this.refreshError.permanent))) {
+            throw this.refreshError;
+        }
         const encrypted = encryptString(
             JSON.stringify({
                 codeVerifier,
@@ -642,22 +692,8 @@ export class DbMcpOAuthProvider implements OAuthClientProvider {
     }
 
     async codeVerifier() {
-        const { data, error } = await this.db
-            .from("user_mcp_oauth_states")
-            .select("encrypted_state_config, state_config_iv, state_config_tag")
-            .eq("state_hash", stateHash(this.stateToken))
-            .gt("expires_at", new Date().toISOString())
-            .maybeSingle();
-        if (error) throw error;
-        if (!data) throw new Error("OAuth state is invalid or expired.");
-        const decrypted = decryptString(
-            String(data.encrypted_state_config),
-            String(data.state_config_iv),
-            String(data.state_config_tag),
-        );
-        if (!decrypted) throw new Error("OAuth state could not be decrypted.");
-        const parsed = JSON.parse(decrypted) as OAuthStateConfig;
-        return parsed.codeVerifier;
+        const { config } = await loadOAuthState(this.userId, this.stateToken, this.db);
+        return config.codeVerifier;
     }
 
     async validateResourceURL(serverUrl: string | URL, resource?: string) {
@@ -715,7 +751,7 @@ export async function startUserMcpConnectorOAuth(
     connectorId: string,
     redirectUri: string,
     db: Db = createServerSupabase(),
-): Promise<{ authorizationUrl: string | null; alreadyAuthorized: boolean }> {
+): Promise<{ authorizationUrl: string | null; alreadyAuthorized: boolean; stateTtlMs?: number }> {
     const connector = await loadConnector(userId, connectorId, db);
     const provider = new DbMcpOAuthProvider(
         db,
@@ -762,7 +798,7 @@ export async function startUserMcpConnectorOAuth(
         serverUrl: connector.server_url,
         ...(env.scope ? { scope: env.scope } : {}),
         ...(resourceMetadataUrl ? { resourceMetadataUrl } : {}),
-        fetchFn: guardedFetch,
+        fetchFn: provider.fetch,
     });
     if (result === "AUTHORIZED") {
         return { authorizationUrl: null, alreadyAuthorized: true };
@@ -784,26 +820,24 @@ export async function startUserMcpConnectorOAuth(
     await provider.invalidateCredentials("tokens");
     return {
         authorizationUrl: provider.lastAuthorizeUrl.toString(),
+        stateTtlMs: OAUTH_STATE_TTL_MS,
         alreadyAuthorized: false,
     };
 }
 
-export async function completeMcpConnectorOAuthAuthorization(
-    state: string,
-    code: string,
-    db: Db = createServerSupabase(),
-): Promise<{ userId: string; connectorId: string }> {
+// Both completion and the SDK's PKCE lookup must use the signed-in user's state.
+async function loadOAuthState(userId: string, state: string, db: Db) {
     const { data, error } = await db
         .from("user_mcp_oauth_states")
         .select("*")
         .eq("state_hash", stateHash(state))
+        .eq("user_id", userId)
         .gt("expires_at", new Date().toISOString())
         .maybeSingle();
     if (error) throw error;
     if (!data) throw new Error("OAuth state is invalid or expired.");
     const row = data as {
         id: string;
-        user_id: string;
         connector_id: string;
         encrypted_state_config: string;
         state_config_iv: string;
@@ -816,11 +850,21 @@ export async function completeMcpConnectorOAuthAuthorization(
     );
     if (!decrypted) throw new Error("OAuth state could not be decrypted.");
     const config = JSON.parse(decrypted) as OAuthStateConfig;
-    const connector = await loadConnector(row.user_id, row.connector_id, db);
+    return { id: row.id, connectorId: row.connector_id, config };
+}
+
+export async function completeMcpConnectorOAuthAuthorization(
+    completingUserId: string,
+    state: string,
+    code: string,
+    db: Db = createServerSupabase(),
+): Promise<{ userId: string; connectorId: string }> {
+    const { id, connectorId, config } = await loadOAuthState(completingUserId, state, db);
+    const connector = await loadConnector(completingUserId, connectorId, db);
     const provider = new DbMcpOAuthProvider(
         db,
         connector,
-        row.user_id,
+        completingUserId,
         "initiate",
         config.redirectUri,
         state,
@@ -836,11 +880,11 @@ export async function completeMcpConnectorOAuthAuthorization(
         serverUrl: connector.server_url,
         authorizationCode: code,
         ...(resourceMetadataUrl ? { resourceMetadataUrl } : {}),
-        fetchFn: guardedFetch,
+        fetchFn: provider.fetch,
     });
     if (result !== "AUTHORIZED") {
         throw new Error("OAuth authorization did not complete.");
     }
-    await db.from("user_mcp_oauth_states").delete().eq("id", row.id);
-    return { userId: row.user_id, connectorId: row.connector_id };
+    await db.from("user_mcp_oauth_states").delete().eq("id", id);
+    return { userId: completingUserId, connectorId };
 }

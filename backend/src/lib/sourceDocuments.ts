@@ -1,3 +1,4 @@
+import { documentVersionType, isSpreadsheetDocumentType, isWordDocumentType } from "./documentTypes";
 export type { SourceDocumentType } from "@mike/contracts";
 import type { SourceDocumentType } from "@mike/contracts";
 
@@ -188,11 +189,9 @@ export function normalizeCaseDocument(args: {
   };
 }
 
-export function sourceDocumentType(filename: string): SourceDocumentType {
-  const extension = filename.split(".").pop()?.toLowerCase();
-  if (extension === "docx" || extension === "doc") return "docx";
-  if (extension === "xlsx" || extension === "xlsm" || extension === "xls") {
-    return "spreadsheet";
-  }
+export function sourceDocumentType(filename: string, fileType?: string | null): SourceDocumentType {
+  const type = documentVersionType(filename, fileType);
+  if (isWordDocumentType(type)) return "docx";
+  if (isSpreadsheetDocumentType(type)) return "spreadsheet";
   return "pdf";
 }

@@ -1,6 +1,8 @@
 import { StrictMode } from "react";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { clearToasts, getSnapshot } from "@mike/client";
+import * as auth from "@/app/lib/authEvents";
 import {
     AskInputsBlock,
     CourtListenerBlock,
@@ -138,6 +140,23 @@ describe("reasoning scroll fade", () => {
 });
 
 describe("DocDownloadBlock", () => {
+    it("surfaces a failed download and releases the button for another attempt", async () => {
+        const send = vi.spyOn(auth, "authenticatedFetch").mockResolvedValueOnce(
+            Response.json({ detail: "PRIVATE_DIAGNOSTIC" }, { status: 503 }),
+        );
+        clearToasts();
+        try {
+            render(<DocDownloadBlock filename="memo.docx" download_url="/download/memo" />);
+            fireEvent.click(screen.getByRole("button", { name: "Download memo.docx" }));
+            await waitFor(() => expect(getSnapshot()).toHaveLength(1));
+            expect(getSnapshot()[0].message).not.toContain("PRIVATE_DIAGNOSTIC");
+            expect(screen.getByRole("button", { name: "Download memo.docx" })).toBeEnabled();
+        } finally {
+            send.mockRestore();
+            clearToasts();
+        }
+    });
+
     it("shows the file icon without a file-type label", () => {
         const { container } = render(
             <DocDownloadBlock

@@ -266,6 +266,38 @@ async function renderWorkspace(canSend = true, strict = false) {
     });
 }
 
+/**
+ * A response body that reports whether the page cancelled its reader.
+ * Cancelling closes the socket, and the backend reads a closed socket as
+ * Stop: it persists a truncated "Cancelled by user." answer.
+ */
+function controllableStream() {
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const state = { cancelled: false };
+    const encoder = new TextEncoder();
+    const response = new Response(
+        new ReadableStream<Uint8Array>({
+            start(c) {
+                controller = c;
+            },
+            cancel() {
+                state.cancelled = true;
+            },
+        }),
+    );
+    return {
+        response,
+        state,
+        send: (frame: string) =>
+            act(() => controller.enqueue(encoder.encode(frame))),
+        finish: () => act(() => {
+            // A bare EOF means the answer was interrupted.
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+        }),
+    };
+}
+
 describe("project side chat menu", () => {
     it("closes the side chat from the main chat and offers opening it again", async () => {
         await renderWorkspace();
@@ -940,17 +972,8 @@ describe("project chat workspace lifecycle", () => {
     });
 
     it("updates the URL before the first response arrives while preserving the workspace and live stream", async () => {
-        let stream!: ReadableStreamDefaultController<Uint8Array>;
-        const encoder = new TextEncoder();
-        state.streamProjectChat.mockResolvedValue(
-            new Response(
-                new ReadableStream<Uint8Array>({
-                    start(controller) {
-                        stream = controller;
-                    },
-                }),
-            ),
-        );
+        const body = controllableStream();
+        state.streamProjectChat.mockResolvedValue(body.response);
         await renderWorkspace();
         fireEvent.click(screen.getByRole("button", { name: "Open draft" }));
         const panel = screen.getByRole("tabpanel", { name: "Draft.docx" });
@@ -958,13 +981,7 @@ describe("project chat workspace lifecycle", () => {
         fireEvent.click(screen.getByTitle("Collapse explorer"));
         fireEvent.click(screen.getByRole("button", { name: "Send question" }));
         await waitFor(() => expect(state.streamProjectChat).toHaveBeenCalled());
-        act(() => {
-            stream.enqueue(
-                encoder.encode(
-                    'data: {"type":"chat_id","chatId":"created-chat"}\n\n',
-                ),
-            );
-        });
+        await body.send('data: {"type":"chat_id","chatId":"created-chat"}\n\n');
         await waitFor(() =>
             expect(
                 screen.getByRole("button", { name: "Send question" }),
@@ -993,20 +1010,14 @@ describe("project chat workspace lifecycle", () => {
         expect(window.location.pathname).toBe(
             "/projects/p1/assistant/chat/created-chat",
         );
-        act(() => {
-            stream.enqueue(
-                encoder.encode(
-                    'data: {"type":"content_delta","text":"First answer"}\n\n',
-                ),
-            );
-        });
+        await body.send('data: {"type":"content_delta","text":"First answer"}\n\n');
         await waitFor(() =>
             expect(screen.getByText("First answer")).toBeVisible(),
         );
         expect(
             screen.getByRole("button", { name: "Send question" }),
         ).toBeDisabled();
-        act(() => stream.close());
+        await body.finish();
         await waitFor(() =>
             expect(
                 screen.getByRole("button", { name: "Send question" }),
@@ -1093,34 +1104,6 @@ it.each(["Budget.xlsx", "Budget"])(
 );
 
 describe("leaving a project chat mid-stream", () => {
-    /**
-     * A response body that reports whether the page cancelled its reader.
-     * Cancelling closes the socket, and the backend reads a closed socket as
-     * Stop: it persists a truncated "Cancelled by user." answer.
-     */
-    function controllableStream() {
-        let controller!: ReadableStreamDefaultController<Uint8Array>;
-        const state = { cancelled: false };
-        const encoder = new TextEncoder();
-        const response = new Response(
-            new ReadableStream<Uint8Array>({
-                start(c) {
-                    controller = c;
-                },
-                cancel() {
-                    state.cancelled = true;
-                },
-            }),
-        );
-        return {
-            response,
-            state,
-            send: (frame: string) =>
-                act(() => controller.enqueue(encoder.encode(frame))),
-            close: () => act(() => controller.close()),
-        };
-    }
-
     const requestSignal = () =>
         (state.streamProjectChat.mock.calls[0][0] as { signal: AbortSignal })
             .signal;
@@ -1190,7 +1173,7 @@ describe("leaving a project chat mid-stream", () => {
         await body.send(
             'data: {"type":"content_delta","text":" and the rest"}\n\n',
         );
-        await body.close();
+        await body.finish();
         expect(body.state.cancelled).toBe(false);
         // Radix opens on pointerdown, not click.
         fireEvent.pointerDown(
@@ -1312,7 +1295,7 @@ describe("leaving a project chat mid-stream", () => {
         expect(
             await screen.findByText("First answer continues and the rest"),
         ).toBeVisible();
-        await body.close();
+        await body.finish();
         await waitFor(() =>
             expect(
                 screen.getByRole("button", { name: "Send question" }),
@@ -1351,7 +1334,7 @@ describe("leaving a project chat mid-stream", () => {
         await body.send(
             'data: {"type":"content_delta","text":" and the rest"}\n\n',
         );
-        await body.close();
+        await body.finish();
         expect(body.state.cancelled).toBe(false);
         expect(screen.queryByText(/First answer/)).not.toBeInTheDocument();
         expect(screen.queryByText(/and the rest/)).not.toBeInTheDocument();

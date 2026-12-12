@@ -5,13 +5,16 @@ import type { Document } from "@/app/components/shared/types";
 import type { DocumentVersion } from "@/app/lib/mikeApi";
 import { DocumentSidePanel } from "./DocumentSidePanel";
 
+vi.mock("@/app/components/shared/views/PdfView", () => ({ PdfView: () => null }));
+vi.mock("@/app/components/shared/views/SpreadsheetView", () => ({ SpreadsheetView: () => null }));
+
 // Stand in for a viewer whose context menu portals to document.body.
 vi.mock("@/app/components/shared/views/DocxView", () => ({
     DocxView: () =>
         createPortal(<button type="button">Viewer menu item</button>, document.body),
 }));
 
-const doc: Document = {
+const doc = {
     id: "doc-1",
     project_id: "project-1",
     filename: "agreement.docx",
@@ -23,7 +26,7 @@ const doc: Document = {
     structure_tree: null,
     status: "ready",
     created_at: "2026-09-27T00:00:00Z",
-};
+} satisfies Document;
 
 function renderPanel(
     onClose = vi.fn(),

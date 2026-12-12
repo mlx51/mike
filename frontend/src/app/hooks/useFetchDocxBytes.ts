@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { getDocumentFileUrl } from "@/app/lib/mikeApi";
-import { authenticatedFetch } from "@/app/lib/authEvents";
+import { readDocumentResponse } from "@/app/lib/downloadDocument";
 
 export interface FetchDocxResult {
     bytes: ArrayBuffer | null;
@@ -102,11 +102,11 @@ export function useFetchDocxBytes(
                 const generation = generations.get(documentId) ?? 0;
                 // Stream bytes through the backend (avoids CORS on R2
                 // signed URLs).
-                const bin = await authenticatedFetch(url, {
-                    signal: cacheBytes ? undefined : controller.signal,
-                });
-                if (!bin.ok) throw new Error(`HTTP ${bin.status}`);
-                const buf = await bin.arrayBuffer();
+                const buf = await readDocumentResponse(
+                    url,
+                    (response) => response.arrayBuffer(),
+                    cacheBytes ? undefined : controller.signal,
+                );
                 if (cacheBytes && generation === (generations.get(documentId) ?? 0)) retainBytes(key, buf);
                 return buf;
             })();

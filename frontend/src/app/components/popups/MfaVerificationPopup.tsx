@@ -239,10 +239,9 @@ export function VerificationCodeInput({
     useEffect(() => {
         if (!autoFocus || disabled) return;
         const focusTimer = window.setTimeout(() => {
-            const firstEmptyIndex = digits.findIndex((digit) => !digit);
-            inputsRef.current[
-                firstEmptyIndex === -1 ? 0 : firstEmptyIndex
-            ]?.focus();
+            const inputs = inputsRef.current;
+            const target = inputs.find((input) => input && !input.value) ?? inputs[0];
+            target?.focus();
         }, 0);
         return () => window.clearTimeout(focusTimer);
     }, [autoFocus, disabled]);

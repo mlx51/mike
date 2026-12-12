@@ -61,6 +61,36 @@ afterEach(() => {
 });
 
 describe("stream runs", () => {
+    it("dispatches a pending call once, handing it over only when its reader leaves", () => {
+        const run = start();
+        const first = fakeResponse();
+        const second = fakeResponse();
+        const late = fakeResponse();
+        attachStreamRunSse(first as unknown as Response, run);
+        attachStreamRunSse(second as unknown as Response, run);
+        let pending = true;
+        run.write("data: call\n\n", { exclusive: true, replay: () => pending });
+        run.write("data: progress\n\n");
+        attachStreamRunSse(late as unknown as Response, run);
+        expect(first.chunks).toHaveLength(2);
+        expect(second.chunks).toEqual(["id: 2\ndata: progress\n\n"]);
+        expect(late.chunks).toEqual(second.chunks);
+        first.close();
+        expect(second.chunks[1]).toEqual("id: 1\ndata: call\n\n");
+        pending = false;
+        second.close();
+        expect(late.chunks).toHaveLength(1);
+    });
+
+    it("hands a failed exclusive write to the next available reader, even past its cursor", () => {
+        const run = start();
+        run.subscribe(1, { write: () => { throw new Error("gone"); }, end: vi.fn() });
+        run.write("data: call\n\n", { exclusive: true, replay: () => true });
+        const next = fakeResponse();
+        attachStreamRunSse(next as unknown as Response, run, 2);
+        expect(next.chunks).toEqual(["id: 1\ndata: call\n\n"]);
+    });
+
     it("survives the requesting response closing and only stops on stop()", () => {
         const run = start();
         const res = fakeResponse();

@@ -9,22 +9,14 @@ import { normalizeWithMap, type NormalizeOptions } from "./tools/documentOps";
 const PAGE_BREAK_SENTINEL = "[[PAGE_BREAK]]";
 const ELLIPSIS_PATTERN = /\.{3}|…/;
 
-// Cross-page quote fragments should straddle one page boundary, but extracted
+// Quoted fragments should be near each other, but extracted
 // text may place headers, footers, or footnotes between them. Keep the bound
 // deliberately generous while refusing to join passages from distant pages.
-const MAX_PAGE_BREAK_SPAN_CHARS = 5_000;
+const MAX_FRAGMENT_GAP_CHARS = 5_000;
 
 // Repeated phrases require trying later occurrences when an early match cannot
 // form a valid chain. Bound that search and fail closed on pathological input.
 const MAX_LOCATE_ATTEMPTS = 64;
-
-// Source-text sentinels returned by readDocumentContent when a document can't
-// be read. Treat these as "no source" so every quote falls back to unverified
-// rather than false-negative matching against the literal error string.
-const UNREADABLE_SOURCES = new Set([
-  "Document could not be read.",
-  "Document not found.",
-]);
 
 type QuoteLocation = { start: number; end: number; excerpt: string };
 type QuoteVerificationResult = QuoteVerification & {
@@ -228,7 +220,7 @@ function locateNormalized(
 /**
  * Verify a single model quote against the source text, returning the
  * per-quote verification record. Cross-page quotes and quotes abbreviated with
- * `...` or `…` are split and each segment verified independently; char offsets
+ * `...` or `…` must match in order within a bounded gap. Char offsets
  * are only attached for contiguous single-segment quotes.
  */
 export function verifyQuoteAgainstSource(
@@ -236,81 +228,32 @@ export function verifyQuoteAgainstSource(
   quote: string,
   prepared = prepareSource(source),
 ): QuoteVerificationResult {
-  if (!source || UNREADABLE_SOURCES.has(source)) {
+  if (!source) {
     return { verified: false, needs_correction: false };
   }
 
-  if (quote.includes(PAGE_BREAK_SENTINEL)) {
-    const segments = quote
-      .split(PAGE_BREAK_SENTINEL)
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0);
-    if (!segments.length) return { verified: false, needs_correction: false };
-
-    // Verify each segment independently (segments may contain ellipsis,
-    // handled recursively by the ellipsis branch below).
-    const verified = segments.map((seg) =>
-      verifyQuoteAgainstSource(source, seg, prepared),
-    );
-    if (verified.some((result) => !result.verified)) {
+  if (quote.includes(PAGE_BREAK_SENTINEL) || ELLIPSIS_PATTERN.test(quote)) {
+    // Use one ordered search even when a page itself contains omissions.
+    // The excerpts must come from the same occurrences that passed the check.
+    const pages = quote.split(PAGE_BREAK_SENTINEL)
+      .map((page) => page.trim())
+      .filter(Boolean)
+      .map((page) => page.split(ELLIPSIS_PATTERN)
+        .map((part) => part.trim())
+        .filter((part) => /[\p{L}\p{N}]/u.test(part)));
+    if (!pages.length || pages.some((page) => !page.length)) {
       return { verified: false, needs_correction: false };
     }
-
-    // Enforce document order and proximity across every plain-text fragment.
-    // Including all ellipsis fragments makes the next page begin after the
-    // preceding page segment's complete matched span, not merely its start.
-    const anchorSegments = segments.flatMap((segment) => {
-      const fragments = segment
-        .split(ELLIPSIS_PATTERN)
-        .map((fragment) => fragment.trim())
-        .filter((fragment) => /[\p{L}\p{N}]/u.test(fragment));
-      return fragments.length > 0 ? fragments : [segment];
-    });
-    const anchors = locateSegmentsInOrder(
-      prepared,
-      anchorSegments,
-      MAX_PAGE_BREAK_SPAN_CHARS,
-    );
-    if (!anchors) {
-      return { verified: false, needs_correction: false };
-    }
-
+    const fragments = pages.flat();
+    const matches = locateSegmentsInOrder(prepared, fragments, MAX_FRAGMENT_GAP_CHARS);
+    if (!matches) return { verified: false, needs_correction: false };
+    let index = 0;
     return {
       verified: true,
-      needs_correction: verified.some((result) => result.needs_correction),
-      source_excerpt: verified
-        .map((result, index) => result.source_excerpt ?? segments[index])
+      needs_correction: matches.some((match, i) => match.excerpt !== fragments[i]),
+      source_excerpt: pages
+        .map((page) => page.map(() => matches[index++].excerpt).join(" ... "))
         .join(` ${PAGE_BREAK_SENTINEL} `),
-    };
-  }
-
-  // The document viewers treat ASCII and Unicode ellipses as omission
-  // separators and highlight each quoted segment independently. Mirror that
-  // behavior here so a legitimate abbreviated quote is not rejected merely
-  // because text was intentionally omitted between its verbatim segments.
-  if (ELLIPSIS_PATTERN.test(quote)) {
-    const segments = quote
-      .split(ELLIPSIS_PATTERN)
-      .map((segment) => segment.trim())
-      // Match the viewers' normalization: punctuation-only remnants (for
-      // example, the fourth dot in "....") do not form quoted segments.
-      .filter((segment) => /[\p{L}\p{N}]/u.test(segment));
-    if (!segments.length) return { verified: false, needs_correction: false };
-    const located = segments.map((segment) => ({
-      segment,
-      location: locateQuote(source, segment, prepared),
-    }));
-    if (located.some(({ location }) => !location)) {
-      return { verified: false, needs_correction: false };
-    }
-    return {
-      verified: true,
-      needs_correction: located.some(
-        ({ segment, location }) => location!.excerpt !== segment,
-      ),
-      source_excerpt: located
-        .map(({ location }) => location!.excerpt)
-        .join(" ... "),
     };
   }
 

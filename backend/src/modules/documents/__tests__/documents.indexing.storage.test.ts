@@ -60,7 +60,7 @@ async function runJob() {
     { table: "document_version_texts", op: "update", data: { version_id: "v1" } },
     // The handler's own failure record (only on a confirmed missing object).
     ...(respondsMissing ? [{ table: "document_version_texts", op: "update", data: [{ version_id: "v1" }] }] : []),
-    { table: "db_jobs", op: "update" },
+    { table: "db_jobs", op: "update", data: [{ id: job.id }] },
     ...(respondsMissing ? [{ table: "document_version_texts", op: "update" }] : []),
   ]);
   await processClaimedJob(fake.db, { "document.extract_text": handleDocumentExtractText }, job, { "document.extract_text": markDocumentTextFailed });

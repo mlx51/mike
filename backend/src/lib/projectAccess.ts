@@ -319,7 +319,9 @@ export async function listProjectAdminContacts(
         const key = contact.email ?? `id:${contact.user_id}`;
         if (!key || seenEmails.has(key)) return;
         seenEmails.add(key);
-        contacts.push(contact);
+        // The organization roster is paged by user ID, not by contact priority.
+        if (contact.source === "creator") contacts.unshift(contact);
+        else contacts.push(contact);
     };
 
     if (project.org_id) {

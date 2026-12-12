@@ -114,6 +114,8 @@ describe("TRChatPanel citations", () => {
             ref: 1,
             col_index: 0,
             row_index: 2,
+            row_id: "r",
+            column_index: 7,
             col_name: "Rent",
             doc_name: "Lease A.pdf",
             quote: "Rent is $5,000 per month",
@@ -146,6 +148,6 @@ describe("TRChatPanel citations", () => {
         await user.click(screen.getByRole("button", { name: /1 step/ }));
         expect(screen.getByText("Recorded 1 citation from")).toBeVisible();
         await user.click(screen.getByRole("button", { name: "Lease A.pdf" }));
-        expect(onCitationClick).toHaveBeenCalledExactlyOnceWith(0, 2);
+        expect(onCitationClick).toHaveBeenCalledExactlyOnceWith(cell);
     });
 });

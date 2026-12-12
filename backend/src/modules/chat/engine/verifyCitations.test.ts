@@ -8,6 +8,7 @@ import { describe, it, expect, vi } from "vitest";
 vi.mock("../../../lib/supabase", () => ({ createServerSupabase: vi.fn() }));
 vi.mock("../../../lib/storage", () => ({ downloadFile: vi.fn() }));
 
+import { findTextMatches } from "./tools/documentOps";
 import {
   locateQuote,
   createQuoteVerifier,
@@ -50,6 +51,17 @@ describe("locateQuote", () => {
     expect(loc).not.toBeNull();
     expect(SOURCE.slice(loc!.start, loc!.end)).toBe(quote);
     expect(loc!.excerpt).toBe(quote);
+  });
+
+  it("keeps search and quote offsets aligned after expanding lowercase characters", () => {
+    const text = "İSTANBUL TİCARET ODASI. The governing law is Turkish law.";
+    const { hits } = findTextMatches({ text, query: "governing law", maxResults: 1, contextChars: 0 });
+    expect(hits[0].excerpt).toBe("governing law");
+    expect(locateQuote(text, "the governing law is turkish law")).toEqual({
+      start: text.indexOf("The"),
+      end: text.length - 1,
+      excerpt: "The governing law is Turkish law",
+    });
   });
 
   it("returns null when the quote is absent", () => {
@@ -179,6 +191,10 @@ describe("verifyQuoteAgainstSource", () => {
     ["see pp. 3\u20137 of the report", "see pp. 37 of the report"],
     ["Case No. 21-1234 was filed", "Case No. 211234 was filed"],
     ["dated 2024-01-15 below", "dated 20240115 below"],
+    ["The Buyer shall pay within 1.5 days.", "pay within 15 days"],
+    ["Section 2.1 Payment", "Section 21 Payment"],
+    ["The price is 1,5 euros", "The price is 15 euros"],
+    ["The price is 15 euros", "The price is 1.5 euros"],
   ])("%j quoted as %j must NOT verify", (source, quote) => {
     expect(verifyQuoteAgainstSource(source, quote).verified).toBe(false);
   });
@@ -249,7 +265,7 @@ describe("verifyQuoteAgainstSource", () => {
   });
 
   it.each(["...", "…"])(
-    "ellipsis-separated quote using %s verifies each excerpt independently",
+    "ellipsis-separated quote using %s verifies nearby excerpts in order",
     (ellipsis) => {
       const quote = `The Tenant shall pay rent${ellipsis}The Landlord may terminate this Lease`;
       const v = verifyQuoteAgainstSource(SOURCE, quote);
@@ -259,6 +275,21 @@ describe("verifyQuoteAgainstSource", () => {
       );
     },
   );
+
+  it.each(["...", "…"])("rejects reversed or distant omissions marked with %s", (ellipsis) => {
+    const source = `The Supplier shall not be liable. ${"x".repeat(6_000)} The Customer shall indemnify the Supplier.`;
+    expect(verifyQuoteAgainstSource(source, `indemnify the Supplier${ellipsis}The Customer shall`).verified).toBe(false);
+    expect(verifyQuoteAgainstSource(source, `The Supplier shall${ellipsis}indemnify the Supplier`).verified).toBe(false);
+  });
+
+  it("quotes the occurrence that satisfies the omission order and gap", () => {
+    const source = `First phrase. ${"x".repeat(6_000)} FIRST PHRASE and last phrase.`;
+    expect(verifyQuoteAgainstSource(source, "First phrase...last phrase")).toMatchObject({
+      verified: true,
+      needs_correction: true,
+      source_excerpt: "FIRST PHRASE ... last phrase",
+    });
+  });
 
   it("ellipsis-separated quote with a missing excerpt → unverified", () => {
     const quote =

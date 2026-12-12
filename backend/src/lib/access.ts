@@ -324,7 +324,7 @@ export async function getProjectGrantRole(
 export async function resolveContentOrgId(
     db: Db,
     params: { projectId?: string | null },
-): Promise<{ ok: true; orgId: string | null } | { ok: false; detail: string }> {
+): Promise<{ ok: true; orgId: string | null } | { ok: false; detail: string; missing?: true }> {
     if (!params.projectId) return { ok: true, orgId: null };
     const { data, error } = await db
         .from("projects")
@@ -340,6 +340,7 @@ export async function resolveContentOrgId(
     if (!data)
         return {
             ok: false,
+            missing: true,
             detail: "Project not found",
         };
     return {
@@ -535,6 +536,17 @@ export function creatorScopedAllowed(
     return !creatorId && can(access.projectRole, "container.delete");
 }
 
+/** Replacing, moving or deleting a document or version requires current edit
+ * access. Skill assets follow the skill's content role. Other documents also
+ * require the creator or, for a departed creator, the container's owner. */
+export function canManageDocument(
+    access: { isCreator: boolean; projectRole: ProjectRole },
+    doc: { user_id: string | null; skill_id?: string | null },
+): boolean {
+    return can(access.projectRole, "content.edit") &&
+        (!!doc.skill_id || creatorScopedAllowed(access, doc.user_id));
+}
+
 /** Build the ResourceAccess for a derived project role. */
 function resourceAccessFor(
     projectRole: ProjectRole,
@@ -593,6 +605,7 @@ async function organizationResourceAccess(
 
 type SkillRow = {
     id: string;
+    creator_authored?: boolean;
     user_id: string | null;
     org_id?: string | null;
     visibility?: string | null;
@@ -617,7 +630,7 @@ export async function checkSkillAccess(
 ): Promise<SkillAccess> {
     const { data } = await db
         .from("skills")
-        .select("id, user_id, org_id, visibility, archived_at")
+        .select("id, user_id, org_id, visibility, archived_at, creator_authored")
         .eq("id", skillId)
         .maybeSingle();
     if (!data || data.archived_at) return { ok: false };
@@ -672,9 +685,25 @@ export async function checkSkillAccess(
 }
 
 /**
+ * Organization-wide skills run in other members' assistants. Being a
+ * member (even with a named edit grant) must not confer the power to change
+ * the instructions or their assets. Preserve explicit grants on private
+ * skills and any narrower role assigned to an admin.
+ */
+export function canEditPublishedSkill(access: { isCreator: boolean; orgRole: OrgRole | null }): boolean {
+    return access.isCreator || isOrgAdmin(access.orgRole);
+}
+
+export function skillContentRole(access: Extract<SkillAccess, { ok: true }>): ProjectRole {
+    return access.skill.visibility === "organization" && !canEditPublishedSkill(access)
+        ? "viewer"
+        : access.projectRole;
+}
+
+/**
  * Check whether the current user can access a document the caller has
  * already loaded (saves a round-trip vs. having the helper re-fetch).
- * Project and skill documents inherit their container role exactly.
+ * Project and skill documents inherit their container content permissions.
  * `isCreator` remains row provenance: a project Owner is not the creator of a
  * colleague's document, while that colleague does not gain extra permissions
  * beyond the inherited container role.
@@ -715,7 +744,7 @@ export async function ensureDocAccess(
         );
         return access.ok
             ? resourceAccessFor(
-                  access.projectRole,
+                  skillContentRole(access),
                   access.orgRole,
                   !!doc.user_id && doc.user_id === userId,
               )

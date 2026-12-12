@@ -32,11 +32,13 @@ vi.mock("../../../lib/storage", async (importOriginal) => ({
 vi.mock("../../../lib/queue/conversionQueue", () => ({
   enqueueConversion: mocks.enqueueConversion,
 }));
+import { scriptedDb } from "../../../__tests__/helpers/scriptedDb";
 import { AppError } from "../../../lib/appError";
 import { diagnosticErrorTags } from "../../../lib/observability/sentryPrivacy";
 import { StorageOperationError } from "../../../lib/storage";
 import {
   createVersionFromDocument,
+  renameVersion,
   deleteVersion,
 } from "../documents.versions";
 const args = {
@@ -49,7 +51,7 @@ const args = {
 const access = (
   role: ProjectRole = "owner",
   creator = true,
-  project = "target-project",
+  project: string | null = "target-project",
   skill: string | null = null,
 ) => ({
   ok: true,
@@ -81,6 +83,7 @@ beforeEach(() => {
   vi.stubEnv("ASYNC_DOCUMENT_CONVERSION", "true");
   mocks.access.mockResolvedValue(access());
   mocks.active.mockResolvedValue({
+    id: "source-v1",
     storage_path: "source/key",
     pdf_storage_path: "source/pdf",
     filename: "Clause.docx",
@@ -93,9 +96,9 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 describe("version copy caller policy", () => {
   it("copies across projects without deleting source and preserves the narrow response", async () => {
-    mocks.access
-      .mockResolvedValueOnce(access())
-      .mockResolvedValueOnce(access("viewer", false, "source-project"));
+    mocks.access.mockImplementation(async id =>
+      id === "target" ? access() : access("viewer", false, "source-project"),
+    );
     const fake = db();
     expect(await createVersionFromDocument(args, fake.db)).toEqual({
       ok: true,
@@ -108,6 +111,8 @@ describe("version copy caller policy", () => {
       },
     });
     expect(mocks.access.mock.calls.map((call) => call.slice(0, 3))).toEqual([
+      ["target", "actor", undefined],
+      ["source", "actor", undefined],
       ["target", "actor", undefined],
       ["source", "actor", undefined],
     ]);
@@ -133,7 +138,20 @@ describe("version copy caller policy", () => {
     expect(await createVersionFromDocument(args, fake.db)).toMatchObject({
       ok: true,
     });
-    expect(mocks.deleteSource).toHaveBeenCalledWith(fake.db, "source");
+    expect(mocks.deleteSource).toHaveBeenCalledWith(fake.db, "source", "source-v1");
+  });
+  it("refuses to move a skill upload after its creator becomes a Viewer", async () => {
+    mocks.access
+      .mockResolvedValueOnce(access("owner", true, null))
+      .mockResolvedValueOnce(access("viewer", true, null, "skill"));
+    const fake = db();
+    expect(await createVersionFromDocument(args, fake.db)).toMatchObject({
+      ok: false,
+      kind: "source_forbidden",
+    });
+    expect(mocks.active).not.toHaveBeenCalled();
+    expect(fake.rpc).not.toHaveBeenCalled();
+    expect(mocks.deleteSource).not.toHaveBeenCalled();
   });
   it.each(["target viewer", "missing source", "source owned by another user"])(
     "rejects %s before writing bytes",
@@ -332,4 +350,30 @@ describe("version deletion caller policy", () => {
       ).toMatchObject({ ok: false, kind });
     },
   );
+});
+
+describe("version names", () => {
+  const target = { ...args, versionId: "v1" };
+
+  it("rejects blank names without writing a null filename", async () => {
+    const fake = scriptedDb([]);
+    expect(await renameVersion({ ...target, rawFilename: "  " }, fake.db)).toMatchObject({ ok: false, status: 400 });
+    fake.done();
+  });
+
+  it("uses the version's stored type, even after an extensionless rename", async () => {
+    const fake = scriptedDb([
+      { table: "document_versions", data: { filename: "SPA v2.1", file_type: "docx" } },
+      { table: "document_versions", op: "update", data: row },
+    ]);
+    expect(await renameVersion({ ...target, rawFilename: "SPA v2.2" }, fake.db)).toMatchObject({ ok: true });
+    expect(fake.calls[1].payload).toEqual({ filename: "SPA v2.2.docx" });
+    fake.done();
+  });
+
+  it("retains a dotted title when copying another file as a version", async () => {
+    const fake = db();
+    await createVersionFromDocument({ ...args, requestedFilename: "SPA v2.1" }, fake.db);
+    expect(fake.rpc.mock.calls[0][1].p_version.filename).toBe("SPA v2.1.docx");
+  });
 });

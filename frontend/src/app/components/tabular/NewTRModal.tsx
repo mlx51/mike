@@ -6,8 +6,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Loader2, Upload } from "lucide-react";
 import type { Document, Folder, Project, Skill } from "../shared/types";
 import {
-    UploadBatchError,
-    failedUploadMessage,
     getProject,
     listSkills,
     uploadProjectDocuments,
@@ -19,7 +17,7 @@ import {
     useWorkspace,
     useWorkspaceOrgId,
 } from "@/app/contexts/WorkspaceContext";
-import { notifyError, userFacingApiError } from "@/app/lib/userFacingError";
+import { reportUploadFault, notifyError, userFacingApiError } from "@/app/lib/userFacingError";
 import {
     SUPPORTED_DOCUMENT_ACCEPT,
     combineUploadWarnings,
@@ -33,6 +31,7 @@ import { FieldLabel, FormTextInput } from "../ui/form-field";
 import { ToggleSwitchUI } from "@mike/ui";
 import { ModelToggle } from "../assistant/ModelToggle";
 import {
+    collectUploadOutcomes,
     isRouterModelSelected,
     type NoModelsReason,
 } from "@mike/client";
@@ -126,7 +125,7 @@ function NewTRModalForWorkspace({
     const modelRouterSelections = useModelRouterSelections();
     const configuredModels = useConfiguredModels();
     const configuredModelIds = useMemo(
-        () => configuredModels.map((model) => model.id),
+        () => configuredModels?.map((model) => model.id),
         [configuredModels],
     );
 
@@ -426,20 +425,11 @@ function NewTRModalForWorkspace({
                 : underProject
                   ? selectedProjectId
                   : undefined;
-            const outcomes = uploadProjectId
-                ? await uploadProjectDocuments(
-                      uploadProjectId,
-                      supported.map((file) => ({ file })),
-                  )
-                : await uploadStandaloneDocuments(
-                      supported.map((file) => ({ file })),
-                      undefined,
-                      workspace,
-                  );
-            const uploaded = outcomes.flatMap((outcome) =>
-                outcome.status === "completed" && outcome.result
-                    ? [outcome.result]
-                    : [],
+            const inputs = supported.map((file) => ({ file }));
+            const { uploaded, failureMessage } = await collectUploadOutcomes(
+                uploadProjectId
+                    ? uploadProjectDocuments(uploadProjectId, inputs)
+                    : uploadStandaloneDocuments(inputs, undefined, workspace),
             );
             if (uploadProjectId) {
                 setProjectDocs((prev) => [...uploaded, ...prev]);
@@ -447,28 +437,18 @@ function NewTRModalForWorkspace({
                 setExtraStandaloneDocs((prev) => [...uploaded, ...prev]);
             }
             setSelectedDocuments((prev) => appendMissingById(prev, uploaded));
-            // Files that never became documents cannot be attached to the
-            // review, so say which ones instead of leaving the picker looking
-            // as though the upload simply produced nothing.
-            if (uploaded.length < outcomes.length) {
-                setUploadError(
-                    combineUploadWarnings(
-                        unsupportedWarning,
-                        failedUploadMessage(outcomes),
-                    ),
-                );
+            if (failureMessage) {
+                setUploadError(combineUploadWarnings(unsupportedWarning, failureMessage));
             }
         } catch (err) {
-            console.error("Upload failed:", err);
+            reportUploadFault(err);
             setUploadError(
                 combineUploadWarnings(
                     unsupportedWarning,
-                    err instanceof UploadBatchError
-                        ? failedUploadMessage(err.outcomes)
-                        : userFacingApiError(
-                              err,
-                              "The selected files could not be uploaded. Please try again.",
-                          ),
+                    userFacingApiError(
+                        err,
+                        "The selected files could not be uploaded. Please try again.",
+                    ),
                 ),
             );
         } finally {

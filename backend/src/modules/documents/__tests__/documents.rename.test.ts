@@ -94,11 +94,14 @@ describe("shared document rename", () => {
 
   it.each([
     ["  Renamed  ", "Original.PDF", "Renamed.PDF"],
-    ["Renamed.docx", "Original.pdf", "Renamed.docx"],
+    ["Renamed.docx", "Original.pdf", "Renamed.docx.pdf"],
     ["Renamed", "No extension", "Renamed"],
-    ["x".repeat(210), "Original.pdf", "x".repeat(200) + ".pdf"],
+    ["x".repeat(230), "Original.pdf", "x".repeat(230) + ".pdf"],
+    ["x".repeat(255), "Original.pdf", "x".repeat(251) + ".pdf"],
+    ["SPA v2.1", "Original.docx", "SPA v2.1.docx"],
+    ["NDA 12.03.2024", "Original.docx", "NDA 12.03.2024.docx"],
   ])(
-    "preserves existing filename policy for %s",
+    "preserves the title and source extension for %s",
     async (filename, current, expected) => {
       const fake = happyDb(expected, current);
       await renameDocument(fake.db, { ...args, filename });

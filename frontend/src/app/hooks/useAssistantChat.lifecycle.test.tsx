@@ -1,3 +1,7 @@
+import { inspectApiRequestInit } from "@/__tests__/inspectApiRequestInit";
+
+inspectApiRequestInit();
+
 /**
  * Stream lifecycle tests for useAssistantChat: who is allowed to kill an
  * in-flight answer.
@@ -75,6 +79,7 @@ function controllableSseResponse() {
             await flush();
         },
         close: async () => {
+            push("data: [DONE]\n\n");
             close();
             await flush();
         },

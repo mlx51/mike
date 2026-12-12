@@ -2,6 +2,7 @@
 // loading the finished artifact.
 //
 // Application service invoked by the user HTTP entrypoint.
+import { createHash } from "node:crypto";
 import { AUDIT_EXPORT_LIMIT, canReadOrgAudit, parseQuery, type AuditQuery } from "../../lib/auditExport";
 import { enqueueDbJob } from "../../lib/dbq/enqueue";
 import { EXPORT_TYPES, MAX_ZIP_EXPORT_DOCUMENTS, type ExportType, } from "./exportContracts";
@@ -92,21 +93,20 @@ export async function startUserExport(
     if (orgId && !(await canReadOrgAudit(db, userId, orgId)))
         return { ok: false, forbidden: true, detail: "Only organization owners and admins can export its audit log." };
     try {
-        // Deduped per (user, type, workspace) for the Settings exports: double
-        // clicks and impatient retries collapse into the already-running
-        // build. The filtered exports opt out — two requests differing
-        // only in their filters or selection are different artifacts.
-        // Each workspace's export is its own artifact.
-        const dedupeKey =
-            type === "audit-csv" || type === "documents-zip"
-                ? undefined
-                : `export:${userId}:${type}:${typeof payload.orgId === "string" ? payload.orgId : "personal"}`;
-        const out = await enqueueDbJob(db, {
+        // A retry should reattach to the same live build. Filtered exports
+        // include their validated inputs so different selections cannot mix.
+        const scope = type === "audit-csv" || type === "documents-zip"
+            ? createHash("sha256").update(JSON.stringify(payload)).digest("hex")
+            : typeof payload.orgId === "string" ? payload.orgId : "personal";
+        const schedule = () => enqueueDbJob(db, {
             kind: "export.build",
             payload,
-            dedupeKey,
+            dedupeKey: `export:${userId}:${type}:${scope}`,
             maxAttempts: 3,
         });
+        let out = await schedule();
+        // The previous build may have finished between conflict and lookup.
+        if (out.deduped && !out.id) out = await schedule();
         if (!out.id)
             return {
                 ok: false,

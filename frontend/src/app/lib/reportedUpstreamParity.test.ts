@@ -15,6 +15,10 @@ describe("server-reported 5xx codes", () => {
         "BACKEND_REPORTING_OWNER",
         "UPSTREAM_UNAVAILABLE_CODE",
         "UPSTREAM_UNAVAILABLE_MESSAGE",
+        "API_KEYS_UNAVAILABLE_CODE",
+        "API_KEYS_UNAVAILABLE_MESSAGE",
+        "PROVIDER_CATALOG_UNAVAILABLE_CODE",
+        "PROVIDER_CATALOG_UNAVAILABLE_MESSAGE",
         "SCHEMA_OUT_OF_DATE_CODE",
         "SCHEMA_OUT_OF_DATE_MESSAGE",
     ] as const)("%s matches between backend/src/lib/reportedUpstreamCodes.ts and @mike/client", (name) => {

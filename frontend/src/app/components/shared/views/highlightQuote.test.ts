@@ -1,3 +1,4 @@
+import { highlightDocxQuote, QUOTE_HIGHLIGHT_CLASS } from "./highlightDocxQuote";
 import { describe, expect, it, vi } from "vitest";
 import { highlightQuote } from "./highlightQuote";
 
@@ -85,5 +86,57 @@ describe("highlightQuote", () => {
         await highlightQuote(textDivs, "Bob $200", readingOrder);
 
         expect(highlighted(container)).toEqual(["Bob", "200"]);
+    });
+});
+
+describe("citation highlights", () => {
+    it.each([
+        ["The Supplier shall indemnify the Customer against all losses.", "The Supplier shall indemnify the Customer against IP claims"],
+        ["30 dollars", "第五条 买方应在30日内付款"],
+        ["İstanbul 𐐀", "Обязанности покупателя"],
+        ["الشروط", "من دون أرقام"],
+    ])("highlights only the full quote after %s", async (prefix, quote) => {
+        const text = prefix + " " + quote;
+        const span = document.createElement("span");
+        span.textContent = text;
+        await highlightQuote([span], quote);
+        expect.soft(highlighted(span)).toEqual([quote]);
+        const root = document.createElement("div");
+        root.textContent = text;
+        expect(highlightDocxQuote(root, quote)?.textContent).toBe(quote);
+    });
+
+    it("keeps both omissions in one text span and in reading order", async () => {
+        const span = document.createElement("span");
+        span.textContent = "End. Start omitted End";
+        await highlightQuote([span], "Start...End");
+        expect(highlighted(span)).toEqual(["Start ", "End"]);
+    });
+});
+
+describe("numbers in citation highlights", () => {
+    it.each([
+        ["1.5", "15"],
+        ["15", "1.5"],
+        ["1,5", "15"],
+        ["1–5", "15"],
+    ])("distinguishes %s from %s across text runs", async (first, target) => {
+        const quote = `Payment in ${target} days`;
+        const text = `Payment in ${first} days. ${quote}`;
+        const root = document.createElement("div");
+        const spans = text.split(/([.,–])/).map((value) => {
+            const span = document.createElement("span");
+            span.textContent = value;
+            root.appendChild(span);
+            return span;
+        });
+        const opinion = root.cloneNode(true) as HTMLElement;
+        await highlightQuote(spans, quote);
+        expect.soft(highlighted(spans[0])).toEqual([]);
+        expect.soft(highlighted(root).join("")).toBe(quote);
+        highlightDocxQuote(opinion, quote);
+        expect.soft(opinion.firstElementChild?.querySelector(`.${QUOTE_HIGHLIGHT_CLASS}`)).toBeNull();
+        const marked = [...opinion.querySelectorAll(`.${QUOTE_HIGHLIGHT_CLASS}`)];
+        expect(marked.map(node => node.textContent).join("")).toBe(quote);
     });
 });

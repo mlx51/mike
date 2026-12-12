@@ -26,6 +26,7 @@ export interface WordChatDocumentReadEvent {
   type: "doc_read_start" | "doc_read";
   filename: string;
   documentId?: string;
+  interrupted?: boolean;
 }
 
 /**
@@ -69,6 +70,7 @@ export interface WordTurnHandlers {
     chatId?: string;
     turnId?: string;
     assistantMessageId?: string;
+    clientTools?: boolean;
   }) => void;
   /** Streams the model's user-visible reasoning summary in arrival order. */
   onReasoningDelta?: (text: string) => void;
@@ -88,6 +90,8 @@ export interface WordTurnHandlers {
    * citations frame; the final frame supersedes earlier partial ones.
    */
   onCitations?: (citations: unknown[]) => void;
+  /** A persisted transcript, never a batch of new Office commands. */
+  onCheckpoint?: (events: unknown[], citations: unknown[]) => void;
   /** The sequence number of each frame applied, for a reconnect's `from`. */
   onEventId?: (seq: number) => void;
 }
@@ -116,7 +120,9 @@ async function consumeTurnStream(
     res,
     (data) => {
       const d = data as Record<string, unknown>;
-      if (d.type === "content_delta" && typeof d.text === "string" && d.text) {
+      if (d.type === "turn_checkpoint" && Array.isArray(d.events)) {
+        params.onCheckpoint?.(d.events, Array.isArray(d.citations) ? d.citations : []);
+      } else if (d.type === "content_delta" && typeof d.text === "string" && d.text) {
         onText(d.text);
       } else if (
         d.type === "reasoning_delta" &&
@@ -134,7 +140,7 @@ async function consumeTurnStream(
             ? d.assistantMessageId
             : undefined;
         if (chatId || turnId || assistantMessageId) {
-          params.onMetadata?.({ chatId, turnId, assistantMessageId });
+          params.onMetadata?.({ chatId, turnId, assistantMessageId, clientTools: d.clientTools === true });
         }
       } else if (
         d.type === "client_tool_call" &&
@@ -171,6 +177,7 @@ async function consumeTurnStream(
         params.onDocumentRead?.({
           type: d.type,
           filename: d.filename,
+          ...(d.type === "doc_read" && d.error ? { interrupted: true } : {}),
           ...(typeof d.document_id === "string" && d.document_id
             ? { documentId: d.document_id }
             : {}),

@@ -49,10 +49,8 @@ function ToolbarButton({
       title={title}
       aria-label={title}
       aria-pressed={active}
-      onMouseDown={(event) => {
-        event.preventDefault();
-        onClick();
-      }}
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={onClick}
       className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-gray-600 transition-colors hover:bg-white hover:text-gray-900 ${
         active ? "bg-gray-200 text-gray-950 hover:bg-gray-200" : ""
       }`}
@@ -414,10 +412,8 @@ export function SkillPromptEditor({
                           aria-label={`Insert ${rows} by ${cols} table`}
                           onMouseEnter={() => setTablePickerSize({ rows, cols })}
                           onFocus={() => setTablePickerSize({ rows, cols })}
-                          onMouseDown={(event) => {
-                            event.preventDefault();
-                            insertTable(rows, cols);
-                          }}
+                          onMouseDown={(event) => event.preventDefault()}
+                          onClick={() => insertTable(rows, cols)}
                           className={`h-4 w-4 rounded-[3px] border ${
                             selected
                               ? "border-gray-700 bg-gray-800"

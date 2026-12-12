@@ -616,7 +616,7 @@ describe("playbooks page", () => {
             }),
           ],
         }),
-        { visibility: "private" },
+        { visibility: "private", expectedUpdatedAt: "2026-01-01T00:00:00.000Z" },
       ),
     );
     await waitFor(() => expect(update).toBeDisabled());
@@ -669,7 +669,7 @@ describe("playbooks page", () => {
           ],
           topics: playbook("pb-a", "Playbook A").content.topics,
         }),
-        { visibility: "private" },
+        { visibility: "private", expectedUpdatedAt: "2026-01-01T00:00:00.000Z" },
       ),
     );
   });
@@ -808,7 +808,7 @@ describe("playbooks page", () => {
           name: "Playbook B",
           description: "Supply terms",
         }),
-        { visibility: "private" },
+        { visibility: "private", expectedUpdatedAt: "2026-01-01T00:00:00.000Z" },
       ),
     );
     expect(screen.getByRole("link", { name: "Playbook B" })).toBeVisible();
@@ -2519,6 +2519,7 @@ describe("playbooks page", () => {
     await waitFor(() =>
       expect(updatePlaybook).toHaveBeenCalledWith("pb-a", expect.any(Object), {
         visibility: "private",
+        expectedUpdatedAt: "2026-01-01T00:00:00.000Z",
       }),
     );
     expect(reviewDocumentWithPlaybook).not.toHaveBeenCalled();

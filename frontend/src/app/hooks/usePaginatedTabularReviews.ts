@@ -1,11 +1,5 @@
-import {
-    useCallback,
-    useEffect,
-    useRef,
-    useState,
-    type Dispatch,
-    type SetStateAction,
-} from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { usePaginatedSelection } from "./usePaginatedSelection";
 import type { TabularReview } from "@/app/components/shared/types";
 import { listTabularReviewIds, listTabularReviews } from "@/app/lib/mikeApi";
 import { appendUniqueRows, paginationError, splitOverfetchedPage } from "@/app/lib/paginatedRows";
@@ -40,14 +34,8 @@ export function usePaginatedTabularReviews(options: {
     const [hasMore, setHasMore] = useState(true);
     const [error, setError] = useState<Error | null>(null);
     const [loadMoreError, setLoadMoreError] = useState<Error | null>(null);
-    const [selectingAllRequest, setSelectingAllRequest] = useState(false);
     const [retryVersion, setRetryVersion] = useState(0);
     const requestVersionRef = useRef(0);
-    // Select-all owns its own counter. requestVersionRef tracks the list
-    // query, and a search/scope/sort change bumps it while an ids request is
-    // still in flight — gating the "done" flag on that version left the
-    // header checkbox disabled until the next full reload.
-    const selectAllRequestRef = useRef(0);
     const loadingMoreRef = useRef(false);
     const loadMoreControllerRef = useRef<AbortController | null>(null);
     const loadedQueryRef = useRef<string | null>(null);
@@ -75,39 +63,21 @@ export function usePaginatedTabularReviews(options: {
         sortDirection ?? null,
         ownerUserId ?? null,
     ]);
-    const [selection, setSelection] = useState<{
-        queryKey: string;
-        ids: string[];
-    }>({ queryKey, ids: [] });
-    const selectedReviewIds =
-        selection.queryKey === queryKey ? selection.ids : [];
-  const setSelectedReviewIds: Dispatch<SetStateAction<string[]>> = useCallback(
-            (value) => {
-                setSelection((current) => {
-        const currentIds = current.queryKey === queryKey ? current.ids : [];
-        const ids = typeof value === "function" ? value(currentIds) : value;
-                    return { queryKey, ids };
-                });
-            },
-            [queryKey],
-        );
-    // Owner lookup for review ids that "select all matching" pulled in but
-    // that haven't been paged into `reviews` yet — bulk actions (e.g. delete)
-    // need the owning user_id without fetching each review's full payload.
-    const [selectAllOwners, setSelectAllOwners] = useState<{
-        queryKey: string;
-        ownerById: Record<string, string>;
-    }>({ queryKey, ownerById: {} });
-    const getReviewOwnerId = useCallback(
-        (id: string): string | undefined => {
-            const loaded = reviews.find((review) => review.id === id);
-            if (loaded) return loaded.user_id;
-            return selectAllOwners.queryKey === queryKey
-                ? selectAllOwners.ownerById[id]
-                : undefined;
-        },
-        [reviews, selectAllOwners, queryKey],
-    );
+    const {
+        selectedIds: selectedReviewIds,
+        setSelectedIds: setSelectedReviewIds,
+        getOwnerId: getReviewOwnerId,
+        selectAll,
+        selectingAll,
+        cancelSelectAll,
+    } = usePaginatedSelection({
+        rows: reviews,
+        hasMore,
+        queryKey,
+        selectionQueryPending,
+        errorMessage: "Unable to select all tabular reviews",
+        onError: setLoadMoreError,
+    });
 
     useEffect(() => {
         const requestKey = JSON.stringify([
@@ -170,7 +140,7 @@ export function usePaginatedTabularReviews(options: {
                 )
                     return;
                 console.error("[tabular reviews] failed to load", error);
-        setError(paginationError(error, "Unable to load tabular reviews"));
+                setError(paginationError(error, "Unable to load tabular reviews"));
                 if (!retainRows) setHasMore(false);
             })
             .finally(() => {
@@ -185,8 +155,10 @@ export function usePaginatedTabularReviews(options: {
         return () => {
             controller.abort();
             loadMoreControllerRef.current?.abort();
+            cancelSelectAll();
         };
     }, [
+        cancelSelectAll,
         projectId,
         retryVersion,
         retainOnRefresh,
@@ -226,9 +198,9 @@ export function usePaginatedTabularReviews(options: {
             });
             if (requestVersion !== requestVersionRef.current) return;
 
-      const nextPage = splitOverfetchedPage(rows, PAGE_SIZE);
-      loadedPagesRef.current += 1;
-      setReviews((current) => appendUniqueRows(current, nextPage.rows));
+            const nextPage = splitOverfetchedPage(rows, PAGE_SIZE);
+            loadedPagesRef.current += 1;
+            setReviews((current) => appendUniqueRows(current, nextPage.rows));
             setHasMore(nextPage.hasMore);
         } catch (error) {
             if (
@@ -236,9 +208,7 @@ export function usePaginatedTabularReviews(options: {
                 requestVersion === requestVersionRef.current
             ) {
                 console.error("[tabular reviews] failed to load more", error);
-        setLoadMoreError(
-          paginationError(error, "Unable to load tabular reviews"),
-        );
+                setLoadMoreError(paginationError(error, "Unable to load tabular reviews"));
             }
         } finally {
             if (
@@ -267,78 +237,21 @@ export function usePaginatedTabularReviews(options: {
         // Supersede pending responses immediately, including before React runs
         // the refresh effect after several activity notifications in one tick.
         requestVersionRef.current += 1;
+        cancelSelectAll();
         refreshingRef.current = true;
         setRetryVersion((current) => current + 1);
-    }, []);
+    }, [cancelSelectAll]);
     const retryIfPending = useCallback(() => {
         if (refreshingRef.current || loadingMoreRef.current) retry();
     }, [retry]);
 
-    // Selects every review matching the current filters, not just the page(s)
-    // already loaded — a plain "select loaded rows" checkbox is misleading
-    // once results span more than one page. Fetches only ids (+ owner), not
-    // full review payloads, since that's all a bulk selection needs.
-    const selectAllMatching = useCallback(async () => {
-        if (selectionQueryPending) return;
-
-        if (!hasMore) {
-            setSelectedReviewIds(reviews.map((review) => review.id));
-            return;
-        }
-
-        const requestVersion = requestVersionRef.current;
-        const selectAllRequest = ++selectAllRequestRef.current;
-        setSelectingAllRequest(true);
-        try {
-            const rows = await listTabularReviewIds(projectId, {
-                search: search || undefined,
-                workspace,
-                scope,
-                ownerUserId,
-            });
-            if (requestVersion !== requestVersionRef.current) return;
-
-            setSelectAllOwners({
-                queryKey,
-        ownerById: Object.fromEntries(rows.map((row) => [row.id, row.user_id])),
-            });
-            setSelectedReviewIds(rows.map((row) => row.id));
-        } catch (error) {
-            // Call sites fire this with `void`, so without a catch a failed
-            // id fetch is an unhandled rejection and the checkbox just
-            // silently does nothing. Surface it the way loadMore does.
-            if (requestVersion === requestVersionRef.current) {
-                console.error(
-                    "[tabular reviews] failed to select all matching",
-                    error,
-                );
-                setLoadMoreError(
-                    paginationError(
-                        error,
-                        "Unable to select all tabular reviews",
-                    ),
-                );
-            }
-        } finally {
-            // Clear for the request that set the flag, whatever the list
-            // query has moved on to meanwhile. A newer select-all owns the
-            // flag instead.
-            if (selectAllRequest === selectAllRequestRef.current) {
-                setSelectingAllRequest(false);
-            }
-        }
-    }, [
-        hasMore,
-        ownerUserId,
-        projectId,
-        queryKey,
-        reviews,
-        scope,
-        search,
+    const selectAllMatching = useCallback(() => selectAll((signal) => listTabularReviewIds(projectId, {
+        search: search || undefined,
         workspace,
-        selectionQueryPending,
-        setSelectedReviewIds,
-    ]);
+        scope,
+        ownerUserId,
+        signal,
+    })), [ownerUserId, projectId, scope, search, selectAll, workspace]);
 
     return {
         reviews,
@@ -354,7 +267,7 @@ export function usePaginatedTabularReviews(options: {
         selectedReviewIds,
         setSelectedReviewIds,
         selectAllMatching,
-        selectingAll: selectingAllRequest || selectionQueryPending,
+        selectingAll,
         getReviewOwnerId,
     };
 }

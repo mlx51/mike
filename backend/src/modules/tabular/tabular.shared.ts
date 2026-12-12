@@ -39,8 +39,8 @@ export type Log = Pick<Console, "error">;
 // Most tabular service failures fit `ServiceFailure` from lib/serviceResult.ts
 // (validation / forbidden / not_found / conflict / error → one status each).
 // A handful do not: this module answers some failures with a status the shared
-// table does not name (500 carrying a specific `detail`, 502 from the prompt
-// LLM) or with a body the model-selection policy composes for it
+// table does not name (500 carrying a specific `detail`) or with a body
+// the model-selection policy composes for it
 // (`ModelValidationFailure`, which is already a status + body pair).
 // `statusFailure` carries exactly those through, so a handler moved behind its
 // service keeps its response byte-for-byte instead of being rounded to the

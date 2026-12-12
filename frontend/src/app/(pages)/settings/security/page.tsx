@@ -167,20 +167,29 @@ function VerificationCodeInput({
   );
 }
 
-function MfaSettingsSkeleton() {
+function MfaSettingsSkeleton({ factorCount }: { factorCount: number }) {
   return (
-    <div className="flex items-center justify-between gap-3 p-4">
-      <div className="min-w-0 flex-1 space-y-1">
-        <div>
-          <div className="h-4 w-36 animate-pulse rounded bg-gray-100" />
+    <>
+      <div className="flex items-center justify-between gap-3 p-4">
+        <div className="min-w-0 flex-1 space-y-1">
+          <div>
+            <div className="h-4 w-36 animate-pulse rounded bg-gray-100" />
+          </div>
+          <div className="space-y-1.5 pt-1">
+            <div className="h-3 w-full max-w-md animate-pulse rounded bg-gray-100" />
+            <div className="h-3 w-3/4 max-w-sm animate-pulse rounded bg-gray-100" />
+          </div>
         </div>
-        <div className="space-y-1.5 pt-1">
-          <div className="h-3 w-full max-w-md animate-pulse rounded bg-gray-100" />
-          <div className="h-3 w-3/4 max-w-sm animate-pulse rounded bg-gray-100" />
-        </div>
+        <div className="h-9 w-20 shrink-0 animate-pulse rounded-lg bg-gray-100" />
       </div>
-      <div className="h-9 w-20 shrink-0 animate-pulse rounded-lg bg-gray-100" />
-    </div>
+      {factorCount > 0 && (
+        <div className="flex flex-col items-end gap-3 px-4 pb-4 pt-1">
+          {Array.from({ length: factorCount }, (_, index) => (
+            <div key={index} className="h-4 w-44 animate-pulse rounded bg-gray-100" />
+          ))}
+        </div>
+      )}
+    </>
   );
 }
 
@@ -216,7 +225,7 @@ export default function SecurityPage() {
     boolean | null
   >(null);
 
-  async function refreshMfaState() {
+  async function refreshMfaState(): Promise<number | null> {
     setLoading(true);
     setStatus(null);
     setStatusError(null);
@@ -240,6 +249,7 @@ export default function SecurityPage() {
       });
       setCurrentLevel(aalResult.currentLevel);
       setNextLevel(aalResult.nextLevel);
+      return verifiedTotp.length;
     } catch (error) {
       traceMfa("[security/mfa] state load failed", {
         error: error instanceof Error ? error.message : String(error),
@@ -248,8 +258,10 @@ export default function SecurityPage() {
       setFactors([]);
       setCurrentLevel(null);
       setNextLevel(null);
+      return null;
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   }
 
   useEffect(() => {
@@ -421,13 +433,14 @@ export default function SecurityPage() {
       failStatus(error, "turn off two-factor authentication");
       return;
     }
+    const remaining = await refreshMfaState();
     setBusy(false);
-
-    setStatus("MFA disabled.");
-    if (profile?.mfaOnLogin) {
-      void updateMfaOnLogin(false);
+    if (remaining === null) return;
+    if (remaining === 0 && profile?.mfaOnLogin) {
+      await saveLoginPreference(false, "MFA disabled.");
+    } else {
+      setStatus(remaining ? "Authenticator app removed." : "MFA disabled.");
     }
-    await refreshMfaState();
   }
 
   async function handleLoginPreferenceToggle() {
@@ -449,7 +462,7 @@ export default function SecurityPage() {
     }
   }
 
-  async function saveLoginPreference(enabled: boolean) {
+  async function saveLoginPreference(enabled: boolean, successMessage?: string) {
     setSavingLoginPreference(true);
     setStatus(null);
     setStatusError(null);
@@ -459,6 +472,8 @@ export default function SecurityPage() {
         // The profile context classified the failure and raised the toast
         // (message, Retry, support); this line is only the row's status.
         setStatus("Not saved.");
+      } else if (successMessage) {
+        setStatus(successMessage);
       }
     } catch (error) {
       if (isMfaRequiredError(error)) {
@@ -481,7 +496,7 @@ export default function SecurityPage() {
         <SettingsHeading id="multi-factor-authentication">Multi-Factor Authentication</SettingsHeading>
         <GlassCardUI>
           {loading ? (
-            <MfaSettingsSkeleton />
+            <MfaSettingsSkeleton factorCount={factors.length} />
           ) : (
             <>
               <SettingsRow>
@@ -531,15 +546,19 @@ export default function SecurityPage() {
                       onCheckedChange={() => void handleLoginPreferenceToggle()}
                     />
                   </SettingsRow>
-                  <div className="flex justify-end px-4 pb-4 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => void requestUnenroll(factors[0]?.id)}
-                      disabled={busy || !factors[0]?.id}
-                      className="text-xs font-medium text-red-600 transition-colors hover:text-red-700 disabled:cursor-not-allowed disabled:text-red-300"
-                    >
-                      Remove authenticator app
-                    </button>
+                  <div className="flex flex-col items-end gap-3 px-4 pb-4 pt-1">
+                    {factors.map((factor, index) => (
+                      <button
+                        key={factor.id}
+                        type="button"
+                        onClick={() => void requestUnenroll(factor.id)}
+                        disabled={busy || savingLoginPreference}
+                        className="text-xs font-medium text-red-600 transition-colors hover:text-red-700 disabled:cursor-not-allowed disabled:text-red-300"
+                      >
+                        Remove authenticator app
+                        {factors.length > 1 && ` (${factor.friendly_name || index + 1})`}
+                      </button>
+                    ))}
                   </div>
                 </>
               )}

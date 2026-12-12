@@ -21,7 +21,7 @@ import { isStagedPlaybookSourceKey } from "./playbooks.staging";
 
 export const MAX_PLAYBOOK_SOURCES = 20;
 export const MAX_PLAYBOOK_SOURCE_FILE_BYTES = 25 * 1024 * 1024;
-/** Enough for a long policy; anything beyond is not read by a review. */
+/** Never store a prefix that a review could mistake for the whole policy. */
 const MAX_STORED_TEXT_CHARS = 2_000_000;
 
 export const PLAYBOOK_SOURCE_CONTENT_TYPES: Record<
@@ -113,7 +113,12 @@ async function extractSourceText(
     );
   }
   // Postgres text cannot hold NUL, which some PDFs carry.
-  return text.replace(/\u0000/g, "").slice(0, MAX_STORED_TEXT_CHARS);
+  const cleaned = text.replace(/\u0000/g, "");
+  if (cleaned.length > MAX_STORED_TEXT_CHARS)
+    throw new PlaybookRequestError(
+      `Supplementary documents must contain ${MAX_STORED_TEXT_CHARS.toLocaleString("en-US")} characters or fewer.`,
+    );
+  return cleaned;
 }
 
 async function storeSource(

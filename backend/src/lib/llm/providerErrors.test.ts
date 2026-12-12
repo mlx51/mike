@@ -9,6 +9,7 @@ import {
   isDeterministicProviderQuota,
   isDeterministicProviderRefusal,
   isSelfServiceProviderRefusal,
+  isTransientProviderFailure,
   isUserProviderRefusal,
   providerFailureKind,
   providerFailureResponse,
@@ -109,12 +110,46 @@ describe("toProviderStreamError", () => {
   });
 
   it("keeps unclassified failures internal", () => {
-    const original = apiCallError(500, "backend exploded");
+    const original = apiCallError(400, "PRIVATE_ malformed request");
 
     const error = toProviderStreamError(original, gemini);
 
     expect(error).not.toBeInstanceOf(UserFacingError);
-    expect(error.message).toBe("Request failed (500)");
+    expect(error.message).toBe("Request failed (400)");
+  });
+
+  it.each([500, 503])("names a %i outage that outlasted the SDK's retries as the provider's", (status) => {
+    // What Gemini answers on every attempt while a model is overloaded.
+    const retryError = Object.assign(new Error("Failed after 3 attempts"), {
+      name: "AI_RetryError",
+      lastError: apiCallError(
+        status,
+        '{"error":{"code":503,"message":"PRIVATE_ The model is overloaded.","status":"UNAVAILABLE"}}',
+      ),
+    });
+
+    const error = toProviderStreamError(retryError, { ...gemini, keySource: "deployment" });
+
+    expect(error).toBeInstanceOf(UserFacingError);
+    expect(error.message).toBe(
+      "Gemini is overloaded or unavailable right now. Wait a moment and try again, or select another model.",
+    );
+    expect(error.cause).toBe(retryError);
+    expect(providerFailureKind(error)).toBe("chat.provider_unavailable");
+    expect(providerFailureLevel(error)).toBe("warning");
+    expect(isTransientProviderFailure(error)).toBe(true);
+    expect(diagnosticErrorTags(error)).toMatchObject({ provider_error: "retry_exhausted", dependency_status: status });
+  });
+
+  it("treats rate limits, outages and stalls as transient, and account verdicts as not", () => {
+    expect(isTransientProviderFailure(toProviderStreamError(apiCallError(429, "Resource has been exhausted"), gemini))).toBe(true);
+    expect(isTransientProviderFailure(asProviderStallError(new Error("First chunk timeout of 1000ms exceeded"), gemini))).toBe(true);
+    expect(isTransientProviderFailure(toProviderStreamError(apiCallError(402), gemini))).toBe(false);
+    expect(isTransientProviderFailure(toProviderStreamError(apiCallError(401), gemini))).toBe(false);
+    expect(isTransientProviderFailure(toProviderStreamError(
+      apiCallError(429, '{"error":{"message":"Quota exceeded for metric: generate_content_free_tier_input_token_count, limit: 0"}}'),
+      gemini,
+    ))).toBe(false);
   });
 
   it("wraps non-Error values", () => {
@@ -408,6 +443,25 @@ describe("source-owned provider refusals", () => {
     expect(isUserProviderRefusal(error)).toBe(true);
     expect(error).toBeInstanceOf(UserFacingError);
   });
+  it("reads an Azure 404 as a missing deployment, and reports it unless the key is the user's own", () => {
+    const notFound = () => apiCallError(404, '{"error":{"code":"404","message":"Resource not found"}}');
+    const azure = { label: "Azure OpenAI", modelId: "azure/contract-review", provider: "azure" };
+    const operators = toProviderStreamError(notFound(), { ...azure, keySource: "deployment" });
+    expect(operators.message).toBe(
+      'Azure OpenAI found no deployment named "contract-review". Select another model, or contact support.',
+    );
+    expect(providerFailureKind(operators)).toBe("chat.provider_rejected");
+    expect(isUserProviderRefusal(operators)).toBe(false);
+    expect(providerFailureLevel(operators)).toBe("error");
+    expect(toProviderStreamError(notFound(), { ...azure, keySource: "org" }).message).toContain(
+      "Ask an organization admin to check the deployment name and the Azure OpenAI endpoint",
+    );
+    // Elsewhere an unexplained 404 can be a wrong base URL of ours: still reported.
+    const other = toProviderStreamError(notFound(), { ...gemini, provider: "openai", keySource: "user" });
+    expect(other).not.toBeInstanceOf(UserFacingError);
+    expect(providerFailureKind(other)).toBe("chat.stream_failed");
+    expect(providerFailureLevel(other)).toBe("error");
+  });
   it("leaves ordinary throttling retryable and keeps setup errors at warning", () => {
     expect(isDeterministicProviderQuota(apiCallError(429, "Rate limit exceeded"))).toBe(false);
     expect(isDeterministicProviderQuota(apiCallError(429, "Quota exceeded, limit: 0.5"))).toBe(false);
@@ -553,7 +607,9 @@ describe("a failure thrown by the Vercel AI Gateway SDK", () => {
   it.each([500, 503])("keeps a %i an outage, never a refusal", status => {
     const original = gatewayError(status, { message: "PRIVATE_ upstream failed", type: "internal_server_error" });
     const error = toProviderStreamError(original, { ...gateway, keySource: "user" });
-    expect(error).toBe(original);
+    expect(error.cause).toBe(original);
+    expect(error.message).not.toContain("PRIVATE_");
+    expect(isUserProviderRefusal(error)).toBe(false);
     expect(providerFailureKind(error)).toBe("chat.provider_unavailable");
     expect(providerFailureLevel(error)).toBe("warning");
   });

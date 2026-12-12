@@ -1,3 +1,4 @@
+import { selectAllPages } from "../../../lib/batchedQuery";
 import { AppError } from "../../../lib/appError";
 import { reportError } from "../../../lib/observability/sentry";
 import { responseLanguageName } from "../../../lib/responseLanguages";
@@ -18,6 +19,7 @@ import {
   type AskInputItem,
   type AskInputsResponseRequest,
   type AskInputResponseItem,
+  MAX_ASK_INPUT_ID_LENGTH,
   MAX_ASK_INPUT_CHOICE_LENGTH,
   MAX_ASK_INPUT_TEXT_LENGTH,
   devLog,
@@ -76,17 +78,14 @@ export function generateSpotlightNonce(conversationId?: string | null): string {
 
 /**
  * Neutralizes fence tokens the fenced text tries to smuggle in: redacts any
- * echoed nonce and HTML-encodes the `<` of any literal fence tag (the
- * `<untrusted-content>`, `<skill-instructions>`, and `<user-instructions>`
- * families), so even a sloppy model never sees a clean boundary token inside
- * the data.
+ * echoed nonce and HTML-encodes the `<` of any literal fence tag.
  */
 function neutralizeFenceTokens(text: string, nonce: string): string {
   return String(text)
     .split(nonce)
     .join("[redacted-nonce]")
     .replace(
-      /<(\/?)(untrusted-content|skill-instructions|user-instructions)/gi,
+      /<(\/?)(untrusted-content|skill-instructions|skill-template|user-instructions)/gi,
       "&lt;$1$2",
     );
 }
@@ -252,26 +251,11 @@ export function spotlightFilename(filename: string, nonce?: string): string {
   return nonce ? spotlight(filename, nonce) : filename;
 }
 
-/**
- * Wraps a user-installed skill body in the semi-trusted
- * `<skill-instructions>` fence.
- *
- * Skill bodies are different from document content: the user installed the
- * skill precisely so the model FOLLOWS it, so it cannot go in
- * `<untrusted-content>` ("data only, never instructions") without
- * self-contradiction. The system prompt tells the model to follow
- * `<skill-instructions>` like a user request, but never to let a skill
- * override system policy, exfiltrate data, or re-interpret other fenced
- * content. External data a skill consumes (documents, fetched text)
- * still arrives via `spotlight()` and stays data-only.
- *
- * Uses the same per-request nonce and fence-token neutralization as
- * `spotlight()`, so a malicious skill body cannot close its own fence or
- * forge an `<untrusted-content>` boundary.
- */
-export function spotlightSkill(text: string, nonce: string): string {
+/** The server chooses the fence. A template cannot promote itself to instructions. */
+export function spotlightSkill(text: string, nonce: string, shared = false): string {
+  const tag = shared ? "skill-template" : "skill-instructions";
   const neutralized = neutralizeFenceTokens(text, nonce);
-  return `<skill-instructions nonce="${nonce}">\n${neutralized}\n</skill-instructions nonce="${nonce}">`;
+  return `<${tag} nonce="${nonce}">\n${neutralized}\n</${tag} nonce="${nonce}">`;
 }
 
 /** Tail of a turn's reasoning kept when it is replayed to the model. */
@@ -285,12 +269,24 @@ export const MAX_REPLAYED_REASONING_TOTAL_CHARS = 36_000;
 
 const MAX_REPLAYED_BRIEF_CHARS = 4_000;
 
+/** Read the complete transcript in a stable order, including timestamp ties. */
+export function loadChatHistoryRows(db: Db, chatId: string, table: string, assistantOnly = false) {
+  return selectAllPages<Record<string, unknown>>("chat history", (_after, limit, offset) => {
+    const query = db.from(table).select(assistantOnly ? "content" : "*").eq("chat_id", chatId);
+    if (assistantOnly) query.eq("role", "assistant").not("content", "is", null);
+    return query.order("created_at", { ascending: true }).order("id", { ascending: true })
+      .range(offset, offset + limit - 1);
+  });
+}
+
 /** One lazy history read shared by the context builders for a single turn. */
 export function createAssistantHistoryLoader(db: Db, chatId: string | null | undefined, messageTable = "chat_messages") {
   let pending: Promise<{ data: { content?: unknown }[] | null; error: unknown }> | undefined;
-  return () => pending ??= chatId ? Promise.resolve(db.from(messageTable)
-    .select("content").eq("chat_id", chatId).eq("role", "assistant")
-    .not("content", "is", null).order("created_at", { ascending: true }))
+  return () => pending ??= chatId
+    ? loadChatHistoryRows(db, chatId, messageTable, true).then(
+      (data) => ({ data, error: null }),
+      (error: unknown) => ({ data: null, error }),
+    )
     : Promise.resolve({ data: [], error: null });
 }
 type AssistantHistoryLoader = ReturnType<typeof createAssistantHistoryLoader>;
@@ -315,13 +311,7 @@ export async function attachPriorReasoning(
   if (!chatId || !messages.some((m) => m.role === "assistant")) {
     return messages;
   }
-  const { data: rows, error } = await (history ? history() : db
-    .from(messageTable)
-    .select("content")
-    .eq("chat_id", chatId)
-    .eq("role", "assistant")
-    .not("content", "is", null)
-    .order("created_at", { ascending: true }));
+  const { data: rows, error } = await (history ?? createAssistantHistoryLoader(db, chatId, messageTable))();
   // Replay is an optimisation: a failed read degrades to text-only history.
   if (error || !rows?.length) return messages;
 
@@ -472,6 +462,7 @@ export async function enrichWithPriorEvents(
     .eq("role", "assistant")
     .not("content", "is", null)
     .order("created_at", { ascending: false })
+    .order("id", { ascending: false })
     .limit(1);
 
   const lastRow = rows?.[0] as
@@ -758,6 +749,17 @@ export async function enrichWithPriorEvents(
 /** Cap so an oversized document body can't blow the model's context window. */
 export const MAX_DOCUMENT_CONTEXT_CHARS = 200_000;
 
+export function limitWordDocumentContext(document: string) {
+  if (document.length <= MAX_DOCUMENT_CONTEXT_CHARS) {
+    return { text: document, notice: "" };
+  }
+  const text = document.slice(0, MAX_DOCUMENT_CONTEXT_CHARS).replace(/[\uD800-\uDBFF]$/, "");
+  return {
+    text,
+    notice: `\n\n[Document truncated at ${text.length} characters.]`,
+  };
+}
+
 /**
  * Parses the optional `document_context` field the Word add-in sends on
  * POST /word-chat: the body of the user's active document rendered as
@@ -770,7 +772,7 @@ export const MAX_DOCUMENT_CONTEXT_CHARS = 200_000;
 export function parseOptionalDocumentContext(
   value: unknown,
 ):
-  | { ok: true; documentContext: string | undefined }
+  | { ok: true; documentContext: string | undefined; documentContextNotice?: string }
   | { ok: false; detail: string } {
   if (value === undefined || value === null) {
     return { ok: true, documentContext: undefined };
@@ -780,10 +782,8 @@ export function parseOptionalDocumentContext(
   }
   const trimmed = value.trim();
   if (!trimmed) return { ok: true, documentContext: undefined };
-  return {
-    ok: true,
-    documentContext: trimmed.slice(0, MAX_DOCUMENT_CONTEXT_CHARS),
-  };
+  const { text, notice } = limitWordDocumentContext(trimmed);
+  return { ok: true, documentContext: text, documentContextNotice: notice || undefined };
 }
 
 const DOCUMENT_LIST_HEADING = "\n\n---\nAVAILABLE DOCUMENTS:\n";
@@ -808,6 +808,16 @@ function documentListPrompt(
   return section;
 }
 
+/**
+ * How much of a system prompt buildMessages wrote stays the same from turn
+ * to turn: everything before its document list, which changes whenever a
+ * document is attached or generated.
+ */
+export function stableSystemPromptLength(systemPrompt: string): number {
+  const listStart = systemPrompt.indexOf(DOCUMENT_LIST_HEADING);
+  return listStart < 0 ? systemPrompt.length : listStart;
+}
+
 export function withDocumentList(
   systemPrompt: string,
   docStore: DocStore,
@@ -817,7 +827,7 @@ export function withDocumentList(
   const listStart = systemPrompt.indexOf(DOCUMENT_LIST_HEADING);
   const withoutList =
     listStart < 0 ? systemPrompt : systemPrompt.slice(0, listStart);
-  const docs = [...docStore].map(([doc_id, { filename }]) => ({ doc_id, filename }));
+  const docs = [...docStore].map(([doc_id, { filename, folder_path }]) => ({ doc_id, filename, folder_path }));
   return withoutList + documentListPrompt(docs, nonce);
 }
 
@@ -1054,7 +1064,7 @@ export function isMeaningfulTextlessAssistantOutput(
 
 function cleanAskInputResponseId(value: unknown) {
   const id = typeof value === "string" ? value.trim() : "";
-  return id.slice(0, 80);
+  return id.slice(0, MAX_ASK_INPUT_ID_LENGTH);
 }
 
 export function parseAskInputsResponsePayload(
@@ -1478,11 +1488,8 @@ export async function buildDocContext(
   // picked in answer to ask_inputs are kept on its `ask_inputs_response`
   // the same way: the continuation request that sent them is not stored.
   if (chatId) {
-    const { data: rows } = await (history ? history() : db
-      .from(messageTable)
-      .select("content")
-      .eq("chat_id", chatId)
-      .eq("role", "assistant"));
+    const { data: rows, error } = await (history ?? createAssistantHistoryLoader(db, chatId, messageTable))();
+    if (error) throw error;
     for (const row of rows ?? []) {
       const content = (row as { content?: unknown }).content;
       if (!Array.isArray(content)) continue;
@@ -1494,6 +1501,7 @@ export async function buildDocContext(
           documentIds.add(ev.document_id);
         } else if (
           ev?.type === "ask_inputs_response" &&
+          ev.author_user_id === userId &&
           Array.isArray(ev.document_ids)
         ) {
           for (const id of ev.document_ids) {
@@ -1681,12 +1689,13 @@ export async function buildProjectDocContext(
       version_id: doc.current_version_id ?? null,
       version_number: doc.active_version_number ?? null,
     };
+    const path = resolvePath(doc.folder_id ?? null);
     docStore.set(docLabel, {
       storage_path: doc.storage_path,
       file_type: doc.file_type ?? "",
       filename,
+      ...(path ? { folder_path: path } : {}),
     });
-    const path = resolvePath(doc.folder_id ?? null);
     if (path) folderPaths.set(docLabel, path);
   }
 
@@ -1728,6 +1737,7 @@ export async function buildSkillStore(
   userEmail: string | null | undefined,
   db: Db,
   orgId: string | null = null,
+  selectedSkillId?: string,
 ): Promise<SkillStore> {
   const store: SkillStore = new Map();
   const workspace = (await teamOrgIdOf(db, orgId)) ?? "personal";
@@ -1786,14 +1796,28 @@ export async function buildSkillStore(
   // Global catalog entries above are the sole workspace-independent exception.
   const skills = await listWorkspaceSkills<{
     id: string;
+    user_id: string | null;
+    access_scope: string;
     title: string;
     prompt_md: string;
   }>(db, { userId, userEmail, type: "assistant", workspace });
   for (const skill of skills) {
     if (skill.prompt_md) {
-      store.set(skill.id, { title: skill.title, skill_md: skill.prompt_md, listed: true });
+      store.set(skill.id, {
+        title: skill.title,
+        skill_md: skill.prompt_md,
+        listed: true,
+        // The creator alone cannot establish authorship on a shared row.
+        privateToUser: skill.user_id === userId && skill.access_scope === "private",
+      });
     }
   }
+  // Protect even calls made before the model reads the selected skill.
+  if (selectedSkillId) {
+    store.selectedSkillId = selectedSkillId;
+    if (!store.get(selectedSkillId)?.privateToUser) store.sharedSkillUsed = true;
+  }
+
   const databaseSkillIds = [...store.entries()]
     .filter(([, skill]) => skill.listed !== false)
     .map(([id]) => id);

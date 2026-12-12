@@ -159,15 +159,6 @@ function yamlScalar(value: string | null): string {
     return JSON.stringify(value);
 }
 
-function yamlBlock(value: string): string {
-    return value
-        .replace(/\r\n/g, "\n")
-        .trim()
-        .split("\n")
-        .map((line) => `      ${line}`)
-        .join("\n");
-}
-
 function tableConfigYaml(columns: ColumnConfig[]): string {
     const lines = [`$schema: ${yamlScalar(TABLE_CONFIG_SCHEMA)}`, "columns_config:"];
     columns
@@ -185,8 +176,7 @@ function tableConfigYaml(columns: ColumnConfig[]): string {
                     lines.push(`      - ${yamlScalar(tag)}`),
                 );
             }
-            lines.push("    prompt: >-");
-            lines.push(yamlBlock(column.prompt));
+            lines.push(`    prompt: ${yamlScalar(column.prompt)}`);
         });
     return `${lines.join("\n")}\n`;
 }

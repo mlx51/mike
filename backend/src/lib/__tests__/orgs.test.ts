@@ -1,3 +1,5 @@
+import { scriptedDb } from "../../__tests__/helpers/scriptedDb";
+import { listOrgAccessPeople } from "../orgAccessOverrides";
 import { describe, expect, it, vi } from "vitest";
 import { ownerlessRpcResult } from "../../__tests__/helpers/ownerlessRpc";
 import { handoverRpcResult } from "../../__tests__/helpers/handoverRpc";
@@ -1818,5 +1820,50 @@ describe("listOrgResources at scale", () => {
         });
         const result = await listOrgResources(fake.db, { userId: "me", orgId: "org" });
         expect(result.ok && result.projects.length).toBe(1200);
+    });
+});
+
+describe("organization reads at the gateway limits", () => {
+    const people = Array.from({ length: 1200 }, (_, i) => ({
+        id: String(i), org_id: "org", user_id: "user" + i, role: i ? "member" : "owner",
+        created_at: new Date(2026, 0, 1, 0, i).toISOString(),
+    }));
+    const params = { orgId: "org", userId: "user0" };
+
+    it("loads the complete roster and counts memberships past the first page", async () => {
+        const { db } = tableDb({ org_members: people, organizations: [{ id: "org" }] });
+        const result = await listMembers(db, params);
+        expect.soft(result.ok && result.members.length).toBe(1200);
+        expect(await listMyOrgs(db, params.userId)).toMatchObject({ orgs: [{ member_count: 1200 }] });
+    });
+
+    it("keeps the oldest invitation and returns newest first", async () => {
+        const { db } = tableDb({ org_members: people, org_invitations: people });
+        const result = await listInvitations(db, params);
+        expect(result.ok && result.invitations.at(-1)).toMatchObject({ id: "0" });
+        expect(result.ok && result.invitations[0]).toMatchObject({ id: "1199" });
+    });
+
+    it("batches project profiles and reads every override before deciding roles", async () => {
+        const { db, calls } = tableDb({
+            org_members: people,
+            user_profiles: people.map(p => ({ ...p, email: p.user_id + "@example.com" })),
+            project_org_access_overrides: people.map(p => ({ ...p, project_id: "p", role: "deny" })),
+        });
+        const result = await listOrgAccessPeople(db, {
+            ...params, resourceId: "p", creatorId: params.userId, kind: "project", visibility: "private",
+        });
+        expect(result.ok && result.people.length).toBe(1200);
+        expect(calls.flatMap(c => c.inSizes).every(size => size <= 50)).toBe(true);
+    });
+
+    it("reports a failed owner count instead of blocking a demotion as last owner", async () => {
+        const { db } = scriptedDb([
+            { table: "org_members", data: { role: "owner" } },
+            { table: "org_members", data: { role: "owner" } },
+            { table: "org_members", error: { message: "connection lost" } },
+        ]);
+        expect(await updateMember(db, { orgId: "org", actorId: "a", targetUserId: "b", role: "member" }))
+            .toMatchObject({ ok: false, kind: "db_error" });
     });
 });

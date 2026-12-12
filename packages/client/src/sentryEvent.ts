@@ -598,7 +598,8 @@ export function createEventScrubber(options?: {
         // object then escapes (a reported 5xx that the caller rethrows).
         // An explicit capture arrives with handled: true (or no mechanism)
         // and is always kept.
-        const mechanismInfo = event.exception?.values?.[0]?.mechanism;
+        // LinkedErrors prepends causes and aggregate members to the captured error.
+        const mechanismInfo = event.exception?.values?.at(-1)?.mechanism;
         const mechanism = mechanismInfo?.type;
         const automatic =
             mechanism === CONSOLE_CAPTURE_MECHANISM ||

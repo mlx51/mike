@@ -796,7 +796,7 @@ describe("GET /models/custom", () => {
         arrange();
         const response = await request(app).get("/models/custom");
         expect(response.status).toBe(502);
-        expect(response.body).toMatchObject({ code: INTERNAL_ERROR_CODE, detail: INTERNAL_ERROR_MESSAGE });
+        expect(response.body).toMatchObject({ code: "provider_catalog_unavailable", reporting_owner: "backend" });
         expect(reportError).not.toHaveBeenCalled();
         expect(consoleWarn).toHaveBeenCalledOnce();
         consoleWarn.mockRestore();

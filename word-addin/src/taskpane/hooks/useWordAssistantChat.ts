@@ -1,3 +1,4 @@
+import { MikeApiError } from "../api/client";
 import { BACKEND_REPORTING_OWNER } from "@mike/client";
 import { createRedlineStreamProjector } from "../lib/redline";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -9,7 +10,7 @@ import {
   type WordClientToolCall,
   type WordTurnHandlers,
 } from "../api/stream";
-import { isReported, reportError } from "../lib/errorReporting";
+import { isReported, markErrorHandled, reportError } from "../lib/errorReporting";
 import { postWordChatToolResult, stopWordChatTurn } from "../api/mikeApi";
 import { useWordDoc } from "./useWordDoc";
 import type {
@@ -44,6 +45,7 @@ import {
   finishAssistantReasoning,
   messageFromStorage,
   normalizeLocalWordEditEvents,
+  normalizeStoredAssistantEvents,
   setAssistantError,
   upsertDocumentReadEvent,
 } from "../lib/wordChatEvents";
@@ -80,6 +82,7 @@ interface WordTurnCursor {
   turnId: string | null;
   /** The sequence number of the last frame applied; a resume asks for +1. */
   lastSeq: number;
+  checkpoint?: boolean;
   /** The user explicitly asked the backend to stop this turn. */
   stopRequested: boolean;
 }
@@ -99,6 +102,7 @@ function isRejoinableStreamFailure(error: unknown): boolean {
   );
 }
 
+const STOP_TURN_TIMEOUT_MS = 2_000;
 let localMessageSequence = 0;
 
 function createMessageId(role: WordChatMessage["role"]): string {
@@ -249,22 +253,27 @@ export function useWordAssistantChat({
   }, [sessionKey, wordDocumentId, wordChatOwnerId, wordChatStorage]);
 
   const cancel = useCallback((): void => {
+    const controller = abortRef.current;
     const cursor = activeTurnRef.current;
-    if (cursor?.chatId && cursor.turnId) {
-      cursor.stopRequested = true;
-      // Closing the stream is no longer how Stop works: it would detach this
-      // pane and leave the server answering into the transcript. Failures are
-      // ignored on purpose — the server may have forgotten the turn already,
-      // and the local abort below is still the right thing to do.
-      void stopWordChatTurn({
-        chatId: cursor.chatId,
-        turnId: cursor.turnId,
-        documentId: wordDocumentId,
-      }).catch(() => {});
+    if (!cursor?.chatId || !cursor.turnId) {
+      controller?.abort();
+      return;
     }
-    // Then abort locally, exactly as before: that is the path that applies
-    // the sealed edits and saves the partial transcript.
-    abortRef.current?.abort();
+    if (cursor.stopRequested) return;
+    cursor.stopRequested = true;
+    // Detaching before the server stops hands a pending edit to another
+    // pane. Stop taking work immediately but keep this reader attached
+    // until the POST settles, bounded in case the network stalls.
+    const detach = () => controller?.abort();
+    const timeout = setTimeout(detach, STOP_TURN_TIMEOUT_MS);
+    void stopWordChatTurn({
+      chatId: cursor.chatId,
+      turnId: cursor.turnId,
+      documentId: wordDocumentId,
+    }).catch(() => {}).finally(() => {
+      clearTimeout(timeout);
+      detach();
+    });
   }, [wordDocumentId]);
   // Each notice captures its own failed turn; only the runner is kept fresh.
   const runTurnRef = useRef<((input: WordTurnInput) => Promise<void>) | null>(null);
@@ -315,8 +324,10 @@ export function useWordAssistantChat({
         mountedRef.current &&
         generation === sessionGenerationRef.current &&
         sendToken === sendSequenceRef.current;
+      const stopRequested = (): boolean =>
+        controller.signal.aborted || runCursor?.stopRequested === true;
       const requestIsCurrent = (): boolean =>
-        !controller.signal.aborted && sendIsCurrent();
+        !stopRequested() && sendIsCurrent();
 
       try {
         // A resume asks Word for nothing: the server already holds the
@@ -452,7 +463,7 @@ export function useWordAssistantChat({
           const eventSnapshot = assistantEvents;
           if (redlineParsePending) {
             redlineParsePending = false;
-            if (sendIsCurrent() && !clientToolsSeen) {
+            if (sendIsCurrent() && !usesClientTools) {
               editController.processLiveRedlines(
                 messageId,
                 streamedContent,
@@ -470,7 +481,7 @@ export function useWordAssistantChat({
                     ...message,
                     events: eventSnapshot,
                     ...(editSnapshot.length > 0 ? { edits: editSnapshot } : {}),
-                    ...(citationSnapshot && citationSnapshot.length > 0
+                    ...(cursor.checkpoint || (citationSnapshot && citationSnapshot.length > 0)
                       ? { citations: citationSnapshot }
                       : {}),
                   }
@@ -494,15 +505,14 @@ export function useWordAssistantChat({
         // calls arrive strictly sequentially — the backend awaits each result
         // before forwarding the next.
         let nextToolBlockIndex = TOOL_EDIT_INDEX_BASE;
-        // Once the backend forwards a tool call, this turn's edits travel as
-        // tools; any <EDITS> block still appearing in the prose is quoted
-        // text (or a misbehaving model), never the edit channel, and must not
-        // be scraped into document mutations on top of the tool applies.
-        let clientToolsSeen = false;
+        // A standby pane sees the prose but no tool call. Every reader must
+        // ignore quoted <EDITS> in tool mode, even before the first call.
+        let usesClientTools = false;
         // The terminal saves must not run while a tool call is still settling
         // its cards; runClientToolCall registers itself here and the save
         // paths await the set.
         const pendingClientToolCalls = new Set<Promise<void>>();
+        const executedToolCallIds = new Set<string>();
         const awaitClientToolCalls = async (): Promise<void> => {
           while (pendingClientToolCalls.size > 0) {
             await Promise.all([...pendingClientToolCalls]);
@@ -513,9 +523,8 @@ export function useWordAssistantChat({
           call: WordClientToolCall,
         ): Promise<void> => {
           const respond = async (result: unknown): Promise<void> => {
-            // An aborted stream has no awaiting tool loop; the backend
-            // rejected its pending call when the SSE socket closed.
-            if (controller.signal.aborted) return;
+            // Stop cancels the waiting bridge before this reader detaches.
+            if (stopRequested()) return;
             for (let attempt = 0; attempt < 2; attempt += 1) {
               try {
                 await postWordChatToolResult({
@@ -530,8 +539,9 @@ export function useWordAssistantChat({
                 // other failure leaves the backend waiting out its whole
                 // deadline, so one quick retry is worth it before giving up.
                 if ((error as { status?: number }).status === 404) return;
-                if (attempt === 0 && !controller.signal.aborted) {
+                if (attempt === 0 && !stopRequested()) {
                   await new Promise((resolve) => setTimeout(resolve, 1500));
+                  if (stopRequested()) return;
                   continue;
                 }
                 // Nothing more to try. The backend times the tool call out
@@ -541,7 +551,7 @@ export function useWordAssistantChat({
                 // the fetch: that is the user stopping the turn, not a
                 // failure to report.
                 const cancelled =
-                  controller.signal.aborted ||
+                  stopRequested() ||
                   (error instanceof Error && error.name === "AbortError");
                 if (!cancelled) {
                   reportError(error, {
@@ -708,9 +718,11 @@ export function useWordAssistantChat({
           const handlers: WordTurnHandlers & { signal?: AbortSignal } = {
               signal: controller.signal,
               onEventId: (seq) => {
-                cursor.lastSeq = seq;
+                // A pending handoff retains its original sequence number.
+                cursor.lastSeq = Math.max(cursor.lastSeq, seq);
               },
               onMetadata: (metadata) => {
+                if (metadata.clientTools) usesClientTools = true;
                 // The cursor is bookkeeping, not transcript state: record it
                 // even for a send this pane no longer owns, so Stop and a
                 // reconnect still have something to name.
@@ -776,11 +788,23 @@ export function useWordAssistantChat({
                 publishAssistantEvents();
               },
               onClientToolCall: (call) => {
-                if (!requestIsCurrent()) return;
-                clientToolsSeen = true;
+                if (!requestIsCurrent() || executedToolCallIds.has(call.toolCallId)) return;
+                executedToolCallIds.add(call.toolCallId);
+                usesClientTools = true;
                 const job = runClientToolCall(call);
                 pendingClientToolCalls.add(job);
                 void job.finally(() => pendingClientToolCalls.delete(job));
+              },
+              onCheckpoint: (events, citations) => {
+                if (!requestIsCurrent()) return;
+                cursor.checkpoint = true;
+                // A restored transcript only describes changes. Do not run
+                // either the tool bridge or the legacy redline projector.
+                redlineParsePending = false;
+                assistantEvents = normalizeStoredAssistantEvents(events);
+                streamedContent = assistantContentFromEvents(assistantEvents);
+                assistantCitations = citations as SavedMessage["citations"];
+                publishAssistantEvents();
               },
               onCitations: (citations) => {
                 if (!requestIsCurrent()) return;
@@ -794,7 +818,9 @@ export function useWordAssistantChat({
                 const read: DocumentReadActivity = {
                   filename: event.filename,
                   ...(event.documentId ? { documentId: event.documentId } : {}),
-                  status: event.type === "doc_read" ? "read" : "reading",
+                  status: event.interrupted
+                    ? "interrupted"
+                    : event.type === "doc_read" ? "read" : "reading",
                 };
                 assistantEvents = upsertDocumentReadEvent(
                   assistantEvents,
@@ -865,7 +891,7 @@ export function useWordAssistantChat({
                     chatId: cursor.chatId,
                     turnId: cursor.turnId,
                     documentId: wordDocumentId,
-                    from: cursor.lastSeq + 1,
+                    from: cursor.checkpoint ? 0 : cursor.lastSeq + 1,
                   },
                   onStreamText,
                 );
@@ -876,7 +902,7 @@ export function useWordAssistantChat({
             } catch (error) {
               opener = "resume";
               if (
-                controller.signal.aborted ||
+                stopRequested() ||
                 !cursor.chatId ||
                 !cursor.turnId ||
                 attempt >= 2 ||
@@ -887,19 +913,19 @@ export function useWordAssistantChat({
               await new Promise((resolve) =>
                 setTimeout(resolve, 400 * (attempt + 1)),
               );
-              if (controller.signal.aborted) throw error;
+              if (stopRequested()) throw error;
             }
           }
           publishAssistantEventsNow();
           // readSSE deliberately resolves normally when cancelling its reader.
           // Route that clean cancellation through the same abort cleanup below
           // as transports that reject with AbortError.
-          if (controller.signal.aborted) {
+          if (stopRequested()) {
             throw new DOMException("The request was aborted.", "AbortError");
           }
           turnIsTerminal = true;
           if (!requestIsCurrent()) return;
-          if (!clientToolsSeen) {
+          if (!usesClientTools) {
             editController.processLiveRedlines(
               assistantMessageId,
               streamedContent,
@@ -952,7 +978,13 @@ export function useWordAssistantChat({
           // state below always builds on the latest transcript.
           publishAssistantEventsNow();
           const sessionIsCurrent = sendIsCurrent();
-          if (!controller.signal.aborted && !isReported(error) && !(error instanceof WordChatTerminalError && error.reportingOwner === BACKEND_REPORTING_OWNER)) {
+          // The pane owns cancellations and displays API refusals below.
+          // Leave a failed body read or an Office error visible.
+          const refused = error instanceof MikeApiError && error.status >= 400 && error.status < 500;
+          const backendOwned = error instanceof WordChatTerminalError && error.reportingOwner === BACKEND_REPORTING_OWNER;
+          if (stopRequested() || refused || backendOwned) {
+            markErrorHandled(error);
+          } else if (!isReported(error)) {
             // The stream failed for a reason other than the user stopping
             // it. The 5xx/network layers already reported transport-level
             // failures; this is the only report for mid-stream `error`
@@ -971,9 +1003,9 @@ export function useWordAssistantChat({
               },
             });
           }
-          if (controller.signal.aborted) {
+          if (stopRequested()) {
             if (sessionIsCurrent) {
-              if (!clientToolsSeen) {
+              if (!usesClientTools) {
                 editController.markIncompleteRedlines(
                   assistantMessageId,
                   streamedContent,
@@ -1008,7 +1040,7 @@ export function useWordAssistantChat({
             return;
           }
           if (!requestIsCurrent()) return;
-          if (!clientToolsSeen) {
+          if (!usesClientTools) {
             editController.markIncompleteRedlines(
               assistantMessageId,
               streamedContent,

@@ -188,7 +188,7 @@ describe("prepareDocumentReviewEdits", () => {
     const f = database();
     f.rows.document_versions.push({
       id: "version-2", document_id: "doc-1", filename: "  Renamed contract.docx  ",
-      storage_path: "other.docx", deleted_at: null, created_at: "2026-11-02T00:00:00Z",
+      storage_path: "other.docx", deleted_at: "2026-11-03T00:00:00Z", created_at: "2026-11-02T00:00:00Z",
     });
     const input = {
       ...args(),
@@ -220,7 +220,7 @@ describe("prepareDocumentReviewEdits", () => {
     expect(result).toMatchObject({
       documentId: "doc-1", expectedVersion: input.expectedVersion,
       version: {
-        storage_path: path, source: "assistant_edit", filename: "Renamed contract.docx", file_type: "docx",
+        storage_path: path, source: "assistant_edit", filename: "Original.docx", file_type: "docx",
         page_count: null, size_bytes: bytes.byteLength,
         content_sha256: createHash("sha256").update(Buffer.from(bytes)).digest("hex"),
       },
@@ -270,7 +270,7 @@ describe("prepareDocumentReviewEdits", () => {
     expect(storage.uploadFile).not.toHaveBeenCalled();
   });
 
-  it.each(["documents", "source version", "user_profiles", "filename"].flatMap(stage =>
+  it.each(["documents", "source version", "user_profiles"].flatMap(stage =>
     [false, true].map(throwReadErrors => ({ stage, throwReadErrors })),
   ))(
     "propagates a $stage database failure (throwOnError=$throwReadErrors) instead of reporting a matching/access refusal",
@@ -278,7 +278,6 @@ describe("prepareDocumentReviewEdits", () => {
       const f = database({ throwReadErrors });
       f.failures.push({
         matches: call => stage === "source version" ? call.target === "document_versions" && call.params.has("id")
-          : stage === "filename" ? call.target === "document_versions" && !call.params.has("id")
           : call.target === stage,
         message: `${stage} unavailable`,
       });

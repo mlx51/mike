@@ -37,6 +37,7 @@ process.once(
     async (message: {
         filename: string;
         mimeType: string;
+        maxTextChars: number;
         expandedBytes: number;
     }) => {
         try {
@@ -50,7 +51,7 @@ process.once(
                 text = (await mammoth.extractRawText({ buffer: bytes })).value;
             }
             // Include one extra character so the parent can report truncation.
-            process.send?.({ text: text.slice(0, 60_001) });
+            process.send?.({ text: text.slice(0, message.maxTextChars + 1) });
         } catch {
             process.send?.({ failed: true });
         }

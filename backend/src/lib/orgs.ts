@@ -31,7 +31,7 @@
 import type { OrgMemberHandover } from "@mike/contracts";
 import { listOrgPrivateContentAccess } from "./orgPrivateContent";
 import type { Db } from "./supabase";
-import { selectAllByKey, selectInBatches } from "./batchedQuery";
+import { selectAllByKey, selectInBatches, sortRows } from "./batchedQuery";
 import { INTERNAL_ERROR_MESSAGE } from "./httpError";
 import { safeError } from "./safeError";
 import { recordAudit } from "./audit";
@@ -133,52 +133,47 @@ export type OrgResult<T> =
 // Org CRUD
 // ---------------------------------------------------------------------------
 
+function orgReadFailure(error: unknown) {
+    return {
+        ok: false, kind: "db_error",
+        detail: error instanceof Error ? error.message : "Organization lookup failed",
+    } as const;
+}
+
 export async function listMyOrgs(
     db: Db,
     userId: string,
 ): Promise<OrgResult<{ orgs: unknown[] }>> {
-    const { data: memberships, error } = await db
-        .from("org_members")
-        .select("org_id, role")
-        .eq("user_id", userId);
-    if (error) return { ok: false, kind: "db_error", detail: error.message };
-
-    const rows = (memberships ?? []) as { org_id: string; role: OrgRole }[];
-    const roleByOrg = new Map<string, OrgRole>();
-    for (const r of rows) roleByOrg.set(r.org_id, r.role);
-    const orgIds = [...roleByOrg.keys()];
-    if (orgIds.length === 0) return { ok: true, orgs: [] };
-
-    const { data: allOrgs, error: orgsError } = await db
-        .from("organizations")
-        .select("*")
-        .in("id", orgIds)
-        .is("deleted_at", null);
-    if (orgsError)
-        return { ok: false, kind: "db_error", detail: orgsError.message };
-    // A person's own organization is not one of "their organizations".
-    const orgs = ((allOrgs ?? []) as { id: string }[]).filter(
-        (org) => !isPersonalOrgRow(org),
-    );
-
-    // Roster sizes let the UI render "N members" without a second round-trip
-    // per org.
-    const { data: allMembers } = await db
-        .from("org_members")
-        .select("org_id")
-        .in("org_id", orgIds);
-    const memberCounts = new Map<string, number>();
-    for (const row of (allMembers ?? []) as { org_id?: string | null }[]) {
-        if (!row.org_id) continue;
-        memberCounts.set(row.org_id, (memberCounts.get(row.org_id) ?? 0) + 1);
+    try {
+        const memberships = await selectAllByKey<{ org_id: string; role: OrgRole }>(
+            "my memberships",
+            () => db.from("org_members").select("org_id, role").eq("user_id", userId),
+            "org_id",
+        );
+        const roles = new Map(memberships.map(row => [row.org_id, row.role]));
+        const allOrgs = await selectInBatches<{ id: string }>("organizations", roles.keys(), batch =>
+            db.from("organizations").select("*").in("id", batch).is("deleted_at", null),
+        );
+        const orgs = allOrgs.filter(org => !isPersonalOrgRow(org));
+        // Each batch can itself span many pages of members.
+        const counts = new Map<string, number>();
+        const members = await selectInBatches<{ org_id: string }>("member counts", orgs.map(org => org.id), batch =>
+            selectAllByKey<{ id: string; org_id: string }>("member counts", () =>
+                db.from("org_members").select("id, org_id").in("org_id", batch),
+            ),
+        );
+        for (const { org_id } of members) counts.set(org_id, (counts.get(org_id) ?? 0) + 1);
+        return {
+            ok: true,
+            orgs: orgs.map(org => ({
+                ...org,
+                role: roles.get(org.id) ?? null,
+                member_count: counts.get(org.id) ?? 0,
+            })),
+        };
+    } catch (error) {
+        return orgReadFailure(error);
     }
-
-    const enriched = orgs.map((o) => ({
-        ...o,
-        role: roleByOrg.get(o.id) ?? null,
-        member_count: memberCounts.get(o.id) ?? 0,
-    }));
-    return { ok: true, orgs: enriched };
 }
 
 export async function createOrg(
@@ -503,18 +498,16 @@ export async function listMembers(
     const role = await getOrgRole(params.userId, params.orgId, db);
     if (!role) return { ok: false, kind: "not_found" };
 
-    const { data, error } = await db
-        .from("org_members")
-        .select("id, user_id, role, created_at, can_access_private_content")
-        .eq("org_id", params.orgId);
-    if (error) return { ok: false, kind: "db_error", detail: error.message };
-
-    const rows = (data ?? []) as {
-        id: string;
-        user_id: string;
-        role: OrgRole;
-        created_at: string;
-    }[];
+    let rows: { id: string; user_id: string; role: OrgRole; created_at: string }[];
+    try {
+        rows = await selectAllByKey("organization members", () =>
+            db.from("org_members")
+                .select("id, user_id, role, created_at, can_access_private_content")
+                .eq("org_id", params.orgId),
+        );
+    } catch (error) {
+        return orgReadFailure(error);
+    }
     const profiles = await attachProfiles(db, rows);
     return {
         ok: true,
@@ -527,13 +520,15 @@ export async function listMembers(
     };
 }
 
-async function countOwners(db: Db, orgId: string): Promise<number> {
-    const { data } = await db
+async function checkOtherOwner(db: Db, orgId: string) {
+    const { data, error } = await db
         .from("org_members")
         .select("user_id")
         .eq("org_id", orgId)
-        .eq("role", "owner");
-    return ((data ?? []) as unknown[]).length;
+        .eq("role", "owner")
+        .limit(2);
+    if (error) return orgReadFailure(error);
+    return (data ?? []).length > 1 ? null : { ok: false, kind: "last_owner" } as const;
 }
 
 export async function updateMember(
@@ -570,8 +565,8 @@ export async function updateMember(
     // Last-owner protection: demoting the sole owner would strand the org
     // with nobody able to delete it or appoint an admin.
     if (targetRole === "owner" && nextRole !== "owner") {
-        const owners = await countOwners(db, params.orgId);
-        if (owners <= 1) return { ok: false, kind: "last_owner" };
+        const failure = await checkOtherOwner(db, params.orgId);
+        if (failure) return failure;
     }
 
     const { data: member, error } = await db
@@ -765,8 +760,8 @@ export async function removeMember(
     // Last-owner protection: never remove the sole owner, not even by their
     // own hand — they must appoint a successor first.
     if (targetRole === "owner") {
-        const owners = await countOwners(db, params.orgId);
-        if (owners <= 1) return { ok: false, kind: "last_owner" };
+        const failure = await checkOtherOwner(db, params.orgId);
+        if (failure) return failure;
     }
 
     // Public projects and skills without another explicit owner are
@@ -1071,13 +1066,15 @@ export async function listInvitations(
     // The roster of who has been asked to join is administrative detail.
     if (!isOrgAdmin(role)) return { ok: false, kind: "forbidden" };
 
-    const { data, error } = await db
-        .from("org_invitations")
-        .select("*")
-        .eq("org_id", params.orgId)
-        .order("created_at", { ascending: false });
-    if (error) return { ok: false, kind: "db_error", detail: error.message };
-    const rows = (data ?? []) as InvitationRow[];
+    let rows: InvitationRow[];
+    try {
+        const invitations = await selectAllByKey<InvitationRow>("organization invitations", () =>
+            db.from("org_invitations").select("*").eq("org_id", params.orgId),
+        );
+        rows = sortRows(invitations, "created_at").reverse();
+    } catch (error) {
+        return orgReadFailure(error);
+    }
     const profiles = await attachProfiles(
         db,
         rows

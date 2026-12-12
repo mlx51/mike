@@ -1,5 +1,5 @@
 import type { Db } from "./supabase";
-import { selectInBatches } from "./batchedQuery";
+import { selectAllByKey, selectInBatches, sortRows } from "./batchedQuery";
 import type { ProjectRole } from "./permissions";
 
 // Declared here rather than imported from ./access, which imports this file.
@@ -251,44 +251,30 @@ export async function listOrgAccessPeople(
     | { ok: true; people: OrgAccessPerson[] }
     | { ok: false; detail: string }
 > {
-    const [{ data: memberships, error: membersError }, listed] =
-        await Promise.all([
-            db
-                .from("org_members")
-                .select("user_id, role")
-                .eq("org_id", params.orgId),
+    let memberRows: { user_id: string; role: OrgRole }[];
+    let profiles: { user_id: string; email: string | null; display_name: string | null; profile_photo?: string | null }[];
+    let listed: Awaited<ReturnType<typeof listOrgAccessOverrides>>;
+    try {
+        [memberRows, listed] = await Promise.all([
+            selectAllByKey<{ user_id: string; role: OrgRole }>("organization members", () =>
+                db.from("org_members").select("user_id, role").eq("org_id", params.orgId),
+                "user_id",
+            ),
             listOrgAccessOverrides(db, params.kind, params.resourceId),
         ]);
-    if (membersError)
-        return { ok: false, detail: membersError.message };
-    if (!listed.ok) return listed;
-
-    const memberRows = (memberships ?? []) as {
-        user_id: string;
-        role: OrgRole;
-    }[];
-    const userIds = memberRows.map(
-        (membership) => membership.user_id,
-    );
-    const { data: profiles, error: profilesError } = userIds.length
-        ? await db
-              .from("user_profiles")
-              .select("user_id, email, display_name, profile_photo")
-              .in("user_id", userIds)
-        : { data: [], error: null };
-    if (profilesError)
-        return { ok: false, detail: profilesError.message };
+        if (!listed.ok) return listed;
+        profiles = await selectInBatches("member profiles", memberRows.map(row => row.user_id), batch =>
+            db.from("user_profiles").select("user_id, email, display_name, profile_photo").in("user_id", batch),
+        );
+    } catch (error) {
+        return { ok: false, detail: error instanceof Error ? error.message : "Member lookup failed" };
+    }
 
     const overrideByUserId = new Map(
         listed.overrides.map((override) => [override.user_id, override.role]),
     );
     const profileByUserId = new Map(
-        ((profiles ?? []) as {
-            user_id: string;
-            email: string | null;
-            display_name: string | null;
-            profile_photo?: string | null;
-        }[]).map((profile) => [profile.user_id, profile]),
+        profiles.map(profile => [profile.user_id, profile]),
     );
     // No Owner left among the members: the creator is not one of them and
     // nobody else was made an Owner. Both lists are complete here, so this is
@@ -370,18 +356,16 @@ export async function listOrgAccessOverrides(
     | { ok: false; detail: string }
 > {
     const config = CONFIG[kind];
-    const { data, error } = await db
-        .from(config.table)
-        .select("id, user_id, role, assigned_by, created_at, updated_at")
-        .eq(config.resourceColumn, resourceId)
-        .order("created_at", { ascending: true });
-    if (error) {
-        return {
-            ok: false,
-            detail: error.message ?? "Failed to load organization access overrides",
-        };
+    try {
+        const overrides = await selectAllByKey<OrgAccessOverride>("organization access overrides", () =>
+            db.from(config.table)
+                .select("id, user_id, role, assigned_by, created_at, updated_at")
+                .eq(config.resourceColumn, resourceId),
+        );
+        return { ok: true, overrides: sortRows(overrides, "created_at") };
+    } catch (error) {
+        return { ok: false, detail: error instanceof Error ? error.message : "Override lookup failed" };
     }
-    return { ok: true, overrides: (data ?? []) as OrgAccessOverride[] };
 }
 
 /** Persist an explicit exception to the member's organization-role default. */

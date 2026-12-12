@@ -9,14 +9,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ToastViewportUI, clearToasts } from "@mike/ui";
 import { AuthProvider, useAuth } from "./AuthContext";
 
-const reporting = vi.hoisted(() => ({
-    reportApiFailure: vi.fn(),
-    reportNetworkFailure: vi.fn(),
+// Keep the full reporting path through ownership and browser-state checks.
+vi.mock("@/app/lib/errorReporting", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("@/app/lib/errorReporting")>();
+    return { ...actual, reportApiFailure: vi.fn(actual.reportApiFailure) };
+});
+vi.mock("@sentry/nextjs", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("@sentry/nextjs")>()),
+    isEnabled: vi.fn(() => false),
+    captureException: vi.fn(() => "event-id"),
 }));
-vi.mock("@/app/lib/errorReporting", async (importOriginal) => ({
-    ...(await importOriginal<typeof import("@/app/lib/errorReporting")>()),
-    ...reporting,
-}));
+import * as Sentry from "@sentry/nextjs";
+import { reportApiFailure } from "@/app/lib/errorReporting";
 
 const user = {
     id: "user-1",
@@ -31,6 +35,7 @@ function upstreamUnavailable(): Response {
             code: "upstream_unavailable",
             detail: "The server is temporarily unreachable. Please try again shortly.",
             request_id: "req-outage",
+            reporting_owner: "backend",
         }),
         { status: 503, headers: { "content-type": "application/json" } },
     );
@@ -53,9 +58,9 @@ function Consumer() {
     );
 }
 
-const fetchMock = vi.fn();
+const fetchMock = vi.fn<(request: RequestInfo | URL) => Promise<Response>>();
 const sessionCalls = () =>
-    fetchMock.mock.calls.filter(([url]) => String(url) === "/api/auth/session")
+    fetchMock.mock.calls.filter(([request]) => new URL(request instanceof Request ? request.url : request, document.baseURI).pathname === "/api/auth/session")
         .length;
 
 async function flush() {
@@ -72,6 +77,7 @@ describe("AuthProvider during an auth outage", () => {
         vi.useFakeTimers();
         clearToasts();
         fetchMock.mockReset();
+        vi.mocked(Sentry.isEnabled).mockReturnValue(false);
         vi.stubGlobal("fetch", fetchMock);
         window.history.pushState({}, "", "/projects");
     });
@@ -134,7 +140,7 @@ describe("AuthProvider during an auth outage", () => {
         // The first failure goes to reportApiFailure, which only marks an
         // upstream_unavailable the backend already reported; the retries are
         // marked handled without it.
-        expect(reporting.reportApiFailure).toHaveBeenCalledExactlyOnceWith(
+        expect(reportApiFailure).toHaveBeenCalledExactlyOnceWith(
             expect.objectContaining({ code: "upstream_unavailable" }),
         );
     });
@@ -196,9 +202,53 @@ describe("AuthProvider during an auth outage", () => {
 
         // A retry cannot fix a bug: one request, one report, loader down.
         expect(sessionCalls()).toBe(1);
-        expect(reporting.reportApiFailure).toHaveBeenCalledOnce();
+        expect(reportApiFailure).toHaveBeenCalledOnce();
         expect(screen.getByTestId("loading")).toHaveTextContent("false");
         expect(screen.getAllByText(/Couldn't check your session/)).toHaveLength(1);
+    });
+
+    it("reports a 500 that ends an outage and replaces the outage notice", async () => {
+        vi.mocked(Sentry.isEnabled).mockReturnValue(true);
+        fetchMock
+            .mockResolvedValueOnce(new Response("Bad Gateway", { status: 502 }))
+            .mockResolvedValueOnce(new Response("Bad Gateway", { status: 502 }))
+            .mockResolvedValueOnce(internalError());
+
+        render(<AuthProvider><Consumer /><ToastViewportUI /></AuthProvider>);
+        await flush();
+        await advance(1_000);
+        expect(screen.getAllByText(/Couldn't check your session/)).toHaveLength(1);
+        await advance(2_000);
+
+        expect(reportApiFailure).toHaveBeenCalledTimes(2);
+        expect(Sentry.captureException).toHaveBeenCalledTimes(2);
+        expect(Sentry.captureException).toHaveBeenNthCalledWith(1, expect.objectContaining({ status: 502 }));
+        expect(Sentry.captureException).toHaveBeenNthCalledWith(2,
+            expect.objectContaining({ status: 500, code: "internal_error", requestId: "req-500" }),
+        );
+
+        expect(screen.getAllByText(/Couldn't check your session/)).toHaveLength(1);
+        expect(screen.getByTestId("loading")).toHaveTextContent("false");
+        await advance(60_000);
+        expect(sessionCalls()).toBe(3);
+    });
+
+    it.each([
+        [403, { detail: "Session check denied." }, /Session check denied/],
+        [500, { code: "internal_error", reporting_owner: "backend" }, /Couldn't check your session/],
+    ] as const)("shows the terminal %i after an outage without a duplicate capture", async (status, body, notice) => {
+        vi.mocked(Sentry.isEnabled).mockReturnValue(true);
+        fetchMock.mockResolvedValueOnce(upstreamUnavailable())
+            .mockResolvedValueOnce(Response.json(body, { status }));
+        render(<AuthProvider><Consumer /><ToastViewportUI /></AuthProvider>);
+        await flush();
+        await advance(1_000);
+
+
+        expect(screen.getByText(notice)).toBeInTheDocument();
+        expect(Sentry.captureException).not.toHaveBeenCalled();
+        await advance(60_000);
+        expect(sessionCalls()).toBe(2);
     });
 
     it("does not retry a schema_out_of_date 503", async () => {
@@ -263,7 +313,7 @@ describe("AuthProvider during an auth outage", () => {
         await advance(5 * 60_000);
 
         expect(sessionCalls()).toBeGreaterThan(5);
-        expect(reporting.reportApiFailure).toHaveBeenCalledOnce();
+        expect(reportApiFailure).toHaveBeenCalledOnce();
         expect(screen.getByTestId("loading")).toHaveTextContent("true");
     });
 

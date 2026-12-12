@@ -17,7 +17,7 @@ import {
   isGoogleServiceAvailable,
 } from "./googleAvailability";
 import { ConnectorSetupError } from "../mcp/errors";
-import { googleDriveRequest } from "./googleDriveHttp";
+import { googleDriveRequest, GoogleDriveUserError } from "./googleDriveHttp";
 import { AppError, type ErrorKind } from "../appError";
 import {
   connectorSettingsPatch,
@@ -153,7 +153,9 @@ export async function workspaceRequest(
     return await googleDriveRequest(url, init, 8 * 1024 * 1024);
   } catch (error) {
     throw new GoogleWorkspaceError(
-      "Google did not return a complete response within the request limits. Try a smaller request.",
+      error instanceof GoogleDriveUserError
+        ? "Google did not return a complete response within the request limits. Try a smaller request."
+        : "Google could not be reached. Try again later.",
       { cause: error },
     );
   }

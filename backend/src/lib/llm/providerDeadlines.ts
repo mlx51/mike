@@ -1,18 +1,24 @@
 import type { LanguageModelMiddleware } from "ai" with {
   "resolution-mode": "import",
 };
+import { admitProvider } from "./providerFailureGate";
 import { abortable } from "../abortable";
 import { streamChunkTimeouts } from "../runtimeConfig";
 
 /** Bound one provider call, including headers, without timing the SDK's tools. */
 export function providerDeadlines(
+  scope: string,
   onActivity?: () => void,
 ): LanguageModelMiddleware {
   return {
     wrapStream: async ({ model, params }) => {
+      const report = admitProvider(scope);
       const limits = streamChunkTimeouts();
       const controller = new AbortController();
-      const forwardAbort = () => controller.abort(params.abortSignal?.reason);
+      const forwardAbort = () => {
+        report("cancelled");
+        controller.abort(params.abortSignal?.reason);
+      };
       let timer: ReturnType<typeof setTimeout> | undefined;
       const cleanup = () => {
         clearTimeout(timer);
@@ -21,13 +27,15 @@ export function providerDeadlines(
       const arm = (label: string, ms: number) => {
         clearTimeout(timer);
         timer = setTimeout(
-          () =>
+          () => {
+            report("stall");
             controller.abort(
               new DOMException(
                 `${label} timeout of ${ms}ms exceeded`,
                 "TimeoutError",
               ),
-            ),
+            );
+          },
           ms,
         );
         timer.unref?.();
@@ -60,6 +68,7 @@ export function providerDeadlines(
               try {
                 const next = await abortable(reader.read(), controller.signal);
                 if (next.done) {
+                  report("success");
                   cleanup();
                   sink.close();
                   return;
@@ -76,6 +85,7 @@ export function providerDeadlines(
                     break;
                   case "finish":
                   case "error":
+                    report(part.type === "finish" ? "success" : "cancelled");
                     cleanup();
                     sink.enqueue(part);
                     sink.close();
@@ -84,12 +94,14 @@ export function providerDeadlines(
                 }
                 sink.enqueue(part);
               } catch (error) {
+                report("cancelled");
                 cleanup();
                 void reader.cancel(error).catch(() => {});
                 sink.error(error);
               }
             },
             cancel(reason) {
+              report("cancelled");
               cleanup();
               controller.abort(reason);
               void reader.cancel(reason).catch(() => {});
@@ -97,6 +109,7 @@ export function providerDeadlines(
           }),
         };
       } catch (error) {
+        report("cancelled");
         cleanup();
         throw error;
       }

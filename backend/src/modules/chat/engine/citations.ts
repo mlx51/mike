@@ -292,7 +292,7 @@ export function createCitation(
     document: {
       document_id: documentId,
       title: filename,
-      type: sourceDocumentType(filename),
+      type: sourceDocumentType(filename, requestScopedDocument?.file_type),
       metadata: [],
       quote,
       version_id: docInfo?.version_id ?? null,

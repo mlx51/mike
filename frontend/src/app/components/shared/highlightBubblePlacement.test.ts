@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
     dockHighlightBubble,
     highlightRects,
+    pdfTextLineRects,
+    pdfTextLineTracker,
     placeHighlightBubble,
 } from "./highlightBubblePlacement";
 import type { EditAnnotation } from "./types";
@@ -45,8 +47,94 @@ describe("placeHighlightBubble", () => {
         expect(placeHighlightBubble([], viewport, size)).toBeNull();
     });
 
+    it("goes below a quote rather than over the title just above it", () => {
+        const title = box(120, 280, 150, 14);
+        const quote = [box(120, 300, 300, 14)];
+        expect(placeHighlightBubble(quote, viewport, size, [title])).toEqual({ left: 120, top: 314 + 6 });
+    });
+
+    it("stays above when the line below is text too, or the free side has no room", () => {
+        const quote = [box(120, 300, 300, 14)];
+        const around = [box(120, 280, 150, 14), box(120, 320, 300, 14)];
+        expect(placeHighlightBubble(quote, viewport, size, around)?.top).toBe(300 - 6 - 36);
+        const nearBottom = [box(120, 750, 300, 14)];
+        expect(placeHighlightBubble(nearBottom, viewport, size, [box(120, 730, 150, 14)])?.top).toBe(750 - 6 - 36);
+    });
+
+    it("ignores text beside the place it would take", () => {
+        const quote = [box(120, 300, 300, 14)];
+        expect(placeHighlightBubble(quote, viewport, size, [box(400, 270, 100, 14)])?.top).toBe(300 - 6 - 36);
+    });
+
     it("docks over the middle of the bottom of the canvas", () => {
         expect(dockHighlightBubble(viewport, size)).toEqual({ left: 200, top: 800 - 16 - 36 });
+    });
+});
+
+describe("pdfTextLineRects", () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    it("lists the text lines of the highlighted page only", () => {
+        const host = document.createElement("div");
+        host.innerHTML =
+            '<div class="pdf-text-layer" id="p1">' +
+            '<span class="pdf-text-item" data-y="10">Title</span>' +
+            '<span class="pdf-text-item" data-y="30"><span class="pdf-text-highlight">Quote</span></span>' +
+            '<span class="pdf-text-item" data-y="50"> </span>' +
+            "</div>" +
+            '<div class="pdf-text-layer"><span class="pdf-text-item" data-y="900">Next page</span></div>';
+        vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+            return new DOMRect(0, Number(this.dataset.y ?? 0), 100, 14);
+        });
+        expect(pdfTextLineRects(host).map((rect) => rect.top)).toEqual([10, 30]);
+    });
+
+    it("lists nothing without a PDF highlight", () => {
+        const host = document.createElement("div");
+        host.innerHTML = '<div class="pdf-text-layer"><span class="pdf-text-item">Title</span></div>';
+        expect(pdfTextLineRects(host)).toEqual([]);
+    });
+});
+
+describe("pdfTextLineTracker", () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    function page() {
+        const host = document.createElement("div");
+        host.innerHTML =
+            '<div class="pdf-text-layer">' +
+            '<span class="pdf-text-item" data-y="10">Title</span>' +
+            '<span class="pdf-text-item" data-y="30"><span class="pdf-text-highlight">Quote</span></span>' +
+            "</div>";
+        const measured: number[] = [];
+        vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+            measured.push(Number(this.dataset.y));
+            return new DOMRect(0, Number(this.dataset.y ?? 0), 100, 14);
+        });
+        return { host, measured };
+    }
+
+    it("measures the page's lines once, and moves them with the highlight as it scrolls", () => {
+        const { host, measured } = page();
+        const lines = pdfTextLineTracker();
+        expect(lines(host, new DOMRect(0, 30, 50, 14)).map((line) => line.top)).toEqual([10, 30]);
+        expect(lines(host, new DOMRect(0, 30, 50, 14)).map((line) => line.top)).toEqual([10, 30]);
+        expect(lines(host, new DOMRect(5, -70, 50, 14))).toEqual([
+            { left: 5, right: 105, top: -90, bottom: -76 },
+            { left: 5, right: 105, top: -70, bottom: -56 },
+        ]);
+        expect(measured).toEqual([10, 30]);
+    });
+
+    it("measures again after a zoom or when the page's text is drawn again", () => {
+        const { host, measured } = page();
+        const lines = pdfTextLineTracker();
+        lines(host, new DOMRect(0, 30, 50, 14));
+        lines(host, new DOMRect(0, 60, 100, 28));
+        expect(measured).toEqual([10, 30, 10, 30]);
+        host.querySelector(".pdf-text-layer")!.insertAdjacentHTML("beforeend", '<span class="pdf-text-item" data-y="50">More</span>');
+        expect(lines(host, new DOMRect(0, 60, 100, 28)).map((line) => line.top)).toEqual([10, 30, 50]);
+        expect(measured).toHaveLength(7);
     });
 });
 

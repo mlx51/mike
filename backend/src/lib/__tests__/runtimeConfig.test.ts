@@ -13,6 +13,7 @@ import {
   uploadProcessingConfiguration,
   storagePublicEndpointWarnings,
   uploadSessionRateLimitConfiguration,
+  rateLimitWindowMs,
   validateRuntimeConfiguration,
 } from "../runtimeConfig";
 
@@ -235,6 +236,30 @@ describe("LLM_PROVIDER_DATA_RETENTION", () => {
   });
 });
 
+describe("rate limit timer windows", () => {
+  it("retains the largest whole-minute and whole-hour windows Node can schedule", () => {
+    expect(rateLimitWindowMs("RATE_LIMIT_AUTH_LOGIN_WINDOW_MINUTES", {
+      RATE_LIMIT_AUTH_LOGIN_WINDOW_MINUTES: "35791",
+    })).toBe(35_791 * 60_000);
+    expect(rateLimitWindowMs("RATE_LIMIT_AUTH_EMAIL_WINDOW_HOURS", {
+      RATE_LIMIT_AUTH_EMAIL_WINDOW_HOURS: "596",
+    })).toBe(596 * 3_600_000);
+  });
+
+  it("uses each lane's default instead of overflowing the memory store timer", () => {
+    expect(rateLimitWindowMs("RATE_LIMIT_AUTH_LOGIN_WINDOW_MINUTES", {
+      RATE_LIMIT_AUTH_LOGIN_WINDOW_MINUTES: "35792",
+    })).toBe(15 * 60_000);
+    expect(rateLimitWindowMs("RATE_LIMIT_AUTH_EMAIL_WINDOW_HOURS", {
+      RATE_LIMIT_AUTH_EMAIL_WINDOW_HOURS: "597",
+    })).toBe(3_600_000);
+    expect(uploadSessionRateLimitConfiguration({
+      RATE_LIMIT_UPLOAD_SESSION_MUTATION_WINDOW_MINUTES: "36000",
+      RATE_LIMIT_UPLOAD_SESSION_POLL_WINDOW_MINUTES: "36000",
+    })).toMatchObject({ mutationWindowMs: 15 * 60_000, pollingWindowMs: 15 * 60_000 });
+  });
+});
+
 describe("upload-session rate-limit configuration", () => {
   it("uses safe defaults when overrides are absent or invalid", () => {
     expect(
@@ -243,9 +268,9 @@ describe("upload-session rate-limit configuration", () => {
         RATE_LIMIT_UPLOAD_SESSION_POLL_MAX: "not-a-number",
       }),
     ).toEqual({
-      mutationWindowMinutes: 15,
+      mutationWindowMs: 15 * 60_000,
       mutationMax: 300,
-      pollingWindowMinutes: 15,
+      pollingWindowMs: 15 * 60_000,
       pollingMax: 3_000,
       sessionCreationMaxPerHour: 50,
     });
@@ -261,9 +286,9 @@ describe("upload-session rate-limit configuration", () => {
         RATE_LIMIT_UPLOAD_SESSION_CREATE_MAX_PER_HOUR: "250",
       }),
     ).toEqual({
-      mutationWindowMinutes: 10,
+      mutationWindowMs: 10 * 60_000,
       mutationMax: 900,
-      pollingWindowMinutes: 20,
+      pollingWindowMs: 20 * 60_000,
       pollingMax: 6_000,
       sessionCreationMaxPerHour: 250,
     });

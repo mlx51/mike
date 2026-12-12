@@ -144,7 +144,7 @@ describe("HTTP refusals", () => {
 
     const error = await failure(streamWithProvider(turn()));
 
-    expect(error.message).toBe("overloaded");
+    expect(error.message).toMatch(/OpenAI is overloaded or unavailable/);
     expect(providerFailureKind(error)).toBe("chat.provider_unavailable");
   });
 });

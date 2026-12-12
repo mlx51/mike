@@ -70,6 +70,7 @@ export async function handleDocumentPrecomputeText(
         );
       }
       const text = await extract("legacyOfficeText", raw);
+      if (!text.trim()) return;
       const body = Buffer.from(text, "utf8");
       await uploadFile(
         extractedTextKey(versionId),

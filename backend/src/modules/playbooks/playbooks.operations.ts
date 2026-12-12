@@ -33,9 +33,6 @@ export type {
 import crypto from "node:crypto";
 import { AppError } from "../../lib/appError";
 import { safeError } from "../../lib/safeError";
-const { jsonrepair } = require("jsonrepair") as {
-  jsonrepair: (text: string) => string;
-};
 import { z } from "zod";
 import {
   ensureDocAccess,
@@ -44,7 +41,7 @@ import {
   type OrgRole,
 } from "../../lib/access";
 import { PERSONAL_WORKSPACE, resolveWorkspaceFilter, workspaceMatches, type WorkspaceFilter } from "../../lib/workspace";
-import { selectAllByKey, selectInBatches } from "../../lib/batchedQuery";
+import { selectAllByKey, selectInBatches, sortRows } from "../../lib/batchedQuery";
 import type { EditAnnotation } from "@mike/contracts";
 import { extractDocxBodyText, type EditInput } from "../../lib/docxTrackedChanges";
 import { loadActiveVersion } from "../../lib/documentVersions";
@@ -200,28 +197,26 @@ function parseJson(value: unknown): unknown {
   }
 }
 
-function parseModelJson(raw: string): unknown {
-  const cleaned = raw
-    .trim()
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```$/i, "");
-  try {
-    return JSON.parse(cleaned);
-  } catch {
-    const start = cleaned.indexOf("{");
-    const end = cleaned.lastIndexOf("}");
-    if (start >= 0 && end > start) {
-      const slice = cleaned.slice(start, end + 1);
-      try {
-        return JSON.parse(slice);
-      } catch {
-        return JSON.parse(jsonrepair(slice));
-      }
-    }
+function checkPlaybookCompletion(reason?: string) {
+  if (reason === "length")
     throw new PlaybookModelOutputError(
-      "The model did not return structured JSON.",
+      "The model reached its output limit. Try a shorter document or choose a different model.",
     );
+}
+
+function parseModelJson(raw: string): unknown {
+  // Keep surrounding Markdown or explanations out of the JSON. Never
+  // synthesize closing brackets for a truncated list of rules or findings.
+  const start = raw.indexOf("{");
+  const end = raw.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    try {
+      return JSON.parse(raw.slice(start, end + 1));
+    } catch {
+      // Import can ask the model for one complete response again.
+    }
   }
+  throw new PlaybookModelOutputError("The model did not return complete structured JSON.");
 }
 
 function conditionObjectText(value: Record<string, unknown>): string {
@@ -996,19 +991,14 @@ async function playbookSourceStorageKey(
   return data?.source_storage_key ? String(data.source_storage_key) : null;
 }
 
-/**
- * How often work in progress (a review or an import) records on its row that
- * it is still at it. The db_jobs lease cannot carry this: the runner fences
- * every write on the claim's `claimed_at`, so a handler may not renew it, and
- * its 10-minute stale threshold is longer than a reader should wait to learn
- * that work stopped.
- */
+// Inline work (queue disabled or a synchronous tool call) has no job
+// lease. Keep its advisory UI signal separate from durable ownership.
 const PLAYBOOK_HEARTBEAT_MS = 30_000;
 /** A running row whose heartbeat is older than this is no longer attended. */
 const PLAYBOOK_SILENT_MS = 2 * 60_000;
 /**
  * However fresh its heartbeat, work this old is presumed wedged, so a
- * re-claimed job stops deferring to it and runs the work itself.
+ * reader can surface a stalled inline operation.
  */
 const PLAYBOOK_MAX_ATTENDED_MS = 60 * 60_000;
 
@@ -1026,7 +1016,7 @@ export function playbookImportJobKey(importId: string): string {
  * True while some process is visibly working on a running row: its heartbeat
  * is recent and it has not been at it implausibly long.
  */
-export function playbookWorkAttended(
+function inlineWorkAttended(
   row: Record<string, unknown>,
   now = Date.now(),
 ): boolean {
@@ -1054,7 +1044,7 @@ async function interruptedPlaybookWork(
 ): Promise<Set<string>> {
   const silent = rows
     .filter(
-      (row) => row.status === "running" && !playbookWorkAttended(row, now),
+      (row) => row.status === "running" && !inlineWorkAttended(row, now),
     )
     .map((row) => String(row.id));
   if (!silent.length) return new Set();
@@ -1431,12 +1421,13 @@ export async function compilePlaybookImport(
   /** The file, or how to read it; a file that cannot be read fails the import. */
   file: Buffer | (() => Promise<Buffer>),
   dependencies: PlaybookImportArgs["dependencies"] = {},
+  leased = false,
 ): Promise<Playbook> {
   const { attemptId, userId, model } = work;
   const compilationTimeoutMs = playbookCompilationTimeoutMs();
   let stage: PlaybookImportStage = enterImportStage("validating_file");
   let uploadedStorageKey: string | null = null;
-  const stopHeartbeat = keepPlaybookWorkAttended(
+  const stopHeartbeat = leased ? undefined : keepPlaybookWorkAttended(
     db,
     "playbook_imports",
     attemptId,
@@ -1496,6 +1487,7 @@ export async function compilePlaybookImport(
           "You compile legal playbooks into auditable structured data. Return only valid JSON and never add legal positions absent from the source.",
         user: compilationPrompt(structure, name),
         maxTokens: 16_000,
+        onFinishReason: checkPlaybookCompletion,
         apiKeys,
         usage: importUsage,
       }),
@@ -1517,6 +1509,7 @@ export async function compilePlaybookImport(
               "You compile legal playbooks into auditable structured data. Your previous response failed validation. Return exactly one complete valid JSON object and no other text.",
             user: compilationRetryPrompt(structure, name, validationError),
             maxTokens: 16_000,
+            onFinishReason: checkPlaybookCompletion,
             apiKeys,
             usage: importUsage,
           }),
@@ -1633,13 +1626,13 @@ export async function compilePlaybookImport(
       work,
     });
   } finally {
-    stopHeartbeat();
+    stopHeartbeat?.();
   }
 }
 
 /**
- * Write a replacement's content only if the playbook is still the version
- * the import began from. Every write to a playbook's content sets
+ * Save only if the playbook is still the version the edit or import
+ * began from. Every write to a playbook's content sets
  * updated_at in this module (there is no trigger), so an unchanged value
  * means no write since. A job queued before target_updated_at existed has
  * no value to compare and writes unguarded, as it always did.
@@ -1782,7 +1775,7 @@ export async function updatePlaybookContent(
   id: string,
   raw: unknown,
   db: Db = createServerSupabase(),
-  access: { visibility?: unknown } = {},
+  access: { visibility?: unknown; expectedUpdatedAt?: string } = {},
   email?: string | null,
 ): Promise<Playbook> {
   const playbook = await editablePlaybook(userId, id, db, email);
@@ -1795,30 +1788,33 @@ export async function updatePlaybookContent(
   const content = stableIds(parsed.data);
   const visibility = parseContentVisibility(access.visibility, playbook.orgId);
   if (!visibility.ok) throw new PlaybookRequestError(visibility.detail);
-  const updates: Record<string, unknown> = {
-    name: content.name.trim() || "Untitled playbook",
+  const nextVisibility = visibility.visibility ?? playbook.visibility;
+  if (nextVisibility !== playbook.visibility && !playbook.canManageAccess)
+    throw new PlaybookRequestError(
+      "Only an owner of this playbook can change who can open it.",
+      403,
+    );
+
+  // Guard the write itself. A replacement or another tab may have won
+  // since the read above, even for a legacy client with no base timestamp.
+  const expected = access.expectedUpdatedAt ?? playbook.updatedAt;
+  const updatedAt = new Date(Math.max(Date.now(), Date.parse(playbook.updatedAt) + 1)).toISOString();
+  const name = content.name.trim() || "Untitled playbook";
+  const { data, error } = await replacePlaybookContent(db, id, expected, {
+    name,
     description: content.description,
     content_json: content,
-    updated_at: new Date().toISOString(),
-  };
-  if (
-    visibility.visibility &&
-    visibility.visibility !== playbook.visibility
-  ) {
-    // Opening a playbook to the organization, or closing it, is an access
-    // change like any other share.
-    if (!playbook.canManageAccess)
-      throw new PlaybookRequestError(
-        "Only an owner of this playbook can change who can open it.",
-        403,
-      );
-    updates.visibility = visibility.visibility;
-  }
-  // Access was checked above, for this caller's role; an editor writes to a
-  // playbook they did not create.
-  const { error } = await db.from("playbooks").update(updates).eq("id", id);
+    updated_at: updatedAt,
+    ...(nextVisibility !== playbook.visibility && { visibility: nextVisibility }),
+  }).maybeSingle();
   if (error) throw error;
-  return getPlaybook(userId, id, db, email);
+  if (!data)
+    throw new PlaybookRequestError(
+      "This playbook changed in another tab or editor. Copy your unsaved changes and reload before editing again.",
+      409,
+    );
+  // A separate read could acknowledge a later writer's version as ours.
+  return { ...playbook, name, description: content.description, content, visibility: nextVisibility, updatedAt };
 }
 
 const READ_SOURCE_TOOL: OpenAIToolSchema = {
@@ -1880,7 +1876,7 @@ function reviewPrompt(
 ): string {
   return `Review the full contract against the playbook. Apply unacceptable positions first. In strict mode, fallback matches still need review. In permissive mode, a fallback may be acceptable but explain which fallback applies. Flag a missing required rule as missing_required. Use not_applicable only when an optional concept is absent. Quote exact contract text so Word can locate it. suggestedText must be a complete replacement for quote, or the complete clause to insert for missing_required. For missing_required, set insertAfter to the exact final words (up to 200 characters) of the existing clause the new clause should follow, or leave it empty if no clause fits. Do not suggest an edit for acceptable or not_applicable findings. Do not invent contract language or findings.
 
-${instructions?.trim() ? `ADDITIONAL REVIEW INSTRUCTIONS:\n${instructions.trim().slice(0, 8_000)}\n` : ""}
+${instructions?.trim() ? `ADDITIONAL REVIEW INSTRUCTIONS:\n${instructions.trim()}\n` : ""}
 
 Return JSON only:
 {"summary":"","findings":[{"topicId":"topic-1|null","ruleId":"topic-1-rule-1|null","ruleName":"","status":"not_applicable|acceptable|needs_review|unacceptable|missing_required|outside_scope","quote":"exact contract text or empty when missing","location":"section or heading","analysis":"","suggestedText":"","insertAfter":"exact contract text, only for missing_required"}]}
@@ -1958,7 +1954,7 @@ export function normalizeFindings(
         ? finding.ruleId
         : ruleIdByName.get(finding.ruleName.trim().toLowerCase()) || null;
     const rule = ruleId ? rules.get(ruleId) : null;
-    if (!rule || !ruleId || seen.has(ruleId)) continue;
+    if (!rule || !ruleId) continue;
     seen.add(ruleId);
     normalized.push({
       ...finding,
@@ -2137,6 +2133,8 @@ export function playbookReviewWork(
  * snapshot the review is later run from.
  */
 export async function beginPlaybookReview(args: PlaybookReviewRequest) {
+  if ((args.instructions?.trim().length ?? 0) > 8_000)
+    throw new PlaybookRequestError("Additional instructions must be 8,000 characters or fewer.");
   const db = args.db ?? createServerSupabase();
   validateModel(args.model);
   const stored = args.documentId
@@ -2254,9 +2252,10 @@ export async function runPlaybookReview(
   apiKeys?: UserApiKeys,
   /** The asking chat turn's; see PlaybookReviewRequest.signal. */
   signal?: AbortSignal,
+  leased = false,
 ) {
   const { runId } = work;
-  const stopHeartbeat = keepPlaybookWorkAttended(db, "playbook_runs", runId);
+  const stopHeartbeat = leased ? undefined : keepPlaybookWorkAttended(db, "playbook_runs", runId);
   let stage: PlaybookReportStage = "review.model";
   markStage(stage);
   try {
@@ -2306,6 +2305,7 @@ export async function runPlaybookReview(
           systemPrompt: REVIEW_SYSTEM_PROMPT,
           user: prompt,
           maxTokens: 20_000,
+          onFinishReason: checkPlaybookCompletion,
           apiKeys: keys,
           abortSignal: signal,
           usage,
@@ -2422,7 +2422,7 @@ export async function runPlaybookReview(
       await recordPlaybookRunAudit(db, work, { status: "failed" });
     throw error;
   } finally {
-    stopHeartbeat();
+    stopHeartbeat?.();
   }
 }
 
@@ -2463,6 +2463,7 @@ async function completeReviewWithSources(args: {
         })),
       ),
   });
+  checkPlaybookCompletion(result.finishReason);
   return result.fullText;
 }
 
@@ -2497,17 +2498,25 @@ export async function listPlaybookRuns(
   playbookId: string,
   db: Db = createServerSupabase(),
   email?: string | null,
+  includeRunId?: string,
 ) {
   await getPlaybook(userId, playbookId, db, email);
-  const { data, error } = await db
+  const ownRuns = () => db
     .from("playbook_runs")
     .select("*")
     .eq("playbook_id", playbookId)
-    .eq("user_id", userId)
+    .eq("user_id", userId);
+  const { data, error } = await ownRuns()
     .order("started_at", { ascending: false })
+    .order("id", { ascending: false })
     .limit(50);
   if (error) throw error;
   const rows = (data ?? []) as Record<string, unknown>[];
+  if (includeRunId && !rows.some((row) => row.id === includeRunId)) {
+    const selected = await ownRuns().eq("id", includeRunId).maybeSingle();
+    if (selected.error) throw selected.error;
+    if (selected.data) rows.push(selected.data);
+  }
   const interrupted = await interruptedRuns(db, rows);
   return withCurrentEditStatus(
     db,
@@ -2528,13 +2537,12 @@ async function withCurrentEditStatus<
     ),
   );
   if (!ids.length) return runs;
-  const { data, error } = await db
-    .from("document_edits")
-    .select("id, status")
-    .in("id", ids);
-  if (error) throw error;
+  const data = await selectInBatches<{ id: string; status: string }>(
+    "playbook edit statuses", ids,
+    (batch) => db.from("document_edits").select("id, status").in("id", batch),
+  );
   const status = new Map(
-    (data ?? []).map((row) => [String(row.id), row.status as string]),
+    data.map((row) => [String(row.id), row.status as string]),
   );
   return runs.map((run) => ({
     ...run,
@@ -2617,7 +2625,7 @@ export async function listAllPlaybookRuns(
 async function readVisibleRuns(
   userId: string,
   db: Db,
-  options: { workspace?: unknown; email?: string | null; before?: string },
+  options: { workspace?: unknown; email?: string | null; before?: string; beforeId?: string },
   read: { columns: string; limit: number },
 ): Promise<{ rows: Record<string, unknown>[]; names: Map<string, string> }> {
   const scope = await playbookListScope(userId, db, options.workspace);
@@ -2632,33 +2640,33 @@ async function readVisibleRuns(
   const runs = await selectInBatches<Record<string, unknown>>(
     "visible playbook runs",
     names.keys(),
-    (batch) => {
-      let query = db
+    async (batch) => {
+      const page = () => db
         .from("playbook_runs")
         .select(read.columns as "*")
         .eq("user_id", userId)
-        .in("playbook_id", batch);
-      if (options.before) query = query.lt("started_at", options.before);
-      return query
+        .in("playbook_id", batch)
         .order("started_at", { ascending: false })
-        .order("id", { ascending: false })
-        .limit(read.limit);
+        .order("id", { ascending: false });
+      if (!options.before) return page().limit(read.limit);
+      if (!options.beforeId) return page().lt("started_at", options.before).limit(read.limit);
+      // Finish a tied timestamp before paging into earlier ones. Both
+      // reads stay restricted to this user's visible playbooks.
+      const tied = await page().eq("started_at", options.before).lt("id", options.beforeId).limit(read.limit);
+      if (tied.error || tied.data.length >= read.limit) return tied;
+      const older = await page().lt("started_at", options.before).limit(read.limit - tied.data.length);
+      return older.error ? older : [...tied.data, ...older.data];
     },
   );
-  // Newest first by (started_at, id), so ties keep one order across batches.
-  const rows = runs
-    .sort(
-      (a, b) =>
-        String(b.started_at).localeCompare(String(a.started_at)) ||
-        String(b.id).localeCompare(String(a.id)),
-    )
-    .slice(0, read.limit);
+  // Match the database cursor (started_at, id). Locale collation can put
+  // a whole UTC second (+00:00) after its fractional seconds (.2+00:00).
+  const rows = sortRows(runs, "started_at").reverse().slice(0, read.limit);
   return { rows, names };
 }
 
 /**
  * A page of the caller's runs for the sidebar's History, newest first: only
- * what a row shows. `before` is the `startedAt` of the last run already read.
+ * what a row shows. The last run’s timestamp and id form the cursor.
  */
 export async function listPlaybookRunHistory(
   userId: string,
@@ -2668,6 +2676,7 @@ export async function listPlaybookRunHistory(
     email?: string | null;
     limit?: number;
     before?: string;
+    beforeId?: string;
   } = {},
 ) {
   const { rows, names } = await readVisibleRuns(userId, db, options, {

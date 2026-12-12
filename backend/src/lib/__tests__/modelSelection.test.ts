@@ -190,7 +190,7 @@ describe("resolveEffectiveReasoningLevel", () => {
                 model: "gemini-3.8-flash",
                 requested: "max",
             }),
-        ).toBe("xhigh");
+        ).toBe("high");
     });
 });
 

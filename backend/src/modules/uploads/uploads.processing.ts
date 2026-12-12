@@ -1,4 +1,5 @@
 import {
+  completeInlineDocumentCleanup,
   createDocumentVersion,
   updateDocumentVersion,
 } from "../documents/documents.service";
@@ -24,7 +25,7 @@ import { pathToFileURL } from "node:url";
 import { resolveContentOrgId } from "../../lib/access";
 import { AppError } from "../../lib/appError";
 import { recordAudit } from "../../lib/audit";
-import { enqueueStorageCleanup } from "../../lib/dbq/enqueue";
+import { enqueueDbJob, enqueueStorageCleanup } from "../../lib/dbq/enqueue";
 import { runIsolated } from "../../lib/dbq/jobScope";
 import { convertedPdfKey, officeFileToPdf } from "../../lib/convert";
 import {
@@ -49,8 +50,9 @@ import {
 } from "../../lib/storage";
 import { createServerSupabase, type Db } from "../../lib/supabase";
 import { ExtractionBusyError, ExtractionLimitError, withBackgroundExtraction } from "../../lib/extraction/isolated";
-import { isAllocationFailure } from "../../lib/extraction/limits";
-import { MAX_UPLOAD_SIZE_BYTES, UPLOAD_VERIFICATION_LEASE_SECONDS } from "./uploads.manifest";
+import { isAllocationFailure, MAX_READABLE_FILE_BYTES } from "../../lib/extraction/limits";
+import { UPLOAD_VERIFICATION_LEASE_SECONDS, type UploadSessionRequest } from "./uploads.manifest";
+import { validateDestinationAccess, validateSkillAssetAccess } from "./uploads.access";
 import { startClaimLoop } from "./uploads.claimLoop";
 import { notifyUploadJobDueAt, onUploadJobQueued } from "./uploads.wake";
 
@@ -58,12 +60,7 @@ type UploadSessionRow = {
   id: string;
   user_id: string;
   user_email: string | null;
-  purpose:
-    | "document_create"
-    | "document_version_create"
-    | "document_version_replace"
-    | "skill_reference_create"
-    | "skill_reference_replace";
+  purpose: UploadSessionRequest["purpose"];
   destination: Record<string, unknown>;
   status: string;
 };
@@ -98,7 +95,8 @@ type UploadJobRow = {
 };
 
 export const UPLOAD_JOB_MAX_ATTEMPTS = 3;
-// A running job renews its lease every minute (UPLOAD_WORKER_HEARTBEAT_MS),
+// A running job renews its lease every minute (UPLOAD_WORKER_HEARTBEAT_MS)
+// until it ends, and it ends by its wall-clock budget (uploadJobWallClockMs),
 // so the lease only has to outlast a few missed renewals. It is how long a
 // job whose worker died waits before another worker takes it over.
 export const UPLOAD_JOB_LEASE_SECONDS = 5 * 60;
@@ -119,8 +117,7 @@ const UPLOAD_SESSION_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 // Outlasts the longest a job may run (UPLOAD_JOB_WALL_CLOCK_MS, at most an
 // hour), so a running job's files are never removed from under it.
 const UPLOAD_TEMP_RETENTION_MS = 60 * 60 * 1000;
-// A job that has not renewed its lease for this long lost its worker, or ran
-// past its wall-clock budget.
+// A job that has not renewed its lease for this long lost its worker.
 const UPLOAD_JOB_SILENT_MS = 3 * UPLOAD_WORKER_HEARTBEAT_MS;
 /** Jobs this process has reported as abandoned, so each is reported once. */
 const reportedAbandonedJobs = new Set<string>();
@@ -135,6 +132,7 @@ const TERMINAL_UPLOAD_ERROR_CODES = new Set([
   // again — it can only put it back, which is the bug this code prevents.
   "document_deleted",
   "document_changed",
+  "upload_destination_changed",
 ]);
 
 /**
@@ -149,18 +147,80 @@ class DeletedDocumentError extends AppError {
   /** Objects this job uploaded that nothing will reference now. */
   readonly orphanedKeys: string[];
 
-  constructor(documentId: string, orphanedKeys: (string | null)[] = []) {
-    super("upload.document_deleted", `document_deleted:${documentId}`);
+  constructor(documentId: string, orphanedKeys: (string | null)[] = [], cause?: unknown) {
+    super("upload.document_deleted", `document_deleted:${documentId}`, { cause });
     this.orphanedKeys = orphanedKeys.filter(
       (key): key is string => typeof key === "string" && key.length > 0,
     );
   }
 }
 
+/**
+ * The job reached its wall-clock budget. Thrown at the last check before a
+ * run publishes anything, so a run past its budget never lands; the upload
+ * fails as document_too_large, which no retry would change.
+ */
+class UploadTimeBudgetError extends AppError {
+  constructor(readonly stagedKeys: string[] = []) {
+    super("upload.time_budget", "upload_time_budget_exceeded");
+  }
+}
+
+/** Throws once the job's budget has run out. */
+function withinBudget(signal: AbortSignal | undefined, stagedKeys?: string[]): void {
+  if (signal?.aborted) throw new UploadTimeBudgetError(stagedKeys);
+}
+
+// After the budget, how long a run may take to reach its next check or finish
+// a write already in flight before the job fails without it.
+const UPLOAD_BUDGET_GRACE_MS = 10_000;
+
 class ChangedDocumentError extends AppError {
   constructor(readonly orphanedKeys: string[] = []) {
     super("upload.document_changed", "document_changed");
   }
+}
+
+class UploadDestinationChangedError extends AppError {
+  constructor(readonly stagedKeys: string[] = []) {
+    super("upload.destination_changed", "upload_destination_changed");
+  }
+}
+
+// A retry can stage the same keys a previous attempt already committed.
+// Both the durable job and its inline fallback check live references.
+async function cleanupStagedFiles(db: Db, error: unknown) {
+  if (!(error instanceof UploadDestinationChangedError || error instanceof UploadTimeBudgetError)) return;
+  const keys = error.stagedKeys;
+  if (!keys.length) return;
+  if (process.env.DB_JOBS_ENABLED !== "false") {
+    try {
+      await enqueueDbJob(db, { kind: "document.cleanup", payload: { keys } });
+      return;
+    } catch (cause) {
+      reportError(cause, { tags: { component: "upload-worker", stage: "enqueue-cleanup" } });
+    }
+  }
+  await completeInlineDocumentCleanup(db, keys);
+}
+
+// A signed session may wait in the queue while the skill is published or
+// an edit grant is revoked. Recheck before copying any bytes. A failed read
+// remains retryable, a refused destination must end this session's attempt.
+async function recheckDestination(
+  db: Db,
+  session: UploadSessionRow,
+  file: UploadFileRow,
+) {
+  const access = await validateDestinationAccess(
+    { purpose: session.purpose, destination: session.destination, files: [file] },
+    session.user_id,
+    session.user_email ?? undefined,
+    db,
+  );
+  if (access.ok) return access;
+  if (access.kind === "internal") throw access.error;
+  throw new UploadDestinationChangedError();
 }
 
 class InvalidPdfFileError extends Error {
@@ -179,10 +239,18 @@ class DocxValidationError extends AppError {
   }
 }
 
+/**
+ * Whether Mike reads this upload at all. A larger file is stored as it
+ * arrived and can be downloaded, but is not validated, measured or converted
+ * here, and every later whole-file read of it is refused (lib/storage.ts).
+ */
+function withinReadCeiling(artifact: SealedFileArtifact): boolean {
+  return artifact.size <= MAX_READABLE_FILE_BYTES;
+}
+
 async function validateDocxFile(artifact: SealedFileArtifact): Promise<void> {
-  // Bound the compressed source before reading it. Reuse the parser's
-  // existing admission and OS budgets.
-  if (artifact.size > MAX_UPLOAD_SIZE_BYTES) throw new DocxValidationError("invalid_docx_package");
+  // The caller bounds the compressed source (withinReadCeiling). Reuse the
+  // parser's existing admission and OS budgets.
   try {
     // Wait for the parser as the background text jobs do; a validation queued
     // behind another file's parse is not a failure. The background gate lets
@@ -233,9 +301,9 @@ async function hasPdfSignature(filePath: string): Promise<boolean> {
 // that renders the file downstream, because pdf.js keeps going without a
 // header and rebuilds the cross-reference table by scanning, so a file it
 // can open must never be refused here as "not a PDF".
-async function validatePdfFile(filePath: string): Promise<void> {
-  if (await hasPdfSignature(filePath)) return;
-  if ((await countPdfPages(filePath)) !== null) return;
+async function validatePdfFile(artifact: SealedFileArtifact): Promise<void> {
+  if (await hasPdfSignature(artifact.filePath)) return;
+  if (withinReadCeiling(artifact) && (await countPdfPages(artifact.filePath)) !== null) return;
   throw new InvalidPdfFileError();
 }
 
@@ -250,8 +318,10 @@ function isMissingDocumentError(error: unknown): boolean {
     code?: unknown;
     message?: unknown;
   };
-  if (code === "P0002" || code === "23503") return true;
-  return typeof message === "string" && message.includes("document_not_found");
+  if (code === "P0002") return true;
+  if (typeof message !== "string") return false;
+  return message.includes("document_not_found") ||
+    (code === "23503" && message.includes('"document_versions_document_id_fkey"'));
 }
 
 type SealedFileArtifact = {
@@ -303,9 +373,20 @@ async function countTextlessPdfPages(filePath: string): Promise<number | null> {
   }
 }
 
+/** Page counts for an uploaded PDF; null for other types and for a PDF too large to read. */
+async function measurePdf(
+  file: UploadFileRow,
+  artifact: SealedFileArtifact,
+): Promise<{ pageCount: number | null; textlessPageCount: number | null }> {
+  if (file.file_type !== "pdf" || !withinReadCeiling(artifact)) return { pageCount: null, textlessPageCount: null };
+  return {
+    pageCount: await countPdfPages(artifact.filePath),
+    textlessPageCount: await countTextlessPdfPages(artifact.filePath),
+  };
+}
+
 async function buildPdfRendition(args: {
-  sourceFilePath: string;
-  workingDirectory: string;
+  artifact: SealedFileArtifact;
   fileType: string;
   userId: string;
   documentId: string;
@@ -314,11 +395,13 @@ async function buildPdfRendition(args: {
 }): Promise<string | null> {
   if (args.fileType === "pdf") return args.sourceStoragePath;
   if (!shouldConvertToPdf(args.fileType)) return null;
+  // Too large to convert: the original is kept, without a rendition.
+  if (!withinReadCeiling(args.artifact)) return null;
   try {
     markStage("conversion");
     const pdfPath = await officeFileToPdf(
-      args.sourceFilePath,
-      args.workingDirectory,
+      args.artifact.filePath,
+      args.artifact.directory,
     );
     const key = convertedPdfKey(
       args.userId,
@@ -349,6 +432,59 @@ async function buildPdfRendition(args: {
     });
     return null;
   }
+}
+
+/** All three writes must finish slow file processing before the final
+ * permission and time checks. Standalone uploads need no extra DB reads. */
+async function prepareVersionFiles(
+  db: Db,
+  args: {
+    session: UploadSessionRow;
+    file: UploadFileRow;
+    artifact: SealedFileArtifact;
+    documentId: string;
+    skillId?: string | null;
+    signal?: AbortSignal;
+  },
+) {
+  const { session, file, artifact, documentId, skillId, signal } = args;
+  const versionSlug = session.purpose === "document_create"
+    ? undefined
+    : file.resource_id.replace(/-/g, "");
+  const sourcePath = versionSlug
+    ? versionStorageKey(session.user_id, documentId, versionSlug, file.filename)
+    : storageKey(session.user_id, documentId, file.filename);
+  withinBudget(signal);
+  await copyFile(file.sealed_storage_path, sourcePath);
+  // Editor saves may skip conversion. An uploaded PDF is its own rendition.
+  const skipPdf = session.purpose === "document_version_replace" &&
+    session.destination.generate_pdf === false && file.file_type !== "pdf";
+  const pdfPath = skipPdf ? null : await buildPdfRendition({
+    artifact,
+    fileType: file.file_type,
+    userId: session.user_id,
+    documentId,
+    versionSlug,
+    sourceStoragePath: sourcePath,
+  });
+  const { pageCount, textlessPageCount } = await measurePdf(file, artifact);
+  const keys = pdfPath && pdfPath !== sourcePath ? [sourcePath, pdfPath] : [sourcePath];
+  if (skillId) {
+    const access = await validateSkillAssetAccess(skillId, session.user_id, session.user_email ?? undefined, db);
+    if (!access.ok) throw new UploadDestinationChangedError(keys);
+  }
+  withinBudget(signal, keys);
+  return {
+    keys,
+    metadata: {
+      storage_path: sourcePath,
+      pdf_storage_path: pdfPath,
+      file_type: file.file_type,
+      size_bytes: artifact.size,
+      page_count: pageCount,
+      textless_page_count: textlessPageCount,
+    },
+  };
 }
 
 async function removeTemporaryArtifact(directory: string): Promise<void> {
@@ -437,6 +573,7 @@ async function processCreatedDocument(
   session: UploadSessionRow,
   file: UploadFileRow,
   artifact: SealedFileArtifact,
+  signal?: AbortSignal,
 ) {
   const destination = session.destination;
   const scope = destination.scope as
@@ -474,18 +611,13 @@ async function processCreatedDocument(
   // the job (the durable worker retries) rather than quietly filing a firm's
   // document as personal content.
   const resolvedOrg = await resolveContentOrgId(db, { projectId });
-  if (!resolvedOrg.ok) throw new Error(resolvedOrg.detail);
+  if (!resolvedOrg.ok) {
+    if (resolvedOrg.missing) throw new DeletedDocumentError(documentId);
+    throw new Error(resolvedOrg.detail);
+  }
   let orgId = resolvedOrg.orgId;
-  if (!orgId && skillId) {
-    // A skill asset belongs to its skill's tenant: an org skill's
-    // assets must survive their uploader's account the way the skill does.
-    const { data: skillRow, error: skillError } = await db
-      .from("skills")
-      .select("org_id")
-      .eq("id", skillId)
-      .maybeSingle();
-    if (skillError) throw new Error(skillError.message);
-    orgId = (skillRow as { org_id?: string | null } | null)?.org_id ?? null;
+  if (scope === "skill") {
+    orgId = (await recheckDestination(db, session, file)).skillOrgId ?? null;
   }
   if (!orgId && (scope === "standalone" || scope === "library")) {
     // Uploaded on its own: the workspace the session named, which was
@@ -529,6 +661,10 @@ async function processCreatedDocument(
     },
     { onConflict: "id" },
   );
+  // sync_project_child_org_id locks the project at write time. It can
+  // disappear after resolveContentOrgId, even though that read succeeded.
+  if (projectId && documentError?.code === "23503" && documentError.message === "Project not found")
+    throw new DeletedDocumentError(documentId, [], documentError);
   if (documentError) throw documentError;
 
   // Remember that the row now exists before writing anything else, so a
@@ -544,41 +680,23 @@ async function processCreatedDocument(
     if (markerError) throw markerError;
   }
 
-  const sourcePath = storageKey(session.user_id, documentId, file.filename);
-  await copyFile(file.sealed_storage_path, sourcePath);
-  const pdfPath = await buildPdfRendition({
-    sourceFilePath: artifact.filePath,
-    workingDirectory: artifact.directory,
-    fileType: file.file_type,
-    userId: session.user_id,
-    documentId,
-    sourceStoragePath: sourcePath,
+  const { metadata, keys } = await prepareVersionFiles(db, {
+    session, file, artifact, documentId, skillId, signal,
   });
-  const pageCount =
-    file.file_type === "pdf" ? await countPdfPages(artifact.filePath) : null;
-  const textlessPageCount =
-    file.file_type === "pdf"
-      ? await countTextlessPdfPages(artifact.filePath)
-      : null;
 
   const { error: versionError } = await createDocumentVersion(db, {
     id: versionId,
     document_id: documentId,
-    storage_path: sourcePath,
-    pdf_storage_path: pdfPath,
+    ...metadata,
     source: "upload",
     version_number: 1,
     filename: file.filename,
-    file_type: file.file_type,
-    size_bytes: artifact.size,
-    page_count: pageCount,
-    textless_page_count: textlessPageCount,
     content_sha256: artifact.sha256,
   });
   // The document went while we were converting: stop, and hand the bytes we
   // just uploaded to cleanup rather than leaving them for a retry to adopt.
   if (versionError && isMissingDocumentError(versionError))
-    throw new DeletedDocumentError(documentId, [sourcePath, pdfPath]);
+    throw new DeletedDocumentError(documentId, keys, versionError);
   if (versionError) throw versionError;
 
   const { data: document, error: updateError } = await db
@@ -608,17 +726,12 @@ async function processCreatedDocument(
 
   return {
     ...document,
+    ...metadata,
     filename: file.filename,
-    storage_path: sourcePath,
-    pdf_storage_path: pdfPath,
     folder_id:
       scope === "library"
         ? ((document.library_folder_id as string | null | undefined) ?? null)
         : ((document.folder_id as string | null | undefined) ?? null),
-    file_type: file.file_type,
-    size_bytes: artifact.size,
-    page_count: pageCount,
-    textless_page_count: textlessPageCount,
     active_version_number: 1,
   };
 }
@@ -628,54 +741,31 @@ async function processNewDocumentVersion(
   session: UploadSessionRow,
   file: UploadFileRow,
   artifact: SealedFileArtifact,
+  signal?: AbortSignal,
 ) {
-  const documentId = session.destination.document_id as string;
+  const access = await recheckDestination(db, session, file);
+  const documentId = uploadedDocumentId(session, file);
+  if (!documentId) throw new UploadDestinationChangedError();
   const versionId = file.resource_id;
   const requestedFilename =
     (session.destination.filename as string | undefined)?.trim() ||
     file.filename;
-  const versionSlug = versionId.replace(/-/g, "");
-  const sourcePath = versionStorageKey(
-    session.user_id,
-    documentId,
-    versionSlug,
-    file.filename,
-  );
-  await copyFile(file.sealed_storage_path, sourcePath);
-  const pdfPath = await buildPdfRendition({
-    sourceFilePath: artifact.filePath,
-    workingDirectory: artifact.directory,
-    fileType: file.file_type,
-    userId: session.user_id,
-    documentId,
-    versionSlug,
-    sourceStoragePath: sourcePath,
+  const { metadata, keys } = await prepareVersionFiles(db, {
+    session, file, artifact, documentId, skillId: access.skillId, signal,
   });
-  const pageCount =
-    file.file_type === "pdf" ? await countPdfPages(artifact.filePath) : null;
-  const textlessPageCount =
-    file.file_type === "pdf"
-      ? await countTextlessPdfPages(artifact.filePath)
-      : null;
 
   const { data: version, error } = await createDocumentVersion(db, {
     id: versionId,
     document_id: documentId,
-    storage_path: sourcePath,
-    pdf_storage_path: pdfPath,
+    ...metadata,
     source: "user_upload",
-
     filename: requestedFilename,
-    file_type: file.file_type,
-    size_bytes: artifact.size,
-    page_count: pageCount,
-    textless_page_count: textlessPageCount,
     content_sha256: artifact.sha256,
   });
   // Adding a version to a document that has been deleted is the same race as
   // the create path, with the same answer: stop, and clean up these bytes.
   if (error && isMissingDocumentError(error))
-    throw new DeletedDocumentError(documentId, [sourcePath, pdfPath]);
+    throw new DeletedDocumentError(documentId, keys, error);
   if (error || !version)
     throw error ?? new Error("version_insert_returned_no_data");
 
@@ -708,6 +798,7 @@ async function processReplacementDocumentVersion(
   session: UploadSessionRow,
   file: UploadFileRow,
   artifact: SealedFileArtifact,
+  signal?: AbortSignal,
 ) {
   const documentId = session.destination.document_id as string;
   const versionId = session.destination.version_id as string;
@@ -746,46 +837,18 @@ async function processReplacementDocumentVersion(
     if (currentHash !== expectedHash) throw new ChangedDocumentError();
   }
 
-  const versionSlug = file.resource_id.replace(/-/g, "");
-  const sourcePath = versionStorageKey(
-    session.user_id,
-    documentId,
-    versionSlug,
-    file.filename,
-  );
-  await copyFile(file.sealed_storage_path, sourcePath);
-  // Editor saves only persist the source. Clearing the previous rendition in
-  // the same update prevents serving stale PDF content; lifecycle cleanup
-  // retires that object. An uploaded PDF is already its own rendition.
-  const pdfPath = session.destination.generate_pdf === false && file.file_type !== "pdf"
-    ? null
-    : await buildPdfRendition({
-        sourceFilePath: artifact.filePath,
-        workingDirectory: artifact.directory,
-        fileType: file.file_type,
-        userId: session.user_id,
-        documentId,
-        versionSlug,
-        sourceStoragePath: sourcePath,
-      });
-  const pageCount =
-    file.file_type === "pdf" ? await countPdfPages(artifact.filePath) : null;
-  const textlessPageCount =
-    file.file_type === "pdf"
-      ? await countTextlessPdfPages(artifact.filePath)
-      : null;
+  const access = await recheckDestination(db, session, file);
+  const { metadata, keys } = await prepareVersionFiles(db, {
+    session, file, artifact, documentId, skillId: access.skillId, signal,
+  });
+
   const { data: updated, error } = await updateDocumentVersion(
     db,
     documentId,
     versionId,
     {
-      storage_path: sourcePath,
-      pdf_storage_path: pdfPath,
+      ...metadata,
       filename: file.filename,
-      file_type: file.file_type,
-      size_bytes: artifact.size,
-      page_count: pageCount,
-      textless_page_count: textlessPageCount,
       content_sha256: artifact.sha256,
       created_at: new Date().toISOString(),
     },
@@ -795,33 +858,53 @@ async function processReplacementDocumentVersion(
     } : undefined,
   );
   if (!error && !updated && expectedHash)
-    throw new ChangedDocumentError([sourcePath, ...(pdfPath ? [pdfPath] : [])]);
+    throw new ChangedDocumentError(keys);
   if (error || !updated)
     throw error ?? new Error("version_update_returned_no_data");
 
   return updated;
 }
 
+/** The document an upload session file lands in, including legacy references. */
+function uploadedDocumentId(session: UploadSessionRow, file: UploadFileRow): string | null {
+  switch (session.purpose) {
+    case "document_create":
+    case "skill_reference_create":
+      return file.resource_id;
+    case "document_version_create":
+    case "document_version_replace":
+      return (session.destination.document_id as string | undefined) ?? null;
+    case "skill_reference_replace":
+      return (session.destination.reference_id as string | undefined) ?? null;
+  }
+  return null;
+}
+
 export async function processUploadFile(
   db: Db,
   session: UploadSessionRow,
   file: UploadFileRow,
+  signal?: AbortSignal,
 ) {
   const artifact = await requireSealedFile(file);
   try {
-    if (file.file_type === "pdf") await validatePdfFile(artifact.filePath);
-    if (file.file_type === "docx") await validateDocxFile(artifact);
+    if (file.file_type === "pdf") await validatePdfFile(artifact);
+    if (file.file_type === "docx" && withinReadCeiling(artifact)) await validateDocxFile(artifact);
     switch (session.purpose) {
       case "document_create":
-        return await processCreatedDocument(db, session, file, artifact);
+        return await processCreatedDocument(db, session, file, artifact, signal);
       case "document_version_create":
-        return await processNewDocumentVersion(db, session, file, artifact);
+      case "skill_reference_replace":
+        // A legacy replacement is retained as a new version. Keep its
+        // original skill and reference IDs for the access check.
+        return await processNewDocumentVersion(db, session, file, artifact, signal);
       case "document_version_replace":
         return await processReplacementDocumentVersion(
           db,
           session,
           file,
           artifact,
+          signal,
         );
       case "skill_reference_create":
         // Complete upload sessions created by the previous release using the
@@ -838,26 +921,57 @@ export async function processUploadFile(
           },
           file,
           artifact,
-        );
-      case "skill_reference_replace":
-        // A former replacement is retained as a new version so history is not
-        // destroyed during a rolling deployment.
-        return await processNewDocumentVersion(
-          db,
-          {
-            ...session,
-            purpose: "document_version_create",
-            destination: {
-              document_id: session.destination.reference_id,
-              filename: file.filename,
-            },
-          },
-          file,
-          artifact,
+          signal,
         );
     }
   } finally {
     await removeTemporaryArtifact(artifact.directory);
+  }
+}
+
+/**
+ * Runs processUploadFile and ends it at the job's wall-clock budget: the run
+ * either lands before the budget or fails with UploadTimeBudgetError.
+ *
+ * At the budget the run is told to stop, and it stops at its next check,
+ * before it writes anything. A run inside a long step (a conversion, a page
+ * count) gets UPLOAD_BUDGET_GRACE_MS to reach that check or finish a write
+ * already under way; after that the job fails without it, and if the run
+ * ever reaches its check the objects it uploaded go to cleanup.
+ */
+async function processWithinBudget(
+  db: Db,
+  session: UploadSessionRow,
+  file: UploadFileRow,
+  budgetMs: number,
+): Promise<unknown> {
+  const budget = new AbortController();
+  let abandoned = false;
+  const run = processUploadFile(db, session, file, budget.signal);
+  run.catch(async (error: unknown) => {
+    if (!abandoned) return;
+    await cleanupStagedFiles(db, error).catch((cleanupError) => {
+      console.error("[upload-worker] cleanup after budget failed", { cleanupError });
+    });
+  });
+
+  let deadline: NodeJS.Timeout | undefined;
+  let grace: NodeJS.Timeout | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    deadline = setTimeout(() => {
+      budget.abort();
+      grace = setTimeout(() => {
+        abandoned = true;
+        reject(new UploadTimeBudgetError());
+      }, UPLOAD_BUDGET_GRACE_MS);
+    }, budgetMs);
+  });
+  expired.catch(() => {});
+  try {
+    return await Promise.race([run, expired]);
+  } finally {
+    clearTimeout(deadline);
+    clearTimeout(grace);
   }
 }
 
@@ -901,7 +1015,7 @@ async function markCreatedDocumentFailed(
   session: UploadSessionRow,
   file: UploadFileRow,
 ): Promise<void> {
-  if (session.purpose !== "document_create") return;
+  if (session.purpose !== "document_create" && session.purpose !== "skill_reference_create") return;
   const { error } = await db
     .from("documents")
     .update({ status: "error", updated_at: new Date().toISOString() })
@@ -916,29 +1030,18 @@ async function removeFailedCreatedDocument(
   session: UploadSessionRow,
   file: UploadFileRow,
 ): Promise<void> {
-  if (session.purpose !== "document_create") return;
+  if (session.purpose !== "document_create" && session.purpose !== "skill_reference_create") return;
   markStage("failed-document-remove");
-  // The row goes first, and the objects only if the row went. An earlier
-  // attempt of this job may have committed a version (which sets
-  // current_version_id) and then lost its worker; the row survives this
-  // delete, and its version still points at these same storage keys.
-  const { data: removed, error } = await db
-    .from("documents")
-    .delete()
-    .eq("id", file.resource_id)
-    .eq("user_id", session.user_id)
-    .eq("status", "error")
-    .is("current_version_id", null)
-    .select("id")
-    .maybeSingle();
-  if (error) throw error;
-  if (!removed) return;
-  await deleteFilesBestEffort(
+  // The conditional row delete and the cleanup job must commit together.
+  // A reclaimed upload may already have published these same bytes.
+  await enqueueStorageCleanup(
+    db,
     [
       storageKey(session.user_id, file.resource_id, file.filename),
       convertedPdfKey(session.user_id, file.resource_id),
     ],
-    "failed-document-remove",
+    [],
+    { documentId: file.resource_id, userId: session.user_id },
   );
 }
 
@@ -980,6 +1083,14 @@ async function deferUploadJob(
   if (fileError) throw fileError;
   await refreshUploadSessionStatus(db, sessionId);
 }
+
+// Share the warning gate across jobs. Ownership checks must still run on
+// every tick, even while reports of the same outage are suppressed.
+const heartbeatFailures = createPollFailureGate({
+  label: "[upload-worker] heartbeat",
+  baseDelayMs: UPLOAD_WORKER_HEARTBEAT_MS,
+  maxDelayMs: UPLOAD_WORKER_HEARTBEAT_MS,
+});
 
 export async function processUploadJob(
   db: Db,
@@ -1026,23 +1137,16 @@ export async function processUploadJob(
     !!file.error_code &&
     TERMINAL_UPLOAD_ERROR_CODES.has(file.error_code);
 
-  const startedAt = Date.now();
-  const wallClockMs = uploadJobWallClockMs();
   const heartbeat: NodeJS.Timeout = setInterval(() => {
-    // Past the wall-clock budget, stop renewing the lease. A wedged job then
-    // ages out and claim_upload_processing_job can steal it for a retry
-    // instead of the slot being held forever.
-    if (Date.now() - startedAt >= wallClockMs) {
-      clearInterval(heartbeat);
-      return;
-    }
-    void heartbeatJob(db, jobId, workerId).catch((error) => {
+    void heartbeatJob(db, jobId, workerId).then(heartbeatFailures.success, (thrown) => {
+      if (!heartbeatFailures.failure(thrown).report) return;
+      const error = asReportableError(thrown);
       reportError(error, {
         level: "warning",
         tags: { component: "upload-worker", stage: "heartbeat" },
         extra: { job_id: jobId, worker_id: workerId },
       });
-      console.error("[upload-worker] heartbeat failed", { jobId, error });
+      console.warn("[upload-worker] heartbeat failed", { jobId, error });
     });
   }, UPLOAD_WORKER_HEARTBEAT_MS);
   heartbeat.unref();
@@ -1060,13 +1164,16 @@ export async function processUploadJob(
           updated_at: new Date().toISOString(),
         })
         .eq("id", file.id)
-        .eq("session_id", typedSession.id);
+        .eq("session_id", typedSession.id)
+        // A run that read the file before another completed it must not
+        // reopen it and repeat work that has already succeeded.
+        .neq("status", "completed");
       if (statusError) throw statusError;
 
       let result: unknown;
       try {
         markStage("process-file");
-        result = await processUploadFile(db, typedSession, file);
+        result = await processWithinBudget(db, typedSession, file, uploadJobWallClockMs());
       } catch (error) {
         // A failed timer heartbeat makes ownership uncertain. Re-prove the
         // lease before recording even a failure result.
@@ -1081,16 +1188,21 @@ export async function processUploadJob(
         failed = true;
         // These failures cannot be fixed by retrying the same upload.
         terminalProcessingFailure =
+          error instanceof UploadTimeBudgetError ||
           error instanceof DeletedDocumentError ||
           error instanceof ChangedDocumentError ||
+          error instanceof UploadDestinationChangedError ||
           error instanceof InvalidPdfFileError ||
           (error instanceof DocxValidationError && error.code !== "processing_failed");
         if (
           !(error instanceof ChangedDocumentError) &&
+          !(error instanceof UploadDestinationChangedError) &&
           !(error instanceof InvalidPdfFileError) &&
           !(error instanceof DocxValidationError && error.code === "invalid_docx_package")
         ) {
+          const deleted = error instanceof DeletedDocumentError;
           reportError(error, {
+            ...(deleted && { level: "warning" as const }),
             tags: {
               component: "upload-worker",
               stage: "process-file",
@@ -1102,7 +1214,8 @@ export async function processUploadJob(
               file_id: file.id,
             },
           });
-          console.error("[upload-worker] file processing failed", {
+          const log = deleted ? console.warn : console.error;
+          log("[upload-worker] file processing failed", {
             jobId,
             sessionId: typedSession.id,
             fileId: file.id,
@@ -1116,8 +1229,10 @@ export async function processUploadJob(
             status: "error",
             error_code: error instanceof ChangedDocumentError
               ? "document_changed"
+              : error instanceof UploadDestinationChangedError ? "upload_destination_changed"
               : error instanceof DeletedDocumentError ? "document_deleted"
               : error instanceof InvalidPdfFileError ? "invalid_pdf_file"
+              : error instanceof UploadTimeBudgetError ? "document_too_large"
               : error instanceof DocxValidationError ? error.code
               : "processing_failed",
             updated_at: new Date().toISOString(),
@@ -1129,6 +1244,8 @@ export async function processUploadJob(
           // Durable, best-effort: these objects have no row pointing at them
           // any more, so this job is the last place that knows their keys.
           await enqueueStorageCleanup(db, error.orphanedKeys);
+        } else {
+          await cleanupStagedFiles(db, error);
         }
         await markCreatedDocumentFailed(db, typedSession, file);
         await heartbeatJob(db, jobId, workerId);
@@ -1147,7 +1264,10 @@ export async function processUploadJob(
             updated_at: new Date().toISOString(),
           })
           .eq("id", file.id)
-          .eq("session_id", typedSession.id);
+          .eq("session_id", typedSession.id)
+          .neq("status", "completed")
+          .select("id")
+          .maybeSingle();
         if (error) throw error;
         markStage("sealed-source-after-process");
         await deleteFileBestEffort(file.sealed_storage_path, "sealed-source-after-process");
@@ -1203,17 +1323,15 @@ export async function processUploadJob(
 
   const partialFailure = failed || terminalUploadFailure;
   if (partialFailure) {
-    if (failed) await removeFailedCreatedDocument(db, typedSession, file);
-    const { data: failedFiles } = await db
-      .from("upload_session_files")
-      .select("sealed_storage_path")
-      .eq("session_id", typedSession.id)
-      .eq("status", "error");
+    // Reclaimed files may already carry the terminal error when an earlier
+    // cleanup transaction lost its acknowledgement. Repeat the guarded RPC
+    // before finishing the job, without processing the upload again.
+    await removeFailedCreatedDocument(db, typedSession, file);
+    // A sibling can briefly be in "error" before it is requeued.
+    // This job owns only the sealed source of its own file.
     markStage("failed-file-sealed");
-    for (const failedFile of failedFiles ?? []) {
-      if (failedFile.sealed_storage_path) {
-        await deleteFileBestEffort(failedFile.sealed_storage_path, "failed-file-sealed");
-      }
+    if (file.sealed_storage_path) {
+      await deleteFileBestEffort(file.sealed_storage_path, "failed-file-sealed");
     }
   }
   const { data: finished, error: finishError } = await db
@@ -1423,6 +1541,11 @@ export function startUploadProcessingWorkers(options: {
     baseDelayMs: UPLOAD_WORKER_POLL_MS,
     maxDelayMs: UPLOAD_WORKER_MAX_BACKOFF_MS,
   });
+  const maintenance = createPollFailureGate({
+    label: "[upload-worker] maintenance",
+    baseDelayMs: UPLOAD_WORKER_POLL_MS,
+    maxDelayMs: UPLOAD_WORKER_MAX_BACKOFF_MS,
+  });
   let lastCleanupAt = 0;
 
   // One claim loop for all `concurrency` job slots; see uploads.claimLoop.ts
@@ -1437,13 +1560,28 @@ export function startUploadProcessingWorkers(options: {
     failures,
     claim: async () => {
       const db = createServerSupabase();
-      if (Date.now() - lastCleanupAt >= 60_000) {
-        // Own scope: the stages cleanup marks must not land on a later job.
-        await Promise.all([
-          runIsolated(() => cleanupUploadSessions(db)),
-          cleanupUploadProcessingTempFiles(),
-        ]);
-        lastCleanupAt = Date.now();
+      if (Date.now() - lastCleanupAt >= 60_000 && maintenance.ready()) {
+        // Finish both tasks before retrying either one. A failed sweep must
+        // neither block this claim nor recover just because the claim works.
+        await runIsolated(async () => {
+          setOperation("documents.upload.maintenance");
+          const results = await Promise.allSettled([
+            cleanupUploadSessions(db),
+            cleanupUploadProcessingTempFiles(),
+          ]);
+          const failure = results.find((result) => result.status === "rejected");
+          if (!failure) {
+            maintenance.success();
+            lastCleanupAt = Date.now();
+          } else if (maintenance.failure(failure.reason).report) {
+            const error = asReportableError(failure.reason);
+            reportError(error, {
+              level: "warning",
+              tags: { component: "upload-worker", stage: "maintenance" },
+            });
+            console.warn("[upload-worker] maintenance failed", error);
+          }
+        });
       }
       return claimNextUploadJob(db, workerId, maxRunningPerUser);
     },
@@ -1457,13 +1595,19 @@ export function startUploadProcessingWorkers(options: {
       // wrapper itself broke, and without a report the worker just polls on.
       if (!verdict.report) return;
       const error = asReportableError(thrown);
+      // Cascading deletes remove the job with its parent. There is nothing
+      // left to retry, unlike a failed read of a still-existing row.
+      const removed = error instanceof AppError &&
+        (error.kind === "upload.session_missing" || error.kind === "upload.file_missing");
       reportError(error, {
+        ...(removed && { level: "warning" as const }),
         tags: { component: "upload-worker", stage: "iteration" },
         extra: { worker_id: workerId },
       });
       // The Error object itself, not its message: the console bridge
       // recognises an already-reported object and files no duplicate.
-      console.error("[upload-worker] iteration failed", { workerId, error });
+      const log = removed ? console.warn : console.error;
+      log("[upload-worker] iteration failed", { workerId, error });
     },
   });
   const stopListening = onUploadJobQueued(() => loop.wake());

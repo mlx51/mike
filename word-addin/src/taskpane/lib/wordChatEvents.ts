@@ -79,7 +79,7 @@ export function isWordDocumentReadEvent(
   return (
     event.type === "doc_read" &&
     typeof event.filename === "string" &&
-    (event.status === "reading" || event.status === "read")
+    (event.status === "reading" || event.status === "read" || event.status === "interrupted")
   );
 }
 
@@ -144,9 +144,9 @@ export function normalizeStoredAssistantEvents(
             ? item.document_id
             : undefined;
       const status =
-        item.status === "reading" || item.status === "read"
-          ? item.status
-          : item.isStreaming === true
+        item.status === "interrupted" || item.interrupted === true || item.error
+          ? "interrupted"
+          : item.status === "reading" || (item.status !== "read" && item.isStreaming === true)
             ? "reading"
             : "read";
       return [
@@ -228,6 +228,7 @@ export function messageFromStorage(
   return {
     id,
     role: "assistant",
+    ...(message.interrupted && { interrupted: true, canRetry: message.canRetry }),
     files: message.files,
     skill: message.skill,
     events,
@@ -403,6 +404,8 @@ export function normalizeLocalWordEditEvents(
           type: "word_edit_ref",
           editId: `${messageId}:edit-${blockOffset + segment.edit.blockIndex}`,
         });
+      } else {
+        normalized.push({ ...event, type: "content", text: "A proposed Word change could not be read." });
       }
     }
     blockOffset += projection.blockCount;

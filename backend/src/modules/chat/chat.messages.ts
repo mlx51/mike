@@ -14,7 +14,7 @@
 // route needs to run the stream; it does not stream.
 import { selectInBatches } from "../../lib/batchedQuery";
 import { type Db } from "../../lib/supabase";
-import { withDelegationEvents, withoutEmptyAssistantReservations } from "./engine/index";
+import { loadChatHistoryRows, withDelegationEvents, withoutEmptyAssistantReservations } from "./engine/index";
 
 // Stored doc_edited events capture the `status` at the time the assistant
 // produced the edit (always "pending"). If the user later accepts or rejects,
@@ -139,14 +139,6 @@ export async function getChatMessages(
     db: Db,
     chatId: string,
 ): Promise<Record<string, unknown>[]> {
-    const { data: messages } = await db
-        .from("chat_messages")
-        .select("*")
-        .eq("chat_id", chatId)
-        .order("created_at", { ascending: true });
-
-    return hydrateEditStatuses(
-        withoutEmptyAssistantReservations(messages ?? []),
-        db,
-    );
+    const messages = await loadChatHistoryRows(db, chatId, "chat_messages");
+    return hydrateEditStatuses(withoutEmptyAssistantReservations(messages), db);
 }

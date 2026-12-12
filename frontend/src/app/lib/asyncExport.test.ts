@@ -89,19 +89,33 @@ describe("runUserExport", () => {
         getUserExportStatusMock.mockResolvedValue({ status: "failed" });
 
         await expect(runUserExport("documents-zip")).rejects.toThrow(
-            "Export build failed",
+            "couldn't build the export",
         );
         expect(downloadUserExportMock).not.toHaveBeenCalled();
     });
 
-    it("gives up after the poll limit instead of polling forever", async () => {
-        getUserExportStatusMock.mockResolvedValue({ status: "pending" });
-
-        await expect(runUserExport("tabular-reviews")).rejects.toThrow(
-            "Export timed out",
-        );
-        expect(getUserExportStatusMock).toHaveBeenCalledTimes(150);
+    it("propagates a persistent polling error without scheduling another build", async () => {
+        const error = new TypeError("offline");
+        getUserExportStatusMock.mockRejectedValue(error);
+        await expect(runUserExport("documents-zip")).rejects.toBe(error);
+        expect(getUserExportStatusMock).toHaveBeenCalledTimes(3);
+        expect(startUserExportMock).toHaveBeenCalledTimes(1);
         expect(downloadUserExportMock).not.toHaveBeenCalled();
+    });
+
+    it("continues the same build past five minutes, including a transient polling failure", async () => {
+        vi.useFakeTimers();
+        let polls = 0;
+        getUserExportStatusMock.mockImplementation(async () => {
+            polls++;
+            if (polls === 151) throw new TypeError("offline");
+            return { status: polls > 151 ? "done" : "pending" };
+        });
+        downloadUserExportMock.mockResolvedValue({ blob: new Blob(), filename: "large.zip" });
+        const done = expect(runUserExport("documents-zip")).resolves.toMatchObject({ filename: "large.zip" });
+        await Promise.all([done, vi.runAllTimersAsync()]);
+        expect(startUserExportMock).toHaveBeenCalledTimes(1);
+        expect(getUserExportStatusMock).toHaveBeenCalledTimes(152);
     });
 
     it("polls at the interactive 2s rate outside the test environment", async () => {

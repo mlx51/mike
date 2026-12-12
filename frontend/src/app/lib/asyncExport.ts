@@ -3,6 +3,7 @@
 // to build inside a request — the History CSV and bulk document zips — so the
 // export survives a slow build and a closed tab alike.
 
+import { UserVisibleError } from "@mike/client";
 import {
     downloadUserExport,
     getUserExportStatus,
@@ -12,21 +13,33 @@ import {
 
 // Tests drive the loop with fake-fast polling; 2s is the interactive rate.
 const POLL_MS = process.env.NODE_ENV === "test" ? 10 : 2000;
-const POLL_LIMIT = 150; // ~5 minutes
 
 export async function runUserExport(
     type: UserExportType,
     params?: Record<string, unknown>,
 ): Promise<{ blob: Blob; filename: string | null }> {
     const { export_id } = await startUserExport(type, params);
-    for (let i = 0; i < POLL_LIMIT; i++) {
+    let failures = 0;
+    for (;;) {
         await new Promise((resolve) => setTimeout(resolve, POLL_MS));
-        const status = await getUserExportStatus(export_id);
-        if (status.status === "failed") throw new Error("Export build failed");
+        let status;
+        try {
+            status = await getUserExportStatus(export_id);
+            failures = 0;
+        } catch (error) {
+            // A temporary status outage does not cancel the durable build.
+            if (++failures >= 3) throw error;
+            continue;
+        }
+        if (status.status === "failed") {
+            throw new UserVisibleError(
+                "Mike couldn't build the export. Try again, and contact support if it keeps happening.",
+                { retryable: true },
+            );
+        }
         if (status.status === "done") {
             const { blob, filename } = await downloadUserExport(export_id);
             return { blob, filename: filename ?? status.filename };
         }
     }
-    throw new Error("Export timed out");
 }

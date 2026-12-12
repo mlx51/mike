@@ -1,3 +1,4 @@
+import { HttpError } from "./httpFailure";
 import { BACKEND_REPORTING_OWNER } from "@mike/client";
 import {
     MikeApiError,
@@ -211,10 +212,11 @@ export function reportFlowFailure(args: {
     error?: unknown;
     level?: "error" | "warning";
 }): void {
-    const status = typeof args.status === "number" ? args.status : undefined;
+    const failure = args.error instanceof HttpError ? args.error : args;
+    const status = typeof failure.status === "number" ? failure.status : undefined;
     if (status !== undefined && status < 500) return;
     if (args.error !== undefined && isReported(args.error)) return;
-    if (args.reportingOwner === BACKEND_REPORTING_OWNER) return;
+    if (failure.reportingOwner === BACKEND_REPORTING_OWNER) return;
     reportError(
         args.error ?? new Error(`Failure in ${args.operation}`),
         {
@@ -225,8 +227,8 @@ export function reportFlowFailure(args: {
                 http_status: status,
                 http_method: args.method,
                 http_route: args.path,
-                error_code: args.code ?? undefined,
-                request_id: args.requestId ?? undefined,
+                error_code: failure.code ?? undefined,
+                request_id: failure.requestId ?? undefined,
             },
         },
     );
@@ -372,4 +374,10 @@ export function uploadBatchFault(
     return new UploadBatchError("Some documents could not be uploaded.", [
         ...failures,
     ]);
+}
+
+/** An upload failure shown inline follows the same ownership rules as a batch notice. */
+export function reportUploadFault(error: unknown): void {
+    if (error instanceof UploadBatchError && !uploadBatchFault(error.outcomes)) return;
+    reportFault(error, { operation: "documents.upload" });
 }

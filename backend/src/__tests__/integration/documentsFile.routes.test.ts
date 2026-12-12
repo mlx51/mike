@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   loadActiveVersion: vi.fn(),
 }));
 
+const DOC = "11111111-1111-4111-8111-111111111111";
 const database = {
   from: vi.fn(() => {
     const query: Record<string, unknown> = {};
@@ -19,7 +20,7 @@ const database = {
     }
     query.single = vi.fn(async () => ({
       data: {
-        id: "document-1",
+        id: DOC,
         user_id: "user-1",
         project_id: null,
         org_id: null,
@@ -104,7 +105,7 @@ describe("GET /single-documents/:documentId/file", () => {
 
   it("streams the requested version's source bytes with its actual file type", async () => {
     const response = await request(app)
-      .get("/single-documents/document-1/file?version_id=version-2")
+      .get(`/single-documents/${DOC}/file?version_id=version-2`)
       .set("Authorization", "Bearer test");
 
     expect(response.status).toBe(200);
@@ -117,7 +118,7 @@ describe("GET /single-documents/:documentId/file", () => {
     );
     expect(response.headers["content-length"]).toBe("3");
     expect(mocks.loadActiveVersion).toHaveBeenCalledWith(
-      "document-1",
+      DOC,
       database,
       "version-2",
     );
@@ -138,7 +139,7 @@ describe("GET /single-documents/:documentId/file", () => {
     process.on("warning", onWarning);
     try {
       const response = await request(app)
-        .get("/single-documents/document-1/file")
+        .get(`/single-documents/${DOC}/file`)
         .set("Authorization", "Bearer test");
       expect(response.status).toBe(200);
       // Node emits the warning on a later tick.
@@ -153,7 +154,7 @@ describe("GET /single-documents/:documentId/file", () => {
     mocks.ensureDocAccess.mockResolvedValue({ ok: false });
 
     const response = await request(app)
-      .get("/single-documents/document-1/file")
+      .get(`/single-documents/${DOC}/file`)
       .set("Authorization", "Bearer test");
 
     expect(response.status).toBe(404);
@@ -168,7 +169,7 @@ describe("GET /single-documents/:documentId/file", () => {
     mocks.headFile.mockResolvedValue(null);
 
     const response = await request(app)
-      .get("/single-documents/document-1/file")
+      .get(`/single-documents/${DOC}/file`)
       .set("Authorization", "Bearer test");
 
     expect(response.status).toBe(404);
@@ -179,7 +180,7 @@ describe("GET /single-documents/:documentId/file", () => {
 
   it("does not retain the old format-specific route", async () => {
     const response = await request(app)
-      .get("/single-documents/document-1/docx")
+      .get(`/single-documents/${DOC}/docx`)
       .set("Authorization", "Bearer test");
 
     expect(response.status).toBe(404);

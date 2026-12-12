@@ -1,15 +1,19 @@
 "use client";
+
+import { reportFault } from "@/app/lib/userFacingError";
 import { PageSheet } from "@/app/components/shared/PageSheet";
 import { useIsDesktop } from "@/app/hooks/useIsDesktop";
+import { HttpError, readHttpFailure } from "@/app/lib/httpFailure";
 import { BACKEND_REPORTING_OWNER } from "@mike/client";
 
 import { RowActionMenuItems } from "@/app/components/shared/RowActions";
 import { rowActionSelectionIds } from "@/app/components/shared/TablePrimitive";
 import { SelectionActionsMenu } from "@/app/components/shared/SelectionActionsMenu";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useReviewCells } from "./reviewCellStore";
 import { indexReviewCells } from "./reviewCellIndex";
 import { reviewRowRemoval } from "./reviewRowRemoval";
+import { resolveCitedCell } from "./citation-utils";
 import { reviewColumnRemoval } from "./reviewColumnRemoval";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
@@ -45,6 +49,7 @@ import {
     revokeTabularReviewAccess,
     uploadReviewDocument,
     MikeApiError,
+    type TRCitationAnnotation,
     type ContentAccessGrant,
 } from "@/app/lib/mikeApi";
 import type {
@@ -114,7 +119,7 @@ import {
     type NoModelsReason,
 } from "@mike/client";
 import { SUPPORTED_DOCUMENT_ACCEPT } from "@/app/lib/documentUploadValidation";
-import { useConfiguredModels } from "@/app/hooks/useConfiguredModels";
+import { retryConfiguredModels, useConfiguredModels } from "@/app/hooks/useConfiguredModels";
 import { useItemWorkspace } from "@/app/hooks/useItemWorkspace";
 import { notifyTabularReviewsChanged } from "@/app/lib/tabularReviewChanges";
 
@@ -127,11 +132,6 @@ interface Props {
 export function TRView({ reviewId, projectId }: Props) {
     // Where the chat goes: its own sheet from md up, the table's place below.
     const isDesktop = useIsDesktop();
-    const configuredModels = useConfiguredModels();
-    const configuredModelIds = useMemo(
-        () => configuredModels.map((model) => model.id),
-        [configuredModels],
-    );
     const { setSidebarOpen } = useSidebar();
     const [review, setReview] = useState<TabularReview | null>(null);
     // Generation and row/column edits can update the review outside PATCH.
@@ -230,6 +230,7 @@ export function TRView({ reviewId, projectId }: Props) {
     } | null>(null);
     const [noModelsWarning, setNoModelsWarning] =
         useState<NoModelsReason | null>(null);
+    const [missingCitation, setMissingCitation] = useState(false);
     const [modelRequiredWarning, setModelRequiredWarning] = useState(false);
     const tableRef = useRef<TRTableHandle>(null);
     const reviewFileUploadInputRef = useRef<HTMLInputElement>(null);
@@ -297,9 +298,9 @@ export function TRView({ reviewId, projectId }: Props) {
     );
     const router = useRouter();
     const { profile, loading: profileLoading } = useUserProfile();
-    // Unknown key state fails open; the submit gates below already skip when
-    // apiKeys is undefined.
+    // The server checks availability when the key state is unknown.
     const apiKeys = useModelApiKeys();
+    const configuredModels = useConfiguredModels();
     const modelRouterSelections = useModelRouterSelections();
     const tabularModel = review?.model ?? "";
     const cellMutationsBlocked =
@@ -352,7 +353,7 @@ export function TRView({ reviewId, projectId }: Props) {
                     if (active_generation) {
                         retryRef.current?.resume({ stoppable: true }).catch(
                             (err) =>
-                                console.error("Generation resume failed", err),
+                                reportFault(err, { operation: "tabular.run" }),
                         );
                     } else if (
                         review.is_running ||
@@ -665,26 +666,34 @@ export function TRView({ reviewId, projectId }: Props) {
         }
     }
 
+    function requireReviewModel(): boolean {
+        if (!tabularModel) {
+            setModelRequiredWarning(true);
+            return false;
+        }
+        const configuredIds = configuredModels?.map((model) => model.id);
+        if (!apiKeys || isModelAvailable(tabularModel, apiKeys, configuredIds)) {
+            return true;
+        }
+        // A failed catalog lookup cannot tell us the saved model is unavailable.
+        if (configuredModels === null) {
+            retryConfiguredModels();
+        } else {
+            setApiKeyWarning({
+                kind: "missing",
+                provider: getModelProvider(tabularModel),
+            });
+        }
+        return false;
+    }
+
     async function handleRegenerateCell(rowId: string, colIndex: number) {
         if (!requireContent("regenerate cells")) return;
         if (cellMutationsBlocked) {
             setGenerationGuard("running");
             return;
         }
-        if (!tabularModel) {
-            setModelRequiredWarning(true);
-            return;
-        }
-        if (
-            apiKeys &&
-            !isModelAvailable(tabularModel, apiKeys, configuredModelIds)
-        ) {
-            setApiKeyWarning({
-                kind: "missing",
-                provider: getModelProvider(tabularModel),
-            });
-            return;
-        }
+        if (!requireReviewModel()) return;
 
         // One cell changes, so only that cell's subscribers hear about it:
         // a structural setCells would rewrite and re-index the whole grid.
@@ -727,7 +736,7 @@ export function TRView({ reviewId, projectId }: Props) {
                     : null,
             );
             await refreshAfterGeneration().catch((err) =>
-                console.error("Failed to refresh the regenerated review", err),
+                reportFault(err, { operation: "tabular.run" }),
             );
         } catch (err) {
             if (
@@ -761,7 +770,6 @@ export function TRView({ reviewId, projectId }: Props) {
         reconciliationTimer.current = setTimeout(() => {
             if (request !== detailRequest.current) return;
             void refreshAfterGeneration().catch(error => {
-                console.error("Failed to reconcile the running review", error);
                 notifyError(error, {
                     action: "refresh this review",
                     onRetry: () => { void retryRef.current?.reloadReview(); },
@@ -901,7 +909,15 @@ export function TRView({ reviewId, projectId }: Props) {
                 lastFrameIdRef.current + 1,
             );
             if (!response.ok) {
-                throw new Error(`Resume failed: ${response.status}`);
+                const failure = await readHttpFailure(response, { stream: true });
+                const error = new HttpError({ ...failure, message: `Resume failed: ${failure.status}` });
+                reportFlowFailure({
+                    operation: "tabular.run",
+                    method: "GET",
+                    path: `/api/tabular-review/${reviewId}/generate/stream`,
+                    error,
+                });
+                throw error;
             }
             announceGenerationStart();
             await consumeGenerationStream(response);
@@ -917,10 +933,7 @@ export function TRView({ reviewId, projectId }: Props) {
                     try {
                         await refreshAfterGeneration();
                     } catch (err) {
-                        console.error(
-                            "Failed to refresh the stopped tabular review",
-                            err,
-                        );
+                        reportFault(err, { operation: "tabular.run" });
                     }
                 }
                 stopRequestedRef.current = false;
@@ -942,24 +955,7 @@ export function TRView({ reviewId, projectId }: Props) {
             return;
         }
 
-        if (!tabularModel) {
-            setModelRequiredWarning(true);
-            return;
-        }
-
-        // If columns changed since last save, update the review first
-        if (columns.length === 0) return;
-
-        if (
-            apiKeys &&
-            !isModelAvailable(tabularModel, apiKeys, configuredModelIds)
-        ) {
-            setApiKeyWarning({
-                kind: "missing",
-                provider: getModelProvider(tabularModel),
-            });
-            return;
-        }
+        if (columns.length === 0 || !requireReviewModel()) return;
 
         setGenerationError(null);
         const generationAbort = new AbortController();
@@ -995,12 +991,12 @@ export function TRView({ reviewId, projectId }: Props) {
                     setGenerationGuard("running");
                     return;
                 }
-                if (payload?.code === "review_stale") {
+                if (code === "review_stale") {
                     setGenerationGuard("stale");
                     return;
                 }
                 const provider =
-                    payload &&
+                    payload?.provider &&
                     ["claude", "gemini", "openai", "mistral"].includes(payload.provider)
                         ? (payload.provider as ModelProvider)
                         : getModelProvider(tabularModel);
@@ -1011,25 +1007,14 @@ export function TRView({ reviewId, projectId }: Props) {
                 }
                 // Status, code and request id ride on the error so the toast
                 // classifies the refusal and the report matches the server's.
-                const failure = Object.assign(
-                    new Error(
-                        payload?.detail ?? `Generation failed: ${response.status}`,
-                    ),
-                    {
-                        status: response.status,
-                        reportingOwner,
-                        ...(code ? { code } : {}),
-                        ...(requestId ? { requestId } : {}),
-                    },
-                );
+                const failure = new HttpError({
+                    status: response.status, code, requestId, reportingOwner,
+                    message: payload?.detail ?? `Generation failed: ${response.status}`,
+                });
                 reportFlowFailure({
                     operation: "tabular.run",
                     method: "POST",
-                    path: `/api/tabular-reviews/${reviewId}/run`,
-                    status: response.status,
-                    code,
-                    requestId,
-                    reportingOwner,
+                    path: `/api/tabular-review/${reviewId}/generate`,
                     error: failure,
                 });
                 throw failure;
@@ -1171,7 +1156,7 @@ export function TRView({ reviewId, projectId }: Props) {
             if (detail.active_generation && !resumeStreamOpenRef.current && !generationAbortRef.current) {
                 lastFrameIdRef.current = 0;
                 retryRef.current?.resume({ stoppable: true }).catch(err =>
-                    console.error("Generation resume failed", err),
+                    reportFault(err, { operation: "tabular.run" }),
                 );
             }
         } catch (err) {
@@ -1225,7 +1210,7 @@ export function TRView({ reviewId, projectId }: Props) {
                     err.code === "generation_not_found"
                 )
             )
-                console.error("Failed to stop the tabular generation", err);
+                reportFault(err, { operation: "tabular.run" });
             generationAbortRef.current?.abort();
         }
     }
@@ -1323,6 +1308,8 @@ export function TRView({ reviewId, projectId }: Props) {
         );
         try {
             await saveColumnsConfig(nextColumns);
+            const removal = reviewColumnRemoval([columnIndex]);
+            setCells((prev) => prev.filter(removal.keepsCell));
         } catch (err) {
             // Put back just this column, where it was, on top of whatever
             // the config looks like now.
@@ -1342,7 +1329,16 @@ export function TRView({ reviewId, projectId }: Props) {
         }
     }
 
-    function handleTabularCitationClick(colIdx: number, rowIdx: number) {
+    function handleTabularCitationClick(citation: TRCitationAnnotation) {
+        const target = resolveCitedCell(citation, rows, columns);
+        const cell = target && cellStore.get(rows[target.rowIdx].id, columns[target.colIdx].index);
+        // An optimistic placeholder can already reuse a deleted column's
+        // index. Only the cited cell itself may satisfy a persisted ID.
+        if (!target || !cell || (citation.cell_id && citation.cell_id !== cell.id)) {
+            setMissingCitation(true);
+            return;
+        }
+        const { colIdx, rowIdx } = target;
         setSearch("");
         setHighlightedCell({ colIdx, rowIdx });
         setTimeout(() => {
@@ -1454,7 +1450,7 @@ export function TRView({ reviewId, projectId }: Props) {
         try {
             await clearTabularCells(reviewId, rowIds);
             await refreshAfterGeneration().catch((err) =>
-                console.error("Failed to refresh the cleared review", err),
+                reportFault(err, { operation: "tabular.run" }),
             );
         } catch (err) {
             if (
@@ -2342,6 +2338,12 @@ export function TRView({ reviewId, projectId }: Props) {
                 onClose={() => setOwnerOnlyAction(null)}
             />
 
+            <WarningPopup
+                open={missingCitation}
+                title="Cited cell unavailable"
+                message="This citation no longer identifies a single cell in the current review."
+                onClose={() => setMissingCitation(false)}
+            />
             <WarningPopup
                 open={generationError !== null}
                 onClose={() => setGenerationError(null)}

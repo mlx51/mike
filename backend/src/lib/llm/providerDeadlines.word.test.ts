@@ -95,6 +95,6 @@ it.each([30000, 60000, 61000])(
     await vi.advanceTimersByTimeAsync(62000);
     const result = await pending;
     expect(bridgeResult).toBe(CLIENT_TOOL_TIMEOUT_RESULT);
-    expect(result).toEqual({ value: { fullText: "recovered" } });
+    expect(result).toEqual({ value: { fullText: "recovered", finishReason: "stop" } });
   },
 );

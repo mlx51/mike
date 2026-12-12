@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
-  googleDriveHttpError,
+  driveResponseError,
   googleDriveRequest,
   GoogleDriveUserError,
 } from "./googleDriveHttp";
@@ -116,8 +116,7 @@ export type DriveWriteAction = {
 
 class DriveWriteHttpError extends GoogleDriveUserError {
   declare status: number;
-  constructor(status: number) {
-    const base = googleDriveHttpError(status);
+  constructor(status: number, base: GoogleDriveUserError) {
     super(
       status === 412
         ? "This Drive file changed after it was reviewed. Read it again and review a new action."
@@ -142,7 +141,7 @@ async function metadata(token: string, fileId: string) {
   const response = await googleDriveRequest(url, {
     headers: { Authorization: `Bearer ${token}` },
   });
-  if (!response.ok) throw new DriveWriteHttpError(response.status);
+  if (!response.ok) throw new DriveWriteHttpError(response.status, await driveResponseError(response));
   const file = (await response.json()) as FileSnapshot;
   if (!file.id || !file.version || !file.mimeType)
     throw new GoogleDriveUserError(
@@ -316,7 +315,7 @@ async function sendDriveWrite(
       headers,
       body: payload,
     });
-    if (!response.ok) throw new DriveWriteHttpError(response.status);
+    if (!response.ok) throw new DriveWriteHttpError(response.status, await driveResponseError(response));
     return await response.json();
   } catch (error) {
     if (

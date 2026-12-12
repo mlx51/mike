@@ -208,6 +208,14 @@ describe("word chat service failures", () => {
 });
 
 describe("word chat transcript", () => {
+  it("never leaves half a code point in a fallback chat title", async () => {
+    const content = "a".repeat(119) + "😀more";
+    const title = await recordWordChatActivity(makeDb({ word_chats: ok(null) }), {
+      userId: "u1", chatId: CHAT_ID, chatTitle: null, lastUserContent: content, persistChat: true,
+    });
+    expect(title).toBe("a".repeat(119));
+  });
+
   it("returns every edit of a long transcript past max_rows, in document order", async () => {
     const edits = Array.from({ length: 1200 }, (_, i) => ({
       id: `e-${String(i).padStart(4, "0")}`, word_chat_message_id: MESSAGE_ID, block_index: 1199 - i,

@@ -196,6 +196,7 @@ describe("ConnectorsPage OAuth poll cancellation", () => {
         vi.mocked(refreshMcpConnectorTools).mockResolvedValue(makeSummary());
         vi.mocked(startMcpConnectorOAuth).mockResolvedValue({
             authorizationUrl: "https://auth.example/authorize",
+            stateTtlMs: 10 * 60_000,
             alreadyAuthorized: false,
             callbackOrigin: "https://api.example",
         });
@@ -216,6 +217,17 @@ describe("ConnectorsPage OAuth poll cancellation", () => {
     afterEach(() => {
         cleanup();
         vi.useRealTimers();
+    });
+
+    it("accepts consent after six minutes within the server's OAuth window", async () => {
+        await reachAuthStepAndFirstPoll();
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(6 * 60_000);
+            vi.mocked(getMcpConnector).mockResolvedValue(makeSummary({ oauthConnected: true }));
+            await vi.advanceTimersByTimeAsync(5_000);
+        });
+        expect(deleteMcpConnector).not.toHaveBeenCalled();
+        expect(refreshMcpConnectorTools).toHaveBeenCalledOnce();
     });
 
     it("stops polling when the component unmounts mid-authorization", async () => {

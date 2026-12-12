@@ -11,6 +11,7 @@ const authState = vi.hoisted(() => ({ allowed: true, mfa: true }));
 // setup text — and prove that everything else stays sanitized.
 
 const startUserMcpConnectorOAuth = vi.fn();
+const completeUserMcpConnectorOAuth = vi.fn();
 const refreshUserMcpConnectorTools = vi.fn();
 const createUserMcpConnector = vi.fn();
 const updateUserMcpConnector = vi.fn();
@@ -54,6 +55,8 @@ vi.mock("../../lib/mcpConnectors", async (importOriginal) => {
         ...actual,
         startUserMcpConnectorOAuth: (...args: unknown[]) =>
             startUserMcpConnectorOAuth(...args),
+        completeUserMcpConnectorOAuth: (...args: unknown[]) =>
+            completeUserMcpConnectorOAuth(...args),
         refreshUserMcpConnectorTools: (...args: unknown[]) =>
             refreshUserMcpConnectorTools(...args),
         updateUserMcpConnector: (...args: unknown[]) => updateUserMcpConnector(...args),
@@ -103,6 +106,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     if (ORIGINAL_API_PUBLIC_URL === undefined) delete process.env.API_PUBLIC_URL;
     else process.env.API_PUBLIC_URL = ORIGINAL_API_PUBLIC_URL;
@@ -238,6 +242,48 @@ describe("POST /user/mcp-connectors/:id/oauth/start", () => {
         expect(res.body).toEqual({
             detail: "Connector authorization could not be started.",
         });
+    });
+});
+
+describe("MCP connector OAuth completion", () => {
+    it("relays only OAuth fields to the frontend and rejects signed-out completion", async () => {
+        vi.stubEnv("FRONTEND_URL", "https://app.example.test");
+        authState.allowed = false;
+        const relay = await request(app)
+            .get("/user/mcp-connectors/oauth/callback")
+            .query({ state: "s", code: "c", redirect_uri: "https://other.test" })
+            .set("Host", "other.test");
+        expect(completeUserMcpConnectorOAuth).not.toHaveBeenCalled();
+        expect(relay.status).toBe(303);
+        const finish = "/user/mcp-connectors/oauth/finish?state=s&code=c";
+        expect(relay.headers.location).toBe(`https://app.example.test/api${finish}`);
+        const rejected = await request(app).get(finish);
+        expect(rejected.status).toBe(401);
+        for (const res of [relay, rejected]) {
+            expect(res.headers["cache-control"]).toBe("no-store");
+            expect(res.headers["referrer-policy"]).toBe("no-referrer");
+        }
+        expect(completeUserMcpConnectorOAuth).not.toHaveBeenCalled();
+    });
+
+    it("binds completion to the signed-in user and posts the result from the frontend origin", async () => {
+        vi.stubEnv("FRONTEND_URL", "https://app.example.test");
+        vi.stubEnv("API_PUBLIC_URL", "https://api.example.test");
+        startUserMcpConnectorOAuth.mockResolvedValue({
+            authorizationUrl: "https://provider.example.test/auth",
+            alreadyAuthorized: false,
+        });
+        const start = await request(app).post("/user/mcp-connectors/c1/oauth/start");
+        expect(start.body.callbackOrigin).toBe("https://app.example.test");
+        expect(startUserMcpConnectorOAuth).toHaveBeenCalledWith(
+            "u1", "c1", "https://api.example.test/user/mcp-connectors/oauth/callback", {},
+        );
+        completeUserMcpConnectorOAuth.mockResolvedValue({ connectorId: "c1" });
+        const popup = await request(app).get("/user/mcp-connectors/oauth/finish?state=s&code=c&userId=other");
+        expect(popup.status).toBe(200);
+        expect(completeUserMcpConnectorOAuth).toHaveBeenCalledWith("u1", "s", "c", {});
+        expect(popup.text).toContain('"type":"mcp_oauth_result","success":true,"connectorId":"c1"');
+        expect(popup.headers["cross-origin-opener-policy"]).toBe("unsafe-none");
     });
 });
 

@@ -95,6 +95,7 @@ function makeQuery(table: string) {
     const gate = assistantInsert ? dbControl.assistantInsertGate : null;
     return (gate ?? Promise.resolve())
       .then(() => {
+        if (["documents", "skills", "playbooks"].includes(table)) return { data: [], error: null };
         if (assistantInsert && dbControl.assistantInsertFailures > 0) {
           dbControl.assistantInsertFailures -= 1;
           return { data: null, error: { message: "insert failed" } };
@@ -183,6 +184,8 @@ vi.mock("../../modules/chat/engine/index", async (importOriginal) => {
     const actual = await importOriginal<typeof import("../../modules/chat/engine/index")>();
     return {
         ...actual,
+        appendAskInputsResponseToAssistantMessage: vi.fn(actual.appendAskInputsResponseToAssistantMessage),
+        runApprovedConnectorActions: vi.fn(actual.runApprovedConnectorActions),
         buildProjectDocContext: (...args: unknown[]) =>
             buildProjectDocContext(...args),
         enrichWithPriorEvents: vi.fn(async (messages: unknown) => messages),
@@ -210,16 +213,6 @@ vi.mock("../../modules/user/user.settings", () => ({
         },
     })),
     persistLastSelectedChatModel: vi.fn(async () => null),
-}));
-
-// The one-result fake above cannot answer the reads this makes; the rule has
-// its own tests in lib/__tests__/documentWorkspace.test.ts.
-const { findNewAttachmentsOutsideWorkspace } = vi.hoisted(() => ({
-    findNewAttachmentsOutsideWorkspace: vi.fn(async (): Promise<string[]> => []),
-}));
-vi.mock("../../lib/documentWorkspace", async (importOriginal) => ({
-    ...(await importOriginal<typeof import("../../lib/documentWorkspace")>()),
-    findNewAttachmentsOutsideWorkspace,
 }));
 
 vi.mock("../../lib/access", () => ({
@@ -851,6 +844,23 @@ describe("POST /projects/:projectId/chat", () => {
         ]);
     });
 
+    it("rejects an unreadable attachment before any project chat write", async () => {
+        const { filterAccessibleDocumentIds } = await import("../../lib/access.js");
+        vi.mocked(filterAccessibleDocumentIds).mockResolvedValueOnce([]);
+        const id = "4b1f6c2e-9a3d-4e57-8c21-0d5a7e9b3f14";
+        const res = await request(app)
+            .post("/projects/p1/chat")
+            .set("Authorization", "Bearer test")
+            .send({ ...VALID_BODY, messages: [{
+                role: "user", content: "Review this",
+                files: [{ filename: "file.pdf", document_id: id }],
+            }] });
+        expect(res.status).toBe(403);
+        expect(dbInserts).toEqual([]);
+        expect(dbUpdates).toEqual([]);
+        expect(buildProjectDocContext).not.toHaveBeenCalled();
+    });
+
     it("normalizes validated request fields before using them", async () => {
         const res = await request(app)
             .post("/projects/p1/chat")
@@ -977,6 +987,37 @@ describe("POST /projects/:projectId/chat", () => {
             expect(runLLMStream).not.toHaveBeenCalled();
         },
     );
+
+    it("registers a newly approved source in the resumed project turn only", async () => {
+        const engine = vi.mocked(await import("../../modules/chat/engine/index.js"));
+        engine.appendAskInputsResponseToAssistantMessage.mockResolvedValueOnce("appended");
+        const document = { document_id: "source-id", title: "Article 1", type: "legislation" as const, metadata: [] };
+        const text = "Uncited source text for this turn only";
+        engine.runApprovedConnectorActions.mockImplementationOnce(async ({ onExternalSource }) => {
+            onExternalSource?.({ document, text });
+            return [];
+        });
+        const res = await request(app)
+            .post("/projects/p1/chat")
+            .set("Authorization", "Bearer test")
+            .send({
+                ...VALID_BODY,
+                chat_id: "chat-1",
+                ask_inputs_response: {
+                    assistant_message_id: "assistant-1",
+                    ask_event_id: "ask-1",
+                    responses: [{ id: "approval", kind: "approval", decision: "approve" }],
+                },
+            });
+
+        expect(res.status).toBe(200);
+        expect(engine.runApprovedConnectorActions).toHaveBeenCalledOnce();
+        const { docStore, docIndex } = runLLMStream.mock.calls[0][0];
+        expect(docIndex["doc-0"]).toMatchObject({ document_id: document.document_id });
+        expect(docStore.get("doc-0")).toMatchObject({ inline_text: text, external_source: document });
+        expect(buildMessages.mock.calls[0][1]).toContainEqual(expect.objectContaining({ doc_id: "doc-0" }));
+        expect(JSON.stringify([dbRpcCalls, dbInserts, dbUpdates])).not.toContain(text);
+    });
 
     it("fences canonical displayed and attached document filenames", async () => {
         const canonicalFilename =

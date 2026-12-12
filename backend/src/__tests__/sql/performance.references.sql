@@ -39,15 +39,18 @@ begin
     values(review,actor,project,'Reference review',jsonb_build_array(d3::text,'bad-id'));
   insert into public.tabular_review_rows(id,review_id,label,row_type,document_id) values(row_id,review,'Row','document',d2);
   insert into public.tabular_review_row_sources(row_id,document_id) values(row_id,d3);
+  perform public.backfill_tabular_sources(review);
   for item in select * from (values('project',project),('chat',chat),('tabular_review',review),('unknown',project)) x(kind,id) loop
     select array_agg(document_id order by document_id) into actual from public.org_item_document_ids(item.kind,item.id);
     select array_agg(document_id order by document_id) into expected from pg_temp.original_item_document_ids(item.kind,item.id);
     assert actual is not distinct from expected,'forward references differ from original membership semantics';
   end loop;
-  foreach value in array array[jsonb_build_object(d1::text,true),to_jsonb(d1::text),'null'::jsonb,'123'::jsonb] loop
+  foreach value in array array[jsonb_build_array(d1::text,'bad'),jsonb_build_object(d1::text,true),to_jsonb(d1::text),'null'::jsonb,'123'::jsonb] loop
+    delete from public.tabular_review_rows where review_id=review and id<>row_id;
     update public.tabular_reviews set document_ids=value where id=review;
-    select array_agg(document_id order by document_id) into actual from public.org_item_document_ids('tabular_review',review);
     select array_agg(document_id order by document_id) into expected from pg_temp.original_item_document_ids('tabular_review',review);
+    perform public.backfill_tabular_sources(review);
+    select array_agg(document_id order by document_id) into actual from public.org_item_document_ids('tabular_review',review);
     assert actual is not distinct from expected,'legacy JSON shape changed';
   end loop;
   analyze public.documents; analyze public.chat_messages;
@@ -119,6 +122,7 @@ begin
       ('archived-project-review',archived_project_review,org,owner_id,archived_project),('member-project-review',member_project_review,org,owner_id,member_project),
       ('other-org-review',other_review,other_org,owner_id,null)) r(label,id,org_id,user_id,project_id) on r.label=e.label;
   update public.tabular_reviews set archived_at=now() where id=archived_review;
+  perform public.backfill_tabular_sources(id) from public.tabular_reviews where org_id in (org,other_org);
   perform set_config('mike.test_ref_org',org::text,true);
   perform set_config('mike.test_ref_member',member_id::text,true);
 end;
@@ -164,7 +168,9 @@ begin
   insert into public.tabular_review_rows(id,review_id,label,row_type,document_id) values(row_id,review,'Row','document',d2);
   insert into public.tabular_review_row_sources(row_id,document_id) values(row_id,d1);
   foreach value in array array[jsonb_build_array(d3::text),jsonb_build_object(d1::text,true),to_jsonb(d2::text),'null'::jsonb,jsonb_build_array(jsonb_build_array(d3::text))] loop
+    delete from public.tabular_review_rows where review_id=review and id<>row_id;
     update public.tabular_reviews set document_ids=value where id=review;
+    perform public.backfill_tabular_sources(review);
     foreach doc in array array[d1,d2,d3] loop
       select coalesce(jsonb_agg(jsonb_build_array(kind,item_id,project_id) order by kind,item_id),'[]') into actual
         from public.document_referencing_items(doc);

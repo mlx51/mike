@@ -285,10 +285,15 @@ export async function loadAssistantChat(chatId: string) {
           if (result.active_turn) resumeAssistantTurn(chatId, result.active_turn);
           return result;
         }
+        // Stop aborts generation, but the server keeps this exact run active
+        // through its final write. A GET racing that write may still miss it.
+        if (result.active_turn && expectedMessages.has(result.active_turn.assistant_message_id)) {
+          persistenceDeadline = Date.now() + 5000;
+        }
         if (Date.now() >= persistenceDeadline) {
           throw new Error("Chat response could not be loaded");
         }
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        await new Promise((resolve) => setTimeout(resolve, result.active_turn ? 500 : 100));
       } catch (error) {
         // An invalidated read can fail while a new turn is being saved.
         // Retry that read, but preserve ordinary load failures for the page.

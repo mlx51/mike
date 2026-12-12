@@ -69,7 +69,11 @@ export async function projectMemoryDefaultFor(
     .select("project_memory_default")
     .eq("user_id", userId)
     .maybeSingle();
-  if (error || !data) return true;
+  if (error) {
+    if (error.code === "42703" && error.message.includes("project_memory_default")) return true;
+    throw new Error("Failed to read the project memory preference", { cause: error });
+  }
+  if (!data) return true;
   return (data as { project_memory_default?: unknown })
     .project_memory_default !== false;
 }

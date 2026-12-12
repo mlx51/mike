@@ -269,6 +269,18 @@ describe("the active organization's model provider keys", () => {
         expect(mocks.getOrgApiKeys).toHaveBeenCalledExactlyOnceWith(ACME.id);
     });
 
+    it("ignores a late key response from a previous workspace", async () => {
+        window.localStorage.setItem(STORAGE_KEY, ACME.id);
+        let finish!: (value: unknown) => void;
+        mocks.getOrgApiKeys.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+        renderProvider();
+        await waitFor(() => expect(mocks.getOrgApiKeys).toHaveBeenCalledWith(ACME.id));
+        act(() => latest.setWorkspace(BETA.id));
+        await waitFor(() => expect(shownKeys()).toBe(BETA.id));
+        await act(async () => finish(keysFor(ACME.id)));
+        expect(shownKeys()).toBe(BETA.id);
+    });
+
     it("never show one organization's keys under another's name", async () => {
         window.localStorage.setItem(STORAGE_KEY, ACME.id);
         renderProvider();

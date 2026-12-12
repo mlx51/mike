@@ -12,7 +12,7 @@ def activity: [.State.FinishedAt, .State.StartedAt, .Created] | map(epoch) | max
 ($classes | with_entries(
     .key as $p | .value += {
         members: [$cs[] | select(project == $p)],
-        owned: (["mike", "orphan", "supabase"] | index($classes[$p].kind) != null)
+        owned: (["mike", "supabase"] | index($classes[$p].kind) != null)
     } |
     .value.removable = (.value.scope and .value.owned and (.value.members | length > 0) and
         (.value.members | all(stopped)))

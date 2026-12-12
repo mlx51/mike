@@ -7,7 +7,7 @@ export const READ_TIMEOUT_MS = 30_000;
 
 /** The search API answered with an error status; `status` reaches Sentry as `dependency_status`. */
 export class SearchApiError extends AppError {
-    constructor(readonly status: number) {
+    constructor(readonly status: number, readonly invalidToken = false) {
         super("web_search.api_error", `The search API answered with HTTP ${status}`);
     }
 }
@@ -34,6 +34,12 @@ export async function fetchJson(
         redirect: "manual",
         signal: withTimeout(deps.signal, timeoutMs),
     });
+    if (response.status === 422) {
+        // Brave also returns 422 on a refused subscription token. Keep
+        // only the distinction, never the provider's response (or key).
+        const body = await response.json().catch(() => null) as { error?: { code?: string } } | null;
+        throw new SearchApiError(422, body?.error?.code === "SUBSCRIPTION_TOKEN_INVALID");
+    }
     if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
         throw new SearchApiError(response.status);

@@ -106,11 +106,6 @@ export async function prepareDocumentReviewEdits(db: Db, args: {
   const applied = args.edits.filter((_, index) => !failed.has(index));
   if (applied.length !== edited.changes.length)
     throw new AppError("playbooks.edit_mapping_failed", "Review edit mapping failed");
-  // Match the existing edit writer's inheritance, including user renames.
-  const { data: previous, error: filenameError } = await db.from("document_versions")
-    .select("filename, created_at").eq("document_id", args.documentId)
-    .order("created_at", { ascending: false }).limit(1).maybeSingle();
-  if (filenameError) throw filenameError;
   const id = crypto.randomUUID();
   const path = `documents/${args.userId}/${args.documentId}/edits/${id.replace(/-/g, "")}.docx`;
   try {
@@ -126,7 +121,7 @@ export async function prepareDocumentReviewEdits(db: Db, args: {
   return {
     documentId: args.documentId, expectedVersion: args.expectedVersion,
     version: {
-      id, storage_path: path, source: "assistant_edit", filename: previous?.filename?.trim() || "Untitled document",
+      id, storage_path: path, source: "assistant_edit", filename: source.filename?.trim() || "Untitled document",
       file_type: "docx", size_bytes: edited.bytes.byteLength, page_count: null,
       content_sha256: contentSha256(edited.bytes),
     },

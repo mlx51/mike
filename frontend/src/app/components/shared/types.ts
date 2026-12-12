@@ -624,11 +624,13 @@ export function expandDocumentQuoteEntry(entry: {
   if (rangeMatch && entry.quote.includes(PAGE_BREAK_SENTINEL)) {
     const startPage = parseInt(rangeMatch[1], 10);
     const endPage = parseInt(rangeMatch[2], 10);
-    const [before, after] = entry.quote.split(PAGE_BREAK_SENTINEL);
-    return [
-      { page: startPage, quote: before.trim() },
-      { page: endPage, quote: after.trim() },
-    ].filter((e) => e.quote.length > 0);
+    const parts = entry.quote.split(PAGE_BREAK_SENTINEL);
+    return parts
+      .map((part, index) => ({
+        page: index === parts.length - 1 ? endPage : startPage + index,
+        quote: part.trim(),
+      }))
+      .filter((entry) => entry.quote.length > 0);
   }
   const pageNum =
     typeof entry.page === "number"
@@ -765,6 +767,7 @@ export interface SkillContributor {
 }
 
 export interface Skill {
+    prompt_revision?: string;
   id: string;
   user_id: string | null;
   org_id?: string | null;
@@ -792,6 +795,8 @@ export interface Skill {
   created_at: string;
   shared_by_name?: string | null;
   allow_edit?: boolean;
+  /** Detail responses distinguish publication from delegated ownership. */
+  allow_publish?: boolean;
   is_owner?: boolean;
   access_role?: "owner" | "editor" | "viewer";
   open_source_submission?: SkillOpenSourceSubmission | null;

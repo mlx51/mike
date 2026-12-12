@@ -1,3 +1,4 @@
+import { headOf } from "../../lib/sandbox/storableText";
 import { BACKEND_REPORTING_OWNER } from "../../lib/reportedUpstreamCodes";
 import { abortable } from "../../lib/abortable";
 import {
@@ -362,7 +363,7 @@ projectChatRouter.post("/", requireAuth, asyncRoute(async (req, res) => {
             throwIfTurnStopped(stream.signal, { fullText, events, citations });
 
             if (!chatTitle && lastUser?.content) {
-                const title = lastUser.content.slice(0, 120);
+                const title = headOf(lastUser.content, 120);
                 await updateChatTitle(db, { chatId, title });
                 chatTitle = title;
                 if (shouldGenerateTitle && !stream.signal.aborted) {

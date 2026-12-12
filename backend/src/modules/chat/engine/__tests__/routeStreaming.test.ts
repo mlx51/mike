@@ -95,6 +95,22 @@ describe("logAssistantMessageFailure", () => {
         errorSpy.mockRestore();
     });
 
+    it("reports a deleted project chat once at warning level", () => {
+        const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+        const gone = new AppError("project_chat.chat_missing", "Chat no longer exists");
+        try {
+            logAssistantMessageFailure({
+                kind: "chat.message_save_failed", component: "assistant-chat", label: "save failed", cause: gone,
+            });
+            expect(reportError).toHaveBeenCalledExactlyOnceWith(gone, {
+                level: "warning", tags: { component: "assistant-chat" },
+            });
+            expect(warning).toHaveBeenCalledWith("save failed", gone);
+        } finally {
+            warning.mockRestore();
+        }
+    });
+
     it("keeps an error that already names its kind", () => {
         const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
         const named = new AppError("chat.message_reserve_failed", "reserve");

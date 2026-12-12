@@ -187,19 +187,22 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         settings: OrgApiKeySettings;
     } | null>(null);
     const activeOrgId = activeOrganization?.id ?? null;
+    const currentOrgId = useLatestRef(activeOrgId);
     const refreshOrgApiKeys = useCallback(async () => {
         if (!activeOrgId) return;
         try {
             const settings = await getOrgApiKeys(activeOrgId);
+            if (currentOrgId.current !== activeOrgId) return;
             setOrgKeys({ orgId: activeOrgId, settings });
         } catch {
             // Unknown, not "nothing is set up": the pickers fail open and the
             // server still decides what a request may run on.
+            if (currentOrgId.current !== activeOrgId) return;
             setOrgKeys((current) =>
                 current?.orgId === activeOrgId ? current : null,
             );
         }
-    }, [activeOrgId]);
+    }, [activeOrgId, currentOrgId]);
 
     useEffect(() => {
         // eslint-disable-next-line react-hooks/set-state-in-effect -- start the keys request once the active organization is known
@@ -215,7 +218,6 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
         orgId: string;
         preferences: OrgPreferences;
     } | null>(null);
-    const currentOrgId = useLatestRef(activeOrgId);
     const writesByOrg = useRef(new Map<string, OrgPreferenceWrites>());
     useLayoutEffect(() => {
         // Queued edits belong to the account that submitted them.

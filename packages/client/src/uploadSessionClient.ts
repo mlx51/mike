@@ -35,10 +35,9 @@ export type UploadProgress<T = unknown> = Omit<UploadOutcome<T>, "status"> & {
 /**
  * Expected outcomes travel in the return value of
  * `uploadFilesWithSessionCore`, not in a throw: every file that was sent gets
- * a per-file outcome. This error type stays for API compatibility and for the
- * genuinely exceptional paths (a caller abort, or a control-plane failure that
- * left the batch with nothing to report). When it is thrown it still carries
- * an outcome for every file the caller handed in.
+ * a per-file outcome. If a control request fails after a partial success, this
+ * error carries an outcome for every input. Aborts and transport failures
+ * without a confirmed document propagate as their original error.
  */
 export class UploadBatchError extends Error {
     readonly outcomes: UploadOutcome[];
@@ -126,16 +125,17 @@ const UPLOAD_FILE_CONTENT_MESSAGES: Record<
 export function uploadOutcomeNeedsRetry(
     outcome: Pick<UploadOutcome, "status" | "errorCode">,
 ): boolean {
-    return (
-        outcome.status !== "completed" &&
-        !(outcome.errorCode !== null && outcome.errorCode in UPLOAD_FILE_CONTENT_MESSAGES)
+    if (outcome.status === "completed") return false;
+    const code = outcome.errorCode;
+    return code === null || !(
+        Object.hasOwn(UPLOAD_FILE_CONTENT_MESSAGES, code) ||
+        Object.hasOwn(UPLOAD_LIMIT_MESSAGES, code)
     );
 }
 
 /**
- * Prefer the actionable reason over a filename list: when every failure shares
- * one validation code, the limit (or the file fault) itself is what the user
- * has to act on.
+ * Explain all known validation refusals. A generic retry instruction would
+ * be misleading when none of those files can be uploaded as supplied.
  *
  * Known layering compromise: user-facing copy lives in this shared client
  * because both the web app and the add-in already call it for exactly this
@@ -147,19 +147,64 @@ export function failedUploadMessage<T>(
 ): string {
     const failures = outcomes.filter((outcome) => outcome.status === "error");
     if (failures.length === 0) return fallback;
-    const codes = new Set(failures.map((outcome) => outcome.errorCode));
-    const filenames = failures.map((outcome) => outcome.filename);
-    if (codes.size === 1) {
-        const code = [...codes][0] ?? "";
-        const limitMessage = UPLOAD_LIMIT_MESSAGES[code];
-        if (limitMessage) return limitMessage;
-        const contentMessage = UPLOAD_FILE_CONTENT_MESSAGES[code];
-        if (contentMessage) return contentMessage(filenames);
+    if (!failures.some(uploadOutcomeNeedsRetry)) {
+        const groups = new Map<string, string[]>();
+        for (const { errorCode, filename } of failures) {
+            if (errorCode === null) continue;
+            const names = groups.get(errorCode) ?? [];
+            names.push(filename);
+            groups.set(errorCode, names);
+        }
+        return Array.from(groups, ([code, names]) =>
+            UPLOAD_LIMIT_MESSAGES[code] ?? UPLOAD_FILE_CONTENT_MESSAGES[code]?.(names) ?? fallback,
+        ).join(" ");
     }
+    const filenames = failures.map((outcome) => outcome.filename);
     if (filenames.length === 1) {
         return `${filenames[0]} could not be uploaded. Please try again.`;
     }
     return `${filenames.join(", ")} could not be uploaded. Please try again.`;
+}
+
+/**
+ * Multi-file pickers need the same results whether the batch finished or a
+ * control request interrupted it. Other failures keep their original cause.
+ */
+export async function collectUploadOutcomes<T>(
+    upload: Promise<UploadOutcome<T>[]>,
+): Promise<{ outcomes: UploadOutcome<T>[]; uploaded: T[]; failureMessage: string | null }> {
+    const outcomes = await upload.catch((error: unknown) => {
+        if (!(error instanceof UploadBatchError) || !error.outcomes.length) throw error;
+        // The client constructs the error from this upload's typed results.
+        return error.outcomes as UploadOutcome<T>[];
+    });
+    const uploaded = outcomes.flatMap((outcome) =>
+        outcome.status === "completed" && outcome.result != null ? [outcome.result] : [],
+    );
+    return {
+        outcomes,
+        uploaded,
+        failureMessage: uploaded.length < outcomes.length ? failedUploadMessage(outcomes) : null,
+    };
+}
+
+/**
+ * Create one handler per batch and feed it both progress and final results.
+ * A user can remove a document before its batch finishes. Replaying that
+ * document from the final results would undo the removal.
+ */
+export function createUploadDocumentHandler<T extends { id: string }>(
+    onDocuments: (documents: T[]) => void,
+) {
+    const delivered = new Set<string>();
+    return (documents: T[]) => {
+        const additions = documents.filter(({ id }) => {
+            if (delivered.has(id)) return false;
+            delivered.add(id);
+            return true;
+        });
+        if (additions.length) onDocuments(additions);
+    };
 }
 
 /**
@@ -350,15 +395,15 @@ function delay(ms: number, signal?: AbortSignal) {
             reject(abortReason(signal));
             return;
         }
-        const timer = setTimeout(resolve, ms);
-        signal?.addEventListener(
-            "abort",
-            () => {
-                clearTimeout(timer);
-                reject(abortReason(signal));
-            },
-            { once: true },
-        );
+        function onAbort() {
+            clearTimeout(timer);
+            if (signal) reject(abortReason(signal));
+        }
+        const timer = setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+        }, ms);
+        signal?.addEventListener("abort", onAbort, { once: true });
     });
 }
 
@@ -403,6 +448,67 @@ function chunkUploadInputs(inputs: ResolvedInput[]): ResolvedInput[][] {
     return chunks;
 }
 
+/**
+ * Each POST to /complete returns a snapshot of every file. Several POSTs can
+ * be in flight, so the last response to arrive need not be the newest one.
+ * Only completion is irreversible: a worker can retry a processing error.
+ * Progress and final accounting must agree, even when polling fails.
+ */
+function trackUploads<T>(
+    inputs: ResolvedInput[],
+    onProgress?: (progress: UploadProgress<T>) => void,
+) {
+    const latest = new Map<string, UploadProgress<T>>();
+    const completed = (input: ResolvedInput) =>
+        latest.get(input.clientId)?.status === "completed";
+
+    function report(progress: UploadProgress<T>) {
+        const previous = latest.get(progress.clientId);
+        if (previous) {
+            if (previous.status === "completed" || progress.status === "pending") return;
+            if (previous.status === progress.status && previous.errorCode === progress.errorCode) return;
+        }
+        latest.set(progress.clientId, progress);
+        try {
+            onProgress?.({ ...progress });
+        } catch {
+            // UI progress reporting must never interrupt the upload itself.
+        }
+    }
+
+    function finish(file: UploadSessionFileResponse, fallback: string, unconfirmed = false) {
+        const last = latest.get(file.client_id);
+        if (last?.status === "completed") return;
+        report({
+            clientId: file.client_id,
+            filename: file.filename,
+            status: "error",
+            result: null,
+            errorCode: last?.errorCode ?? (
+                unconfirmed && last?.status !== "error" ? "upload_confirmation_failed" : fallback
+            ),
+        });
+    }
+
+    function outcomes(): UploadOutcome<T>[] {
+        return inputs.map(({ clientId, file }) => {
+            const last = latest.get(clientId);
+            if (last?.status === "completed" || last?.status === "error") {
+                return { ...last, status: last.status };
+            }
+            return {
+                clientId,
+                filename: file.name,
+                status: "error",
+                result: null,
+                errorCode: "processing_failed",
+            };
+        });
+    }
+
+    return { report, outcomes, completed, finish };
+}
+
 export async function uploadFilesWithSessionCore<T>(args: {
     purpose: UploadSessionPurpose;
     destination: Record<string, unknown>;
@@ -417,84 +523,58 @@ export async function uploadFilesWithSessionCore<T>(args: {
         clientId: input.clientId ?? createSecureUuid(),
     }));
 
-    const reportedProgress = new Map<string, string>();
-    const reportProgress = (progress: UploadProgress<T>) => {
-        const signature = `${progress.status}:${progress.errorCode ?? ""}:${progress.result ? "result" : ""}`;
-        if (reportedProgress.get(progress.clientId) === signature) return;
-        reportedProgress.set(progress.clientId, signature);
-        try {
-            args.onProgress?.(progress);
-        } catch {
-            // UI progress reporting must never interrupt the upload itself.
-        }
-    };
-
-    const outcomes = new Map<string, UploadOutcome<T>>();
+    const tracker = trackUploads(inputs, args.onProgress);
     const eligible: ResolvedInput[] = [];
     for (const input of inputs) {
         if (input.file.size > MAX_UPLOAD_FILE_BYTES) {
-            const outcome: UploadOutcome<T> = {
+            tracker.report({
                 clientId: input.clientId,
                 filename: input.file.name,
                 status: "error",
                 result: null,
                 errorCode: "upload_file_too_large",
-            };
-            outcomes.set(input.clientId, outcome);
-            reportProgress(outcome);
+            });
             continue;
         }
         eligible.push(input);
     }
 
-    const accounting = () =>
-        inputs.map<UploadOutcome<T>>(
-            (input) =>
-                outcomes.get(input.clientId) ?? {
-                    clientId: input.clientId,
-                    filename: input.file.name,
-                    status: "error",
-                    result: null,
-                    errorCode: "processing_failed",
-                },
-        );
-
     // Sessions run one after another: the per-session limits exist to bound
     // what the backend reserves at once, so parallel sessions would defeat them.
     for (const chunk of chunkUploadInputs(eligible)) {
         try {
-            const chunkOutcomes = await runUploadSession<T>({
+            await runUploadSession<T>({
                 purpose: args.purpose,
                 destination: args.destination,
                 inputs: chunk,
                 transport: args.transport,
                 signal: args.signal,
-                reportProgress,
+                tracker,
             });
-            for (const outcome of chunkOutcomes) {
-                outcomes.set(outcome.clientId, outcome);
-            }
         } catch (error) {
-            // An abandoned batch stays exceptional, and so does a failure with
-            // nothing to show for it — the caller sees the original error. But
-            // once a session has landed documents, that accounting must survive
-            // a later session's failure, so it rides on the error instead.
-            if (
-                args.signal?.aborted ||
-                !accounting().some((outcome) => outcome.status === "completed")
-            ) {
+            // Keep the original transport error unless a document already
+            // landed in this session or an earlier one.
+            if (args.signal?.aborted || !inputs.some(tracker.completed)) {
                 throw error;
             }
             throw new UploadBatchError(
                 error instanceof Error
                     ? error.message
                     : "Some documents could not be uploaded.",
-                accounting(),
+                tracker.outcomes(),
             );
         }
     }
 
-    return accounting();
+    return tracker.outcomes();
+}
+
+function refusedFileSize(error: unknown): string | null {
+    if (!error || typeof error !== "object" || !("code" in error) || !("status" in error)) {
+        return null;
+    }
+    if (error.status === 413 && error.code === "upload_file_too_large") return error.code;
+    return null;
 }
 
 async function runUploadSession<T>(args: {
@@ -503,12 +583,12 @@ async function runUploadSession<T>(args: {
     inputs: ResolvedInput[];
     transport: UploadSessionTransport;
     signal?: AbortSignal;
-    reportProgress: (progress: UploadProgress<T>) => void;
-}): Promise<UploadOutcome<T>[]> {
+    tracker: ReturnType<typeof trackUploads<T>>;
+}): Promise<void> {
     const { apiRequest, fetchStorage, shouldRetryControlRequest } =
         args.transport;
     const inputs = args.inputs;
-    const reportProgress = args.reportProgress;
+    const reportProgress = args.tracker.report;
     const reportResponse = (response: UploadSessionResponse) => {
         for (const file of response.files) {
             reportProgress({
@@ -521,28 +601,45 @@ async function runUploadSession<T>(args: {
                           ? "uploaded"
                           : file.status,
                 result: file.status === "completed" ? (file.result as T) : null,
-                errorCode: file.error_code,
+                errorCode: file.status === "completed" ? null : file.error_code,
             });
         }
     };
-    const created = await apiRequest<UploadSessionResponse>(
-        "/upload-sessions",
-        {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                purpose: args.purpose,
-                destination: args.destination,
-                files: inputs.map((input) => ({
-                    client_id: input.clientId,
-                    filename: input.file.name,
-                    size_bytes: input.file.size,
-                    folder_id: input.folderId,
-                })),
-            }),
-            signal: args.signal,
-        },
-    );
+    let created: UploadSessionResponse;
+    try {
+        created = await apiRequest<UploadSessionResponse>(
+            "/upload-sessions",
+            {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    purpose: args.purpose,
+                    destination: args.destination,
+                    files: inputs.map((input) => ({
+                        client_id: input.clientId,
+                        filename: input.file.name,
+                        size_bytes: input.file.size,
+                        folder_id: input.folderId,
+                    })),
+                }),
+                signal: args.signal,
+            },
+        );
+    } catch (error) {
+        // A refused manifest issued no URLs. Only a definite per-file limit
+        // can split this batch. Never replay a timeout, a storage quota
+        // refusal or an already-created session.
+        const errorCode = refusedFileSize(error);
+        if (!errorCode || args.signal?.aborted) throw error;
+        const smaller = inputs.filter(({ file }) => file.size <= MAX_UPLOAD_FILE_BYTES);
+        if (smaller.length === inputs.length) throw error;
+        for (const { file, clientId } of inputs) {
+            if (file.size <= MAX_UPLOAD_FILE_BYTES) continue;
+            reportProgress({ clientId, filename: file.name, status: "error", result: null, errorCode });
+        }
+        if (smaller.length) await runUploadSession({ ...args, inputs: smaller });
+        return;
+    }
     const sessionId = created.session.id;
     reportResponse(created);
     let descriptors = new Map(
@@ -603,6 +700,7 @@ async function runUploadSession<T>(args: {
             inputs,
             DIRECT_UPLOAD_CONCURRENCY,
             async (input) => {
+                if (args.signal?.aborted) throw abortReason(args.signal);
                 reportProgress({
                     clientId: input.clientId,
                     filename: input.file.name,
@@ -712,48 +810,15 @@ async function runUploadSession<T>(args: {
             ),
         );
 
-        const isTerminalFile = (file: UploadSessionFileResponse) =>
-            file.status === "completed" || file.status === "error";
-        const toOutcome = (
-            file: UploadSessionFileResponse,
-            session: UploadSessionResponse["session"],
-        ): UploadOutcome<T> => ({
-            clientId: file.client_id,
-            filename: file.filename,
-            status: file.status === "completed" ? "completed" : "error",
-            result: file.status === "completed" ? (file.result as T) : null,
-            errorCode:
-                file.status === "completed"
-                    ? null
-                    : (file.error_code ??
-                      (unconfirmed.has(file.client_id) && !isTerminalFile(file)
-                          ? "upload_confirmation_failed"
-                          : (session.error_code ?? "processing_failed"))),
-        });
-
         let current = created;
         const processingDeadline = Date.now() + UPLOAD_PROCESSING_TIMEOUT_MS;
         let pollCount = 0;
         let pollImmediately = true;
-        while (
-            !["completed", "error", "expired", "cancelled"].includes(
-                current.session.status,
-            )
-        ) {
+        while (!["completed", "error", "expired", "cancelled"].includes(current.session.status)) {
+            if (inputs.every(args.tracker.completed)) return;
             if (Date.now() >= processingDeadline) {
-                // Files the server already finished stay finished. Only the
-                // ones still in flight are reported as timed out.
-                return current.files.map<UploadOutcome<T>>((file) =>
-                    file.status === "completed" || file.status === "error"
-                        ? toOutcome(file, current.session)
-                        : {
-                              clientId: file.client_id,
-                              filename: file.filename,
-                              status: "error",
-                              result: null,
-                              errorCode: "processing_timeout",
-                          },
-                );
+                for (const file of current.files) args.tracker.finish(file, "processing_timeout");
+                return;
             }
             if (!pollImmediately) {
                 await delay(
@@ -777,9 +842,13 @@ async function runUploadSession<T>(args: {
             reportResponse(current);
         }
 
-        return current.files.map<UploadOutcome<T>>((file) =>
-            toOutcome(file, current.session),
-        );
+        for (const file of current.files) {
+            args.tracker.finish(
+                file,
+                current.session.error_code ?? "processing_failed",
+                unconfirmed.has(file.client_id),
+            );
+        }
     } catch (error) {
         // An explicit caller abort means the batch is intentionally abandoned.
         // For control-plane/network failures, preserve the session: some files may

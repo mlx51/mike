@@ -481,6 +481,11 @@ export function isProviderAvailable(
   return !!keys[provider]?.configured && keys[provider]?.enabled !== false;
 }
 
+/** Whether any key provider that serves chat models can run work. */
+export function hasConfiguredModelProvider(keys: ProviderKeyStates): boolean {
+  return MODEL_KEY_PROVIDERS.some((provider) => isProviderAvailable(provider, keys));
+}
+
 export function isModelAvailable(
   modelId: string,
   keys: ProviderKeyStates,

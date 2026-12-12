@@ -6,12 +6,15 @@ import { createSerialBatcher } from "../lib/serialBatcher";
 import { reportWordFailure } from "../lib/errorReporting";
 import { toWordText } from "../lib/wordText";
 import {
+  listMarker,
+  quotedListMarker,
   renderDocumentMarkdown,
   stripStructuralMarkers,
+  stripMatchingMarker,
   type DocumentBlock,
 } from "../lib/documentMarkdown";
 import type { RedlineEdit } from "../lib/redline";
-import { isParagraphStyleFormat } from "../lib/redline";
+import { isParagraphStyleFormat, MAX_WORD_PARAGRAPH_CHARS, WORD_EDIT_SEARCH_CHARS } from "../lib/redline";
 import { createSecureUuid } from "../lib/secureUuid";
 import {
   bookmarkNameForEdit,
@@ -160,18 +163,16 @@ interface TrackedEditReleaseResult {
   error?: string;
 }
 
-// Word's search API matches within a paragraph only and rejects long search
-// strings (~255-char limit), so longer or multi-paragraph originals cannot be
-// located and must be skipped rather than half-applied.
+// Word only searches within a paragraph and rejects strings over 255
+// characters. A long deletion uses a short lookup and full-text verification.
 const MAX_SEARCH_CHARS = 255;
 
-function isSearchableOriginal(original: string): boolean {
-  return (
-    !!original &&
-    !original.includes("\n") &&
-    !original.includes("\r") &&
-    !original.includes("^") &&
-    original.length <= MAX_SEARCH_CHARS
+function isSearchableEdit(edit: RedlineEdit): boolean {
+  const { original } = edit;
+  if (!original.trim() || /[\n\r\v^]/.test(original)) return false;
+  return original.length <= WORD_EDIT_SEARCH_CHARS || (
+    original.length <= MAX_WORD_PARAGRAPH_CHARS &&
+    !isFormatEdit(edit) && edit.replacement === "" && edit.occurrence !== "all"
   );
 }
 
@@ -1882,14 +1883,25 @@ async function restoreTrackedEditsNow(
           // Manage only the unambiguous subset that reconstructs this edit:
           // the bookmark range can report sibling revisions from the same
           // paragraph, or (on Word for the web) only one half of the pair.
+          // Only replay normalization that apply actually performed. Require
+          // the bookmark itself to contain the matching revisions: searching
+          // the whole body by the shorter quote could bind another clause.
+          const stripped = anchors[entry.candidate.stableEditId]?.strippedListMarker
+            ? stripEditMarker(entry.candidate.edit)
+            : null;
           const subset = pickEditRevisionSubset(
             entry.collection.items,
-            entry.candidate.edit,
+            stripped ?? entry.candidate.edit,
           );
           if (!subset) {
+            if (stripped) {
+              byCandidate.set(entry.candidate, { status: "view-only" });
+              continue;
+            }
             bodyFallback.push(entry);
             continue;
           }
+          if (stripped) entry.candidate.edit = stripped;
           entry.collection.track();
           for (const change of subset) change.track();
           entry.range.track();
@@ -2123,7 +2135,7 @@ export function revealPersistedTrackedEdit(
   });
 }
 
-export type DocumentTextRevealStatus = "selected" | "not-found" | "error";
+export type DocumentTextRevealStatus = "selected" | "not-found" | "ambiguous" | "error";
 
 export type TrackedEditValidationStatus =
   "ready" | "not-found" | "skipped" | "error";
@@ -2170,6 +2182,8 @@ const unsearchableValidation = (): TrackedEditValidationResult => ({
   reason: "unsearchable",
 });
 
+// Word for the web only reliably supports the whole-word option for
+// ASCII-word-bounded originals (office-js#985, #3360, #5223).
 function validationSearchOptions(edit: RedlineEdit) {
   const replaceAll = edit.occurrence === "all";
   const wholeWordSafe =
@@ -2180,6 +2194,97 @@ function validationSearchOptions(edit: RedlineEdit) {
     matchCase: true,
     ...(wholeWordSafe ? { matchWholeWord: true } : {}),
   };
+}
+
+/**
+ * Searching for the words alone can find a different numbered clause. Check
+ * every candidate against Word's live label before using a marker-free hit.
+ */
+async function filterListMatches(
+  context: Word.RequestContext,
+  items: Word.Range[],
+  marker: string | null,
+  text: string,
+) {
+  if (!marker || !items.length) return items;
+  const checks = items.map(range => {
+    const paragraph = range.paragraphs.getFirst();
+    const item = paragraph.listItemOrNullObject;
+    paragraph.load("text");
+    item.load("isNullObject,listString");
+    return { range, paragraph, item };
+  });
+  await context.sync();
+  return checks.flatMap(({ range, paragraph, item }) =>
+    !item.isNullObject && listMarker(item.listString) === marker && paragraph.text.startsWith(text)
+      ? [range]
+      : [],
+  );
+}
+
+function stripEditMarker(edit: RedlineEdit): RedlineEdit | null {
+  const original = stripStructuralMarkers(edit.original);
+  if (!original) return null;
+  return {
+    ...edit,
+    original,
+    replacement: stripMatchingMarker(edit.original, edit.replacement),
+  };
+}
+
+/** Search and apply the same fallback for validation, reveal, accept and apply. */
+async function locateEdit(context: Word.RequestContext, edit: RedlineEdit) {
+  const search = async (candidate: RedlineEdit, marker: string | null = null) => {
+    const prefix = candidate.original.slice(0, WORD_EDIT_SEARCH_CHARS).replace(/[\uD800-\uDBFF]$/, "");
+    const matches = context.document.body.search(prefix, validationSearchOptions(candidate));
+    matches.load("items");
+    await context.sync();
+    const items = await filterListMatches(context, matches.items, marker, candidate.original);
+    if (items.length !== 1 || (prefix === candidate.original && edit.original.length <= WORD_EDIT_SEARCH_CHARS)) {
+      return items;
+    }
+
+    // A short hit never authorizes a partial delete. Validate the complete
+    // clause including whitespace, and check revisions across its full range.
+    const paragraph = items[0]!.paragraphs.getFirst();
+    paragraph.load("text,tableNestingLevel");
+    await context.sync();
+    if (paragraph.tableNestingLevel !== 0 ||
+        !deletedTextMatchesOriginal(paragraph.text, candidate.original)) return [];
+    return [paragraph.getRange("Whole")];
+  };
+  const items = await search(edit);
+  if (items.length) return { edit, items };
+  const stripped = stripEditMarker(edit);
+  if (!stripped) return { edit, items };
+  return { edit: stripped, items: await search(stripped, quotedListMarker(edit.original)) };
+}
+
+// Word for the web can return every revision in the containing paragraph.
+// Queue all comparisons together so a replace-all still costs one sync.
+async function pendingRevisions(
+  context: Word.RequestContext,
+  matches: readonly Word.Range[],
+) {
+  const collections = matches.map((match) => {
+    const changes = match.getTrackedChanges();
+    changes.load("items");
+    return changes;
+  });
+  await context.sync();
+  if (!collections.some((changes) => changes.items.length)) return collections.map(c => c.items);
+  const probes = collections.map((changes, index) =>
+    changes.items.map(change => ({
+      change,
+      relation: change.getRange("Whole").compareLocationWith(matches[index]!),
+    })),
+  );
+  await context.sync();
+  return probes.map(group => group.flatMap(({ change, relation }) =>
+    relationMatchesAnchor(relation.value, false) || /^overlaps(before|after)$/i.test(relation.value)
+      ? [change]
+      : [],
+  ));
 }
 
 /** Classify an edit's located matches and their pending-revision counts. */
@@ -2218,10 +2323,14 @@ function classifyMatchCount(
 async function validateTrackedEditsNow(
   edits: readonly RedlineEdit[],
 ): Promise<TrackedEditValidationResult[]> {
-  const results: (TrackedEditValidationResult | undefined)[] = edits.map(
-    (edit) => (isSearchableOriginal(edit.original) ? undefined : unsearchableValidation()),
-  );
-  const searchable = edits.flatMap((_edit, index) => (results[index] ? [] : [index]));
+  const results: (TrackedEditValidationResult | undefined)[] = [];
+  const searchable: number[] = [];
+  for (const [index, edit] of edits.entries()) {
+    if (!isSearchableEdit(edit)) results[index] = unsearchableValidation();
+    else if (edit.original.length > WORD_EDIT_SEARCH_CHARS) {
+      results[index] = await validateTrackedEditNow(edit);
+    } else searchable.push(index);
+  }
   if (searchable.length === 1) {
     results[searchable[0]!] = await validateTrackedEditNow(edits[searchable[0]!]!);
   } else if (searchable.length > 1) {
@@ -2233,15 +2342,18 @@ async function validateTrackedEditsNow(
           const options = validationSearchOptions(edit);
           const matches = body.search(edit.original, options);
           matches.load("items");
-          return { index, edit, options, matches };
+          return { index, edit, matches };
         });
         await context.sync();
 
         const retries = plans.flatMap((plan) => {
           if (plan.matches.items.length > 0) return [];
+          // Numbered retries require live label checks. A miss is confirmed
+          // through locateEdit below, where those checks and apply agree.
+          if (quotedListMarker(plan.edit.original)) return [];
           const stripped = stripStructuralMarkers(plan.edit.original);
           if (!stripped) return [];
-          const retry = body.search(stripped, plan.options);
+          const retry = body.search(stripped, validationSearchOptions({ ...plan.edit, original: stripped }));
           retry.load("items");
           return [{ plan, retry }];
         });
@@ -2252,29 +2364,25 @@ async function validateTrackedEditsNow(
           }
         }
 
-        const checks: { index: number; edit: RedlineEdit; collections: Word.TrackedChangeCollection[] }[] = [];
+        const ranges: Word.Range[] = [];
+        const checks: { plan: typeof plans[number]; start: number }[] = [];
         for (const plan of plans) {
           const early = classifyMatchCount(plan.edit, plan.matches.items.length);
           if (early) {
             results[plan.index] = early;
             continue;
           }
-          checks.push({
-            index: plan.index,
-            edit: plan.edit,
-            collections: plan.matches.items.map((match) => {
-              const collection = match.getTrackedChanges();
-              collection.load("items");
-              return collection;
-            }),
-          });
+          checks.push({ plan, start: ranges.length });
+          ranges.push(...plan.matches.items);
         }
-        if (checks.length > 0) await context.sync();
-        for (const check of checks) {
-          results[check.index] = classifyValidation(
-            check.edit,
-            check.collections.map((collection) => collection.items.length),
-          );
+        if (ranges.length) {
+          const revisions = await pendingRevisions(context, ranges);
+          for (const { plan, start } of checks) {
+            results[plan.index] = classifyValidation(
+              plan.edit,
+              plan.matches.items.map((_, i) => revisions[start + i]!.length),
+            );
+          }
         }
       });
       // A non-ready verdict hides Apply and is persisted, so confirm each
@@ -2301,39 +2409,15 @@ async function validateTrackedEditsNow(
 async function validateTrackedEditNow(
   edit: RedlineEdit,
 ): Promise<TrackedEditValidationResult> {
-  const original = edit.original;
-  if (!isSearchableOriginal(original)) return unsearchableValidation();
+  if (!isSearchableEdit(edit)) return unsearchableValidation();
 
   try {
     return await Word.run(async (context) => {
-      const searchOptions = validationSearchOptions(edit);
-      let matches = context.document.body.search(original, searchOptions);
-      matches.load("items");
-      await context.sync();
-
-      if (matches.items.length === 0) {
-        const stripped = stripStructuralMarkers(original);
-        if (stripped) {
-          const retry = context.document.body.search(stripped, searchOptions);
-          retry.load("items");
-          await context.sync();
-          if (retry.items.length > 0) matches = retry;
-        }
-      }
-
-      const early = classifyMatchCount(edit, matches.items.length);
+      const { items } = await locateEdit(context, edit);
+      const early = classifyMatchCount(edit, items.length);
       if (early) return early;
-
-      const existingCollections = matches.items.map((match) => {
-        const collection = match.getTrackedChanges();
-        collection.load("items");
-        return collection;
-      });
-      await context.sync();
-      return classifyValidation(
-        edit,
-        existingCollections.map((collection) => collection.items.length),
-      );
+      const revisions = await pendingRevisions(context, items);
+      return classifyValidation(edit, revisions.map(group => group.length));
     });
   } catch (error) {
     reportWordFailure(error, { stage: "locate", operation: "word.edit_apply" });
@@ -2362,32 +2446,12 @@ export function revealProposedEdit(
   edit: RedlineEdit,
 ): Promise<ProposedEditRevealResult> {
   return serializeWordMutation(async () => {
-    const original = edit.original;
-    if (!isSearchableOriginal(original)) return { status: "not-found" };
+    if (!isSearchableEdit(edit)) return { status: "not-found" };
 
     try {
       return await Word.run(async (context) => {
         const replaceAll = edit.occurrence === "all";
-        const wholeWordSafe =
-          replaceAll &&
-          /^[A-Za-z0-9_]/.test(original) &&
-          /[A-Za-z0-9_]$/.test(original);
-        const searchOptions = {
-          matchCase: true,
-          ...(wholeWordSafe ? { matchWholeWord: true } : {}),
-        };
-        let matches = context.document.body.search(original, searchOptions);
-        matches.load("items");
-        await context.sync();
-        if (matches.items.length === 0) {
-          const stripped = stripStructuralMarkers(original);
-          if (stripped) {
-            const retry = context.document.body.search(stripped, searchOptions);
-            retry.load("items");
-            await context.sync();
-            if (retry.items.length > 0) matches = retry;
-          }
-        }
+        const matches = await locateEdit(context, edit);
         if (matches.items.length === 0) return { status: "not-found" } as const;
         if (matches.items.length > 1 && !replaceAll) {
           return { status: "ambiguous" } as const;
@@ -2413,7 +2477,7 @@ export function revealProposedEdit(
 
 /**
  * Scroll Word to a cited passage: search the body for the exact quote and
- * select the first occurrence (selection is Word's scroll-and-highlight).
+ * select only a unique occurrence (selection is Word's scroll-and-highlight).
  * Falls back to a case-insensitive search before giving up, since citations
  * are model-copied text and the document may have changed since.
  */
@@ -2454,6 +2518,7 @@ export function selectDocumentText(
             break;
           }
         }
+        if (matches && matches.items.length > 1) return "ambiguous" as const;
         const first = matches?.items[0];
         if (!first) return "not-found" as const;
         first.select();
@@ -2750,35 +2815,11 @@ export function useWordDoc() {
     ): Promise<{ accepted: number } | { error: string }> =>
       serializeWordMutation(() =>
         Word.run(async (context) => {
-          const original = edit.original;
-          if (
-            !original ||
-            original.includes("\n") ||
-            original.includes("\r") ||
-            original.includes("^") ||
-            original.length > MAX_SEARCH_CHARS
-          ) {
+          if (!isSearchableEdit(edit)) {
             return { error: "This passage cannot be searched in Word." };
           }
           const replaceAll = edit.occurrence === "all";
-          // Same candidate order as the apply path: verbatim first, then
-          // with the markdown context renderer's structural markers stripped.
-          let matches = context.document.body.search(original, {
-            matchCase: true,
-          });
-          matches.load("items");
-          await context.sync();
-          if (matches.items.length === 0) {
-            const stripped = stripStructuralMarkers(original);
-            if (stripped) {
-              const retry = context.document.body.search(stripped, {
-                matchCase: true,
-              });
-              retry.load("items");
-              await context.sync();
-              if (retry.items.length > 0) matches = retry;
-            }
-          }
+          const matches = await locateEdit(context, edit);
           if (matches.items.length === 0) {
             return { error: "The passage is no longer in the document." };
           }
@@ -2787,15 +2828,10 @@ export function useWordDoc() {
               error: `Found ${matches.items.length} exact matches; nothing was accepted.`,
             };
           }
-          const collections = matches.items.map((match) => {
-            const collection = match.getTrackedChanges();
-            collection.load("items");
-            return collection;
-          });
-          await context.sync();
+          const revisions = await pendingRevisions(context, matches.items);
           let accepted = 0;
-          for (const collection of collections) {
-            for (const change of collection.items) {
+          for (const group of revisions) {
+            for (const change of group) {
               change.accept();
               accepted += 1;
             }
@@ -2834,6 +2870,7 @@ export function useWordDoc() {
           const stagedAnchors: {
             stableEditId: string;
             bookmarkName: string;
+            strippedListMarker: boolean;
             result: TrackedEditApplyResult;
           }[] = [];
           // Idempotency: a rejoined turn replays every edit frame of its
@@ -2886,7 +2923,7 @@ export function useWordDoc() {
                 continue;
               }
 
-              if (!isSearchableOriginal(original)) {
+              if (!isSearchableEdit(edit)) {
                 result.status = "skipped";
                 result.reason = "unsearchable";
                 report.edits.push(result);
@@ -2894,47 +2931,12 @@ export function useWordDoc() {
               }
 
               try {
-                // Replace-all guards against substring over-reach ("Bank"
-                // inside "Banking") with matchWholeWord where it can be
-                // trusted — the option is unreliable on Word for the web for
-                // accented text and @/#-prefixed terms (office-js#985,
-                // #3360, #5223), so only ASCII-word-bounded originals opt in.
                 const replaceAll = edit.occurrence === "all";
-                const wholeWordSafe =
-                  replaceAll &&
-                  /^[A-Za-z0-9_]/.test(original) &&
-                  /[A-Za-z0-9_]$/.test(original);
-                const searchOptions = {
-                  matchCase: true,
-                  ...(wholeWordSafe ? { matchWholeWord: true } : {}),
-                };
-                let matches = doc.body.search(original, searchOptions);
-                matches.load("items");
-                await context.sync();
-
-                // The document reaches the model as structure-annotated
-                // markdown, and despite the prompt's instruction a model
-                // quoting a heading/list/table line sometimes copies the
-                // renderer's markers — characters that exist nowhere in the
-                // document. When the verbatim search misses, retry once with
-                // those markers stripped, and adopt the stripped text as the
-                // edit's original so every later phase (revision scanning,
-                // anchors, persistence) agrees with what was located.
-                if (matches.items.length === 0) {
-                  const stripped = stripStructuralMarkers(original);
-                  if (stripped) {
-                    const retry = doc.body.search(stripped, searchOptions);
-                    retry.load("items");
-                    await context.sync();
-                    if (retry.items.length > 0) {
-                      matches = retry;
-                      original = stripped;
-                      edit = { ...edit, original: stripped };
-                      result.original = stripped;
-                    }
-                  }
-                }
-
+                const matches = await locateEdit(context, edit);
+                edit = { ...edit, ...matches.edit };
+                original = edit.original;
+                result.original = original;
+                result.replacement = edit.replacement;
                 result.matches = matches.items.length;
 
                 if (matches.items.length === 0) {
@@ -2961,11 +2963,6 @@ export function useWordDoc() {
                 // wholesale; a replace-all only drops the occupied
                 // occurrences — its own earlier passes come back through this
                 // filter, which is what retires them.
-                const existingCollections = matches.items.map((match) => {
-                  const collection = match.getTrackedChanges();
-                  collection.load("items");
-                  return collection;
-                });
                 // The target's paragraph is loaded for every edit: the
                 // whole-paragraph deletion escalation below needs its text
                 // and table nesting, and every applied card carries a
@@ -2988,11 +2985,9 @@ export function useWordDoc() {
                 if (!replaceAll && matches.items[0]) {
                   loadTargetParagraph(matches.items[0]);
                 }
-                await context.sync();
-
+                const revisions = await pendingRevisions(context, matches.items);
                 const revisionFreeItems = matches.items.filter(
-                  (_match, matchIndex) =>
-                    existingCollections[matchIndex]?.items.length === 0,
+                  (_match, index) => revisions[index]?.length === 0,
                 );
                 if (
                   replaceAll
@@ -3056,8 +3051,9 @@ export function useWordDoc() {
                 // remove text the model did not quote. Table cells stay
                 // text-only: removing a cell's lone paragraph is a structural
                 // table change.
-                let deleteWholeParagraph = false;
-                if (pureDeletion && targetParagraph) {
+                const verifiedParagraph = original.length > WORD_EDIT_SEARCH_CHARS;
+                let deleteWholeParagraph = verifiedParagraph;
+                if (!verifiedParagraph && pureDeletion && targetParagraph) {
                   const paragraphText = normalizeBreaks(
                     targetParagraph.text ?? "",
                   )
@@ -3124,7 +3120,10 @@ export function useWordDoc() {
                       );
                       if (inserted) insertedRanges.push(inserted);
                     }
-                    if (deleteWholeParagraph && targetParagraph) {
+                    if (verifiedParagraph) {
+                      // locateEdit already returned the full paragraph range.
+                      match.delete();
+                    } else if (deleteWholeParagraph && targetParagraph) {
                       // RangeLocation.whole includes the paragraph mark —
                       // the character whose removal makes Word renumber.
                       // Hosts refuse some paragraph-mark deletions (e.g. the
@@ -3359,6 +3358,7 @@ export function useWordDoc() {
                   stagedAnchors.push({
                     stableEditId: persistentEditId!,
                     bookmarkName: name,
+                    strippedListMarker: original !== suppliedEdit.original && !!quotedListMarker(suppliedEdit.original),
                     result,
                   });
                 };

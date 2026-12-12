@@ -115,7 +115,7 @@ function UseSkillModalForWorkspace({ skill, onClose, skipSelect = false }: Props
     const modelRouterSelections = useModelRouterSelections();
     const configuredModels = useConfiguredModels();
     const configuredModelIds = useMemo(
-        () => configuredModels.map((model) => model.id),
+        () => configuredModels?.map((model) => model.id),
         [configuredModels],
     );
 

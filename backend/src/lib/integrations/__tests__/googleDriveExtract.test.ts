@@ -41,6 +41,7 @@ describe("isolated Google Drive document parsing", () => {
             await extractGoogleDriveBinary(
                 filename,
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                60_000,
             ),
         ).toContain("USD 43,210");
     });
@@ -69,6 +70,7 @@ describe("isolated Google Drive document parsing", () => {
             await extractGoogleDriveBinary(
                 await fixture(Buffer.from(pdf)),
                 "application/pdf",
+                60_000,
             ),
         ).toContain("payment 17 days");
     });
@@ -86,6 +88,7 @@ describe("isolated Google Drive document parsing", () => {
             extractGoogleDriveBinary(
                 filename,
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                60_000,
             ),
         ).rejects.toThrow(/processing limits/);
     });
@@ -94,9 +97,22 @@ describe("isolated Google Drive document parsing", () => {
             extractGoogleDriveBinary(
                 await fixture(Buffer.from("bad zip secret-sentinel")),
                 "docx",
+                60_000,
             ),
         ).rejects.toThrow(
             "This Drive file could not be read within the processing limits. Open it in Google Drive.",
         );
     });
+});
+
+it("respects a larger text budget in the extraction child", async () => {
+    const doc = new Document({
+        sections: [{ children: [new Paragraph("x".repeat(100_000))] }],
+    });
+    const text = await extractGoogleDriveBinary(
+        await fixture(await Packer.toBuffer(doc)),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        120_000,
+    );
+    expect(text.trim().length).toBe(100_000);
 });

@@ -736,7 +736,7 @@ function WorkspaceConnectors({
   const closeAddModal = () => {
     // "working" is a brief synchronous create with nothing to cancel, so we
     // still block closing there. "auth" used to be blocked too, which trapped
-    // the user for the full five-minute timeout whenever the popup closed
+    // the user for the full authorization timeout whenever the popup closed
     // without a detectable result (COOP severs `popup.closed`, so we cannot
     // know). Closing during "auth" now aborts the pending OAuth wait via the
     // ref, giving the user a reliable escape hatch.
@@ -822,13 +822,13 @@ function WorkspaceConnectors({
         const timeout = window.setTimeout(
           () =>
             finish(() => reject(new Error("OAuth authorization timed out."))),
-          5 * 60 * 1000,
+          started.stateTtlMs ?? 10 * 60_000, // Older backends omit the TTL.
         );
         // Self-rescheduling poll rather than a fixed setInterval. Two reasons:
         // (1) we back the cadence off from 1.5s to 5s after the first minute
         // — the happy path resolves in seconds, so a user slowly reading a
         // consent screen shouldn't generate ~200 authenticated GETs over the
-        // five-minute window; (2) chaining the next poll only after the
+        // authorization window; (2) chaining the next poll only after the
         // previous read settles guarantees we never stack requests on a slow
         // connection.
         const pollStarted = Date.now();
@@ -1170,7 +1170,7 @@ function WorkspaceConnectors({
             // COOP-strict providers make the consent popup's fate
             // unobservable, so without an explicit escape hatch a
             // closed popup would leave the Refresh button stuck
-            // busy for the full five-minute timeout. Surface the
+            // busy for the full authorization timeout. Surface the
             // Cancel affordance while the wait runs, and treat a
             // user-initiated cancel as a quiet reset rather than
             // an error.

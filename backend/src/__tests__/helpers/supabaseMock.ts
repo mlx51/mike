@@ -136,7 +136,15 @@ export function mockSupabase(): SupabaseStub {
         rpc: vi.fn((name: string, args?: unknown) => {
             supabaseState.operations.push(`rpc:${name}`);
             supabaseState.rpcCalls.push({ fn: name, args });
-            return Promise.resolve(supabaseState.rpc);
+            const result = supabaseState.rpc;
+            return Object.assign(Promise.resolve(result), {
+                order() { return this; },
+                range(from: number, to: number) {
+                    return Promise.resolve(Array.isArray(result.data)
+                        ? { ...result, data: result.data.slice(from, to + 1) }
+                        : result);
+                },
+            });
         }),
         auth: {
             getUser: () =>

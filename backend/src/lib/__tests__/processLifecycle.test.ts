@@ -426,6 +426,21 @@ describe("failBoot in a restart loop (MIKE-BACKEND-5M)", () => {
 });
 
 describe("listenOrFail (MIKE-BACKEND-7 root cause)", () => {
+  it("keeps a developer's occupied port local while still failing boot", async () => {
+    const effects = fakeEffects();
+    const error = Object.assign(new Error("occupied"), { code: "EADDRINUSE" });
+    const argv = process.argv;
+    process.argv = ["node", "src/index.ts"];
+    try {
+      await failBoot(error, "listen", effects);
+      expect(effects.report).not.toHaveBeenCalled();
+      expect(effects.logError).toHaveBeenCalled();
+      expect(effects.exit).toHaveBeenCalledWith(1);
+    } finally {
+      process.argv = argv;
+    }
+  });
+
   it("fails the boot instead of reporting 'running' when the port is taken", async () => {
     const holder = http.createServer();
     await new Promise<void>((resolve) => holder.listen(0, resolve));

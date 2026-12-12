@@ -1,3 +1,7 @@
+import { inspectApiRequestInit } from "@/__tests__/inspectApiRequestInit";
+
+inspectApiRequestInit();
+
 /**
  * Retry contract for useAssistantChat.
  *
@@ -41,8 +45,6 @@ vi.mock("@/app/lib/errorReporting", () => {
         trackPendingRequest: () => () => {},
         reportNetworkFailure: (error: unknown) => mark(error),
         reportApiFailure: vi.fn(),
-        // These tests end their streams without [DONE]; what that reports is
-        // covered in assistantTurnStream.test.ts.
         reportGatewayLimit: vi.fn(),
         isReported: (error: unknown) => {
             let current = error;
@@ -69,7 +71,7 @@ import { clearToasts, useToasts, type ToastRecord } from "@mike/ui";
 
 const fetchMock = vi.fn();
 
-/** A streaming SSE Response emitting exactly the given chunks, then EOF. */
+/** A completed response, including the server’s terminal marker. */
 const sseResponse = (chunks: string[]) => {
     const encoder = new TextEncoder();
     const stream = new ReadableStream<Uint8Array>({
@@ -77,6 +79,7 @@ const sseResponse = (chunks: string[]) => {
             for (const chunk of chunks) {
                 controller.enqueue(encoder.encode(chunk));
             }
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
             controller.close();
         },
     });
@@ -276,7 +279,7 @@ describe("useAssistantChat retry", () => {
         await act(async () => {
             liveStream.enqueue(
                 new TextEncoder().encode(
-                    'data: {"type":"content_delta","text":"Still here."}\n\n',
+                    'data: {"type":"content_delta","text":"Still here."}\n\ndata: [DONE]\n\n',
                 ),
             );
             liveStream.close();

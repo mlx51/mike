@@ -88,6 +88,8 @@ export interface WordUserMessage extends RuntimeMessageBase {
 }
 
 export interface WordAssistantMessage extends RuntimeMessageBase {
+  interrupted?: boolean;
+  canRetry?: boolean;
   role: "assistant";
   /** Canonical assistant content and activity, in arrival order. */
   events: WordAssistantEvent[];

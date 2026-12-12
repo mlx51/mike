@@ -342,7 +342,7 @@ describe("buildDocContext documents picked in answer to ask_inputs", () => {
   });
 
   // An earlier turn's answer, as appendAskInputsResponseToAssistantMessage stores it.
-  const history = (documentIds: string[]) => async () => ({
+  const history = (documentIds: string[], author = "u1") => async () => ({
     data: [{
       content: [
         { type: "ask_inputs", event_id: "ask-1", items: [{ id: "document", kind: "documents" }] },
@@ -352,6 +352,7 @@ describe("buildDocContext documents picked in answer to ask_inputs", () => {
           ask_event_id: "ask-1",
           responses: [{ id: "document", kind: "documents", filenames: ["NDA.docx"] }],
           document_ids: documentIds,
+          author_user_id: author,
         },
       ],
     }],
@@ -372,6 +373,14 @@ describe("buildDocContext documents picked in answer to ask_inputs", () => {
     );
 
     expect(Object.values(docIndex).map((entry) => entry.document_id)).toEqual(["d-picked"]);
+  });
+
+  it("does not open a prior collaborator's answer with this caller's permissions", async () => {
+    const db = makeDb([{ id: "mine", user_id: "u1", project_id: null, status: "ready" }]);
+    const result = await buildDocContext(
+      message([]), "u1", db, "chat-1", "chat_messages", null, history(["mine"], "u2") as never,
+    );
+    expect(result.docIndex).toEqual({});
   });
 
   it("still checks access to each of them", async () => {

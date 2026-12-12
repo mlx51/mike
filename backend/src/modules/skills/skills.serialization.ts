@@ -1,4 +1,6 @@
 // skills serialization — implementation behind the module facade.
+import { createHash } from "node:crypto";
+import type { SkillPromptRevision } from "@mike/contracts";
 import { type LegacyCatalogSkill } from "../../lib/skillCatalog";
 import { skillNameFromSkillMd } from "./skills.name";
 import { type ProjectRole } from "../../lib/permissions";
@@ -9,6 +11,7 @@ export function withSkillAccess<T extends object>(
   access: {
     role: ProjectRole;
     allowEdit: boolean;
+    allowPublish: boolean;
     isOwner: boolean;
     sharedByName?: string | null;
   },
@@ -17,6 +20,7 @@ export function withSkillAccess<T extends object>(
     ...skill,
     access_role: access.role,
     allow_edit: access.allowEdit,
+    allow_publish: access.allowPublish,
     is_owner: access.isOwner,
     shared_by_name: access.sharedByName ?? null,
   };
@@ -36,6 +40,7 @@ export function withSystemSkillAccess(skill: LegacyCatalogSkill) {
   return withSkillAccess(skill, {
     role: "viewer",
     allowEdit: false,
+    allowPublish: false,
     isOwner: false,
   });
 }
@@ -63,6 +68,17 @@ export function metadataFromSkillRecord(
   };
 }
 
+// Both overview RPCs project prompt_md but have a fixed result type without
+// prompt_revision_id. Derive the public token from the very same snapshot the
+// editor sees, including for legacy rows. A UUID guards the actual SQL write.
+export function skillPromptRevision(
+  skill: SkillRecord,
+): Required<SkillPromptRevision>["prompt_revision"] {
+  return createHash("sha256")
+    .update(JSON.stringify([skill.id, skill.prompt_md ?? null]))
+    .digest("hex");
+}
+
 // Exported for the skill-addons import route, whose 201 body must match
 // GET /skills/:id. Hand-rebuilding that shape there had already drifted on
 // metadata.name, contributors, version and is_default.
@@ -75,6 +91,7 @@ export function withDatabaseSkill(skill: SkillRecord) {
     version: _version,
     practice: _practice,
     jurisdictions: _jurisdictions,
+    prompt_revision_id: _promptRevisionId,
     prompt_md,
     ...rest
   } = skill;
@@ -82,6 +99,7 @@ export function withDatabaseSkill(skill: SkillRecord) {
     ...rest,
     metadata: metadataFromSkillRecord(skill),
     skill_md: prompt_md ?? null,
+    prompt_revision: skillPromptRevision(skill),
     is_system: false,
   };
 }

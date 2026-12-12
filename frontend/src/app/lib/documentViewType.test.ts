@@ -4,7 +4,13 @@ import { resolveDocumentViewType } from "./documentViewType";
 
 describe("resolveDocumentViewType", () => {
   it.each([
+    ["Q3 spreadsheet review.pdf", "pdf", "pdf"],
+    ["Spreadsheet guidance.docx", "docx", "docx"],
+    ["spreadsheet.docx", null, "docx"],
+    ["presentation.xlsx", "pdf", "pdf"],
+    ["archive/Spreadsheet guidance.docx", null, "docx"],
     ["contract.docx", null, "docx"],
+    ["contract.docx", "application/octet-stream", "docx"],
     ["contract.doc", null, "pdf"],
     ["model.xlsx", null, "spreadsheet"],
     ["model.xlsm", null, "spreadsheet"],

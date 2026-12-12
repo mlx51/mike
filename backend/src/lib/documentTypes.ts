@@ -20,6 +20,31 @@ export function documentSuffix(filename: string): string {
   return filename.includes(".") ? filename.split(".").pop()!.toLowerCase() : "";
 }
 
+/** Older records may only have a filename. */
+export function documentVersionType(filename: string, fileType?: string | null) {
+  const stored = fileType?.trim().toLowerCase() ?? "";
+  return ALLOWED_DOCUMENT_TYPES.has(stored) ? stored : documentSuffix(filename);
+}
+
+/** Keep dotted titles intact and reserve space for the real file extension. */
+export function documentVersionFilename(
+  title: string,
+  source: { filename?: string | null; file_type?: string | null },
+  suffix = "",
+): string {
+  const previous = source.filename?.trim() ?? "";
+  const type = documentVersionType(previous, source.file_type);
+  const ext = !ALLOWED_DOCUMENT_TYPES.has(type) ? ""
+    : previous.toLowerCase().endsWith(`.${type}`) ? previous.slice(-type.length - 1)
+    : `.${type}`;
+  const name = title.trim();
+  const stem = ext && name.toLowerCase().endsWith(ext.toLowerCase())
+    ? name.slice(0, -ext.length) : name;
+  // Upload manifests allow up to 255 UTF-16 units. Avoid half an emoji.
+  const trimmed = stem.slice(0, 255 - suffix.length - ext.length).replace(/[\uD800-\uDBFF]$/, "");
+  return trimmed + suffix + ext;
+}
+
 const WORD_TYPES = new Set(["docx", "doc"]);
 const SPREADSHEET_TYPES = new Set(["xlsx", "xlsm", "xls"]);
 const PRESENTATION_TYPES = new Set(["pptx", "ppt"]);

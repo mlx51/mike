@@ -1,3 +1,4 @@
+import { AppError } from "../../lib/appError";
 // Business logic + data-access for the project-chat module.
 //
 // Service layer behind projectChat.routes.ts. Takes an explicit Supabase client
@@ -14,6 +15,7 @@ import {
     type WebSearchPlan,
 } from "../../lib/webSearch";
 import { resolveRequestTimeZone } from "../../lib/userTime";
+import type { ExternalSource } from "../../lib/sourceDocuments";
 import type { McpToolEvent } from "@mike/contracts";
 import {
     buildProjectDocContext,
@@ -25,6 +27,7 @@ import {
     loadUserMessageSentTimes,
     appendAskInputsResponseToAssistantMessage,
     runApprovedConnectorActions,
+    registerExternalSource,
     generateSpotlightNonce,
     spotlightFilename,
     type AskInputsResponseRequest,
@@ -41,11 +44,7 @@ import {
     resolveContentOrgId,
 } from "../../lib/access";
 import { hasDirectContentGrants } from "../../lib/contentAccess";
-import {
-    DOCUMENT_WORKSPACE_MISMATCH_CODE,
-    CHAT_ATTACHMENT_WORKSPACE_MISMATCH_DETAIL,
-    findNewAttachmentsOutsideWorkspace,
-} from "../../lib/documentWorkspace";
+import { validateChatAttachments } from "../../lib/documentWorkspace";
 import { can, type ProjectRole } from "../../lib/permissions";
 import {
     resolveEffectiveReasoningLevel,
@@ -108,6 +107,11 @@ export async function insertAssistantMessage(
         memory_input_message_id: args.inputMessageId,
     });
 
+    // A chat can be deleted while its answer streams. Keep other foreign
+    // keys (for example the author) on the unexpected save-failure path.
+    if (error?.code === "23503" && error.message?.includes('"chat_messages_chat_id_fkey"')) {
+        return { ok: false, error: new AppError("project_chat.chat_missing", "Chat no longer exists", { cause: error }) };
+    }
     if (error) return { ok: false, error };
     return { ok: true };
 }
@@ -185,7 +189,6 @@ export async function prepareProjectChatStream(
         userId,
         userEmail,
         projectId,
-        messages,
         displayed_doc,
         attached_documents,
     } = args;
@@ -306,19 +309,18 @@ export async function prepareProjectChatStream(
 
     // A project chat draws on its project, and on attachments from the
     // project's own workspace. Checked before anything is written.
+    let messages: ChatMessage[];
+    let lastUser: ChatMessage | undefined;
     try {
-        const outside = await findNewAttachmentsOutsideWorkspace(db, {
-            messages,
+        const attachments = await validateChatAttachments(db, {
+            userId,
+            userEmail,
+            messages: args.messages,
             chatId,
             orgId: projectAccess.project.org_id ?? null,
         });
-        if (outside.length > 0)
-            return {
-                ok: false,
-                status: 400,
-                code: DOCUMENT_WORKSPACE_MISMATCH_CODE,
-                detail: CHAT_ATTACHMENT_WORKSPACE_MISMATCH_DETAIL,
-            };
+        if (!attachments.ok) return attachments;
+        ({ documentMessages: messages, lastUser } = attachments);
     } catch (error) {
         return { ok: false, internal: true, error };
     }
@@ -378,10 +380,10 @@ export async function prepareProjectChatStream(
         chatTitle = newChat.title;
     }
 
-    const lastUser = [...messages].reverse().find((m) => m.role === "user");
     let completedTurnPersisted = true;
     let memoryTurn: MemoryConversationTurn | null = null;
     let approvalEvents: McpToolEvent[] = [];
+    const approvedSources: ExternalSource[] = [];
     if (args.askInputsResponse) {
         const appendResult = await appendAskInputsResponseToAssistantMessage(
             db,
@@ -425,6 +427,7 @@ export async function prepareProjectChatStream(
             chatId,
             messageId: args.askInputsResponse.assistant_message_id,
             askEventId: args.askInputsResponse.ask_event_id,
+            onExternalSource: (source) => approvedSources.push(source),
             userId,
             orgId: projectAccess.project.org_id ?? null,
         });
@@ -468,6 +471,9 @@ export async function prepareProjectChatStream(
             messages,
             userEmail,
         );
+        for (const source of approvedSources) {
+            registerExternalSource(source, docIndex, docStore);
+        }
         const docAvailability = Object.entries(docIndex).map(([doc_id, info]) => ({
             doc_id,
             filename: info.filename,
@@ -574,7 +580,7 @@ export async function prepareProjectChatStream(
             recordForUser,
         );
 
-        const skillStore = await buildSkillStore(userId, userEmail, db, projectAccess.project.org_id ?? null);
+        const skillStore = await buildSkillStore(userId, userEmail, db, projectAccess.project.org_id ?? null, lastUser?.skill?.id);
 
         return {
             ok: true,

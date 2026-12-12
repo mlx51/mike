@@ -207,7 +207,7 @@ test("an original quoting the renderer's list marker still deletes the paragraph
     ]);
 });
 
-test("an over-length item degrades to an honest skip, not a partial delete", async ({
+test("a unique long clause is deleted with its paragraph mark", async ({
   addin,
   page,
 }) => {
@@ -229,9 +229,24 @@ test("an over-length item degrades to an honest skip, not a partial delete", asy
   await page.getByPlaceholder("How can I help?").fill("Remove point 2");
   await page.getByRole("button", { name: "Send" }).click();
 
-  await expect(
-    page.getByText("Incomplete change — not applied."),
-  ).toBeVisible();
+  await applyReviewProposal(page);
+  await expect.poll(async () => (await addin.wordCalls()).trackedChanges).toEqual([
+    expect.objectContaining({ location: "DeleteParagraph" }),
+  ]);
+  await page.getByRole("button", { name: "Accept", exact: true }).click();
+  await expect(page.getByText("Accepted.", { exact: true })).toBeVisible();
+  expect(await nextDocumentContext(addin, page)).not.toContain(longItem);
+});
+
+test("a long deletion never applies from a matching prefix alone", async ({ addin, page }) => {
+  const prefix = "a".repeat(200);
+  const text = prefix + "changed ending";
+  await addin.mockChatStream([wordEdits(replacementEdit(prefix + "original ending", "", "Delete."))]);
+  await addin.gotoTaskpane({ documentText: text, documentBlocks: [{ text, listString: "4.2" }] });
+  await addin.expectAuthedShell();
+  await page.getByPlaceholder("How can I help?").fill("Delete clause 4.2");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/source text (?:was not|could not be) found/i)).toBeVisible();
   expect((await addin.wordCalls()).trackedChanges).toEqual([]);
 });
 

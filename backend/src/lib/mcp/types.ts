@@ -77,6 +77,7 @@ export type OAuthTokenRow = {
     id: string;
     /** Changes on interactive authorization, not access-token refresh. */
     grant_id?: string;
+    refresh_owner?: string | null;
     connector_id: string;
     encrypted_access_token: string | null;
     access_token_iv: string | null;

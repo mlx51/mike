@@ -1,3 +1,7 @@
+import { inspectApiRequestInit } from "@/__tests__/inspectApiRequestInit";
+
+inspectApiRequestInit();
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createPlaybook,
@@ -92,10 +96,10 @@ describe("Playbooks API requests", () => {
     },
     {
       name: "update",
-      call: () => updatePlaybook(id, content),
+      call: () => updatePlaybook(id, content, { expectedUpdatedAt: "2026-10-01" }),
       url: path,
       method: "PUT",
-      body: { content },
+      body: { content, expectedUpdatedAt: "2026-10-01" },
     },
     {
       name: "workspace list",
@@ -138,9 +142,10 @@ describe("Playbooks API requests", () => {
         listPlaybookRunHistory({
           workspace: "org/a",
           before: "2026-10-19T00:00:00Z",
+          beforeId: "run-2",
           limit: 20,
         }),
-      url: "/api/playbooks/runs/history?workspace=org%2Fa&before=2026-10-19T00%3A00%3A00Z&limit=20",
+      url: "/api/playbooks/runs/history?workspace=org%2Fa&before=2026-10-19T00%3A00%3A00Z&before_id=run-2&limit=20",
       method: "GET",
       body: undefined,
     },
@@ -202,12 +207,13 @@ describe("Playbooks API requests", () => {
     },
     {
       name: "access update",
-      call: () => updatePlaybook(id, content, { visibility: "private" }),
+      call: () => updatePlaybook(id, content, { visibility: "private", expectedUpdatedAt: "2026-10-01" }),
       url: path,
       method: "PUT",
       body: {
         content,
         visibility: "private",
+        expectedUpdatedAt: "2026-10-01",
       },
     },
     {
@@ -216,6 +222,13 @@ describe("Playbooks API requests", () => {
       url: `${path}/review`,
       method: "POST",
       body: review,
+    },
+    {
+      name: "runs including the selected historical review",
+      call: () => listPlaybookRuns(id, "run/one?two"),
+      url: `${path}/runs?include=run%2Fone%3Ftwo`,
+      method: "GET",
+      body: undefined,
     },
     {
       name: "runs",
@@ -242,9 +255,7 @@ describe("Playbooks API requests", () => {
         body === undefined ? undefined : JSON.stringify(body),
       );
       if (body)
-        expect(init.headers).toMatchObject({
-          "Content-Type": "application/json",
-        });
+        expect(new Headers(init.headers).get("Content-Type")).toBe("application/json");
     },
   );
 

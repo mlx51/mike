@@ -25,6 +25,19 @@ function clamp(value: number, minimum: number, maximum: number): number {
   return Math.min(Math.max(value, minimum), maximum);
 }
 
+// express-rate-limit uses a Node interval for the in-memory store. Beyond
+// the signed 32-bit timer limit Node schedules it every millisecond.
+export function rateLimitWindowMs(
+  name: `RATE_LIMIT_${string}_WINDOW_${"MINUTES" | "HOURS"}`,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const hours = name.endsWith("_HOURS");
+  const scale = hours ? 3_600_000 : 60_000;
+  const fallback = hours ? 1 : 15;
+  const windowMs = envInt(name, fallback, env) * scale;
+  return windowMs <= 2_147_483_647 ? windowMs : fallback * scale;
+}
+
 // The hourly session ceiling is passed straight into a PostgreSQL integer
 // argument, so an oversized override would turn every session create into a
 // numeric-overflow failure rather than a looser limit.
@@ -34,15 +47,13 @@ export function uploadSessionRateLimitConfiguration(
   env: NodeJS.ProcessEnv = process.env,
 ) {
   return {
-    mutationWindowMinutes: envInt(
+    mutationWindowMs: rateLimitWindowMs(
       "RATE_LIMIT_UPLOAD_SESSION_MUTATION_WINDOW_MINUTES",
-      15,
       env,
     ),
     mutationMax: envInt("RATE_LIMIT_UPLOAD_SESSION_MUTATION_MAX", 300, env),
-    pollingWindowMinutes: envInt(
+    pollingWindowMs: rateLimitWindowMs(
       "RATE_LIMIT_UPLOAD_SESSION_POLL_WINDOW_MINUTES",
-      15,
       env,
     ),
     pollingMax: envInt("RATE_LIMIT_UPLOAD_SESSION_POLL_MAX", 3_000, env),

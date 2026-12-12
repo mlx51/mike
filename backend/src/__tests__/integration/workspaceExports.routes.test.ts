@@ -11,6 +11,7 @@ const state = vi.hoisted(() => {
     process.env.RATE_LIMIT_EXPORT_MAX = "1000";
     process.env.RATE_LIMIT_GENERAL_MAX = "1000";
     return {
+        conflictOnFirstInsert: false,
         insertedJobs: [] as Record<string, unknown>[],
         membership: null as { org_id: string; role: string } | null,
         organization: { kind: "team", allow_member_exports: false } as Record<
@@ -36,8 +37,11 @@ function makeQuery(table: string) {
               : table === "organizations"
                 ? { data: state.organization, error: null }
                 : { data: null, error: null };
-    q.single = vi.fn(() => Promise.resolve(result()));
-    q.maybeSingle = vi.fn(() => Promise.resolve(result()));
+    const finishedDuringLookup = () => table === "db_jobs" && state.conflictOnFirstInsert && state.insertedJobs.length === 1;
+    q.single = vi.fn(async () => finishedDuringLookup()
+        ? { data: null, error: { code: "23505", message: "duplicate key" } }
+        : result());
+    q.maybeSingle = vi.fn(async () => finishedDuringLookup() ? { data: null, error: null } : result());
     q.then = (resolve: (v: unknown) => unknown) => Promise.resolve(result()).then(resolve);
     return q;
 }
@@ -72,6 +76,7 @@ const lastJob = () => state.insertedJobs.at(-1) as {
 };
 
 beforeEach(() => {
+    state.conflictOnFirstInsert = false;
     state.insertedJobs.length = 0;
     state.membership = null;
     state.organization = { kind: "team", allow_member_exports: false };
@@ -88,6 +93,26 @@ describe("workspace exports", () => {
             expect(lastJob().dedupe_key).toBe(`export:u1:${type}:personal`);
         },
     );
+
+    it("retries once if a competing build finished before the lookup", async () => {
+        state.conflictOnFirstInsert = true;
+        const res = await request(app).post("/user/exports").set(...AUTH).send({ type: "chats" });
+        expect(res.status).toBe(202);
+        expect(state.insertedJobs).toHaveLength(2);
+    });
+
+    it("only shares a live zip build for the same selection", async () => {
+        const schedule = async (id: string) => {
+            const res = await request(app).post("/user/exports").set(...AUTH)
+                .send({ type: "documents-zip", params: { document_ids: [id] } });
+            expect(res.status).toBe(202);
+            return lastJob().dedupe_key;
+        };
+        const key = await schedule("a");
+        expect(key).toBeTruthy();
+        expect(await schedule("a")).toBe(key);
+        expect(await schedule("b")).not.toBe(key);
+    });
 
     it("covers an organization whose owners allow members to export", async () => {
         state.membership = { org_id: ORG_ID, role: "member" };

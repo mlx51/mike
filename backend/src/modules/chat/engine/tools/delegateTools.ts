@@ -1,3 +1,4 @@
+import { headOf } from "../../../../lib/sandbox/storableText";
 import { randomUUID } from "node:crypto";
 import type {
     AssistantEvent,
@@ -82,8 +83,7 @@ const EFFORT_PRESETS: Record<DelegationEffort, EffortPreset> = {
 
 const EFFORTS = Object.keys(EFFORT_PRESETS) as DelegationEffort[];
 
-const MAX_BRIEF_CHARS = 12_000;
-const MAX_TASK_CHARS = 12_000;
+const MAX_TRANSCRIPT_FIELD_CHARS = 12_000;
 const MAX_QUESTION_CHARS = 1_000;
 
 export function delegateTool(chatModel: string, models: string[]): OpenAIToolSchema {
@@ -275,9 +275,9 @@ function minLevel<T>(order: readonly T[], a: T, b: T): T {
     return order.indexOf(b) < order.indexOf(a) ? b : a;
 }
 
-function briefOf(prose: string): string {
-    return prose.length > MAX_BRIEF_CHARS
-        ? `${prose.slice(0, MAX_BRIEF_CHARS)}\n[The rest of the brief was cut.]`
+function transcriptField(prose: string, field: "brief" | "task"): string {
+    return prose.length > MAX_TRANSCRIPT_FIELD_CHARS
+        ? `${headOf(prose, MAX_TRANSCRIPT_FIELD_CHARS)}\n[The rest of the ${field} was cut.]`
         : prose;
 }
 
@@ -385,6 +385,53 @@ type Delegation = {
     unavailableModel?: string;
 };
 
+// Project and attachment labels are positions in one turn's document list.
+// Rebind references in the replay only. The new task already uses current labels.
+const DOCUMENT_LABEL = /\b(?:attachment-)?doc-\d+\b(?!\.\w)/g;
+
+// A read may have been requested by filename. Its generated citation reminder
+// and batch heading still use labels. Leave the fenced filenames and source
+// text untouched, even if they contain text that looks like those headings.
+function mapReadMetadata(record: SubagentRecord, map: (text: string) => string): string {
+    const { tool, result } = record;
+    if (tool !== "read_document" && tool !== "fetch_documents") return result;
+    // Only a matching nonce ends a fence. If the stored result was clipped,
+    // the rest is still source material.
+    const fenced = /<untrusted-content nonce="([^"]+)">.*?(?:<\/untrusted-content nonce="\1">|$)/gs;
+    let start = 0;
+    let output = "";
+    for (const block of result.matchAll(fenced)) {
+        output += map(result.slice(start, block.index)) + block[0];
+        start = block.index + block[0].length;
+    }
+    if (start === 0) {
+        // Without fences only the first header is distinguishable from source text.
+        const end = result.indexOf("\n\n");
+        return end < 0 ? result : map(result.slice(0, end)) + result.slice(end);
+    }
+    return output + map(result.slice(start));
+}
+
+function rebindDocuments(earlier: ResumedTranscript, index: DocIndex): ResumedTranscript {
+    // A transcript saved before label bindings cannot safely name a current file.
+    const ids = earlier.document_labels ?? {};
+    const current = new Map(Object.entries(index).map(([label, doc]) => [doc.document_id, label]));
+    const rebind = (text: string) => text.replace(DOCUMENT_LABEL, (label) =>
+        current.get(ids[label]) ?? "[document unavailable]",
+    );
+    return {
+        ...earlier,
+        task: rebind(earlier.task),
+        text: rebind(earlier.text),
+        question: earlier.question && rebind(earlier.question),
+        records: earlier.records.map((record) => ({
+            ...record,
+            input: rebind(record.input),
+            result: mapReadMetadata(record, rebind),
+        })),
+    };
+}
+
 async function resolveDelegation(
     call: NormalizedToolCall,
     ctx: DelegateContext,
@@ -392,11 +439,15 @@ async function resolveDelegation(
     const task = textInput(call.input.task);
     if (!task) return { error: "A delegate call needs a task." };
     const continuedFrom = textInput(call.input.continue) || undefined;
-    const earlier = continuedFrom
-        ? (ctx.state.transcripts.get(continuedFrom) ??
-          (await ctx.runStore.load(continuedFrom)))
-        : null;
-    if (continuedFrom && !earlier) return { error: CANNOT_CONTINUE };
+    let earlier: ResumedTranscript | null = null;
+    if (continuedFrom) {
+        earlier = ctx.state.transcripts.get(continuedFrom) ?? null;
+        if (!earlier) {
+            const stored = await ctx.runStore.load(continuedFrom);
+            if (!stored) return { error: CANNOT_CONTINUE };
+            earlier = rebindDocuments(stored, ctx.docIndex);
+        }
+    }
     const title = textInput(call.input.title) || earlier?.title || "Subagent";
     const documents = earlier
         ? earlier.documents && labelsOf(earlier.documents, ctx.docIndex)
@@ -576,7 +627,7 @@ async function saveTranscript(
     const transcript: SubagentTranscript = {
         v: 1,
         title: event.title,
-        task: (earlier?.task ?? event.task).slice(0, MAX_TASK_CHARS),
+        task: earlier?.task ?? transcriptField(event.task, "task"),
         text: event.brief ?? "",
         ...(event.question ? { question: event.question } : {}),
         ...(event.approval_ids ? { approval_ids: event.approval_ids } : {}),
@@ -588,6 +639,22 @@ async function saveTranscript(
         ...(delegation.model ? { model: delegation.model } : {}),
         ...keepNewest([...(earlier?.records ?? []), ...records], earlier?.omitted ?? 0),
     };
+    const index = scopedIndex ?? ctx.docIndex;
+    const labels: Record<string, string> = {};
+    const remember = (text: string) => {
+        for (const label of text.match(DOCUMENT_LABEL) ?? []) {
+            if (index[label]) labels[label] = index[label].document_id;
+        }
+        return text;
+    };
+    remember(transcript.task);
+    remember(transcript.text);
+    if (transcript.question) remember(transcript.question);
+    for (const record of transcript.records) {
+        remember(record.input);
+        mapReadMetadata(record, remember);
+    }
+    if (Object.keys(labels).length) transcript.document_labels = labels;
     ctx.state.transcripts.set(event.delegation_id, transcript);
     await ctx.runStore.save(event.delegation_id, event.status, transcript);
 }
@@ -701,7 +768,7 @@ export async function runDelegateCall(
         stopper.dispose();
     }
 
-    const brief = briefOf(outcome.fullText.trim());
+    const brief = transcriptField(outcome.fullText.trim(), "brief");
     // The answer puts these to the user and holds the one stored copy.
     const approvals = subagentApprovals(outcome.events, title);
     const event = delegationEvent(identity, {

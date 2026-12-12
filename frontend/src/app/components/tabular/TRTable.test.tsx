@@ -1,6 +1,7 @@
+import { createRef } from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { TRTable } from "./TRTable";
+import { TRTable, type TRTableHandle } from "./TRTable";
 import type { Document, TabularReviewRow } from "../shared/types";
 
 const row = {
@@ -27,9 +28,13 @@ function renderTable(
     documentGrouping: "document" | "folder" = "folder",
     tableRows: TabularReviewRow[] = [row],
     onDocumentOpen = vi.fn(),
+    uploadingFilenames: string[] = [],
 ) {
+    const ref = createRef<TRTableHandle>();
     const renderResult = render(
         <TRTable
+            ref={ref}
+            uploadingFilenames={uploadingFilenames}
             loading={false}
             documentGrouping={documentGrouping}
             columns={[]}
@@ -49,10 +54,21 @@ function renderTable(
             onAddDocuments={vi.fn()}
         />,
     );
-    return { ...renderResult, onDocumentOpen };
+    return { ...renderResult, onDocumentOpen, ref };
 }
 
 describe("TRTable", () => {
+    it("scrolls to a cited row past the upload placeholders", () => {
+        const rows = Array.from({ length: 40 }, (_, i) => ({ ...row, id: `row-${i}`, label: `Row ${i}` }));
+        const { ref } = renderTable("folder", rows, vi.fn(), ["Same.pdf", "Same.pdf"]);
+        const target = screen.getByText("Row 39").closest<HTMLElement>('[data-slot="table-row"]')!;
+        const viewport = target.closest<HTMLElement>(".overflow-auto")!;
+        viewport.scrollTo = vi.fn();
+        vi.spyOn(target, "getBoundingClientRect").mockReturnValue({ top: 1600 } as DOMRect);
+        ref.current!.scrollToCell(0, 39);
+        expect(viewport.scrollTo).toHaveBeenCalledWith(expect.objectContaining({ top: 1560 }));
+    });
+
     // The grid here is div-based (no table/columnheader/rowheader roles), so
     // this asserts on rendered content rather than ARIA table semantics.
     it("renders one table row for a grouped folder", () => {

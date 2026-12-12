@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 
 import {
-    collapseTrademarkOwnerCalls,
     parseTextToolCalls,
     TextToolMarkupFilter,
     ThinkTagFilter,
@@ -13,6 +12,23 @@ describe("parseTextToolCalls", () => {
     it("returns nothing when the model simply answered", () => {
         expect(parseTextToolCalls("Here is the answer.", 0)).toEqual([]);
     });
+
+    it.each(["Name", "Function", "Tool"])("leaves ordinary %s lines alone", (label) => {
+        expect(parseTextToolCalls(`Parties\n${label}: Acme Holdings Ltd\nRole: Claimant`, 0)).toEqual([]);
+    });
+
+    it.each(["12345678901234567890", "1.10", "2024", "None", "false"])(
+        "preserves %s in string parameters for XML and DSML",
+        (value) => {
+            const tools = [{ name: "search", inputSchema: { properties: { query: { type: "string" } } } }];
+            for (const text of [
+                `<tool_call><function=search><query>${value}</query></function></tool_call>`,
+                `<|DSML|invoke name="search"><|DSML|parameter name="query">${value}</|DSML|parameter></|DSML|invoke>`,
+            ]) {
+                expect(parseTextToolCalls(text, 0, tools)[0].input).toEqual({ query: value });
+            }
+        },
+    );
 
     it("reads a well-formed JSON tool_call block", () => {
         const text = `Calling tool.\n<tool_call>{"name":"${TOOL}","arguments":{"query":"MIKE"}}</tool_call>`;
@@ -54,7 +70,8 @@ describe("parseTextToolCalls", () => {
             "</function>",
             "</tool_call>",
         ].join("\n");
-        expect(parseTextToolCalls(text, 0)).toEqual([
+        const tools = [{ name: TOOL, inputSchema: { properties: { limit: { type: "integer" } } } }];
+        expect(parseTextToolCalls(text, 0, tools)).toEqual([
             {
                 id: "call_text_0_0_xml",
                 name: TOOL,
@@ -104,45 +121,6 @@ describe("parseTextToolCalls", () => {
         expect(() =>
             parseTextToolCalls("<tool_call>{not a tool at all}</tool_call>", 0),
         ).toThrow(/did not identify an executable tool|could not recover/);
-    });
-});
-
-// Only the MCP trademark search batches; the collapse keys off that name.
-const TM_TOOL = "mcp_uspto_patent_trade_tm_search_trademarks_f77b105c";
-
-describe("collapseTrademarkOwnerCalls", () => {
-    it("batches repeated owner searches into a single owner_names call", () => {
-        const calls = [
-            {
-                id: "call_text_0_dsml_0",
-                name: TM_TOOL,
-                input: { owner_name: "GARITY ASSOCIATES" },
-            },
-            {
-                id: "call_text_0_dsml_1",
-                name: TM_TOOL,
-                input: { owner_name: "GENERAL AGENT INSURANCE NETWORK, LLC" },
-            },
-        ];
-        expect(collapseTrademarkOwnerCalls(calls)).toEqual([
-            {
-                id: "call_text_0_dsml_0",
-                name: TM_TOOL,
-                input: {
-                    owner_names: [
-                        "GARITY ASSOCIATES",
-                        "GENERAL AGENT INSURANCE NETWORK, LLC",
-                    ],
-                },
-            },
-        ]);
-    });
-
-    it("leaves a lone owner search alone", () => {
-        const calls = [
-            { id: "a", name: TM_TOOL, input: { owner_name: "ONLY ONE" } },
-        ];
-        expect(collapseTrademarkOwnerCalls(calls)).toEqual(calls);
     });
 });
 

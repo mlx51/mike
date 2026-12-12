@@ -362,11 +362,13 @@ describe("FileDirectory", () => {
                 selectedDocuments={[]}
                 onChange={vi.fn()}
                 showTabs={false}
-                uploadingFilenames={["Uploading contract.docx"]}
+                uploadingFilenames={["Uploading contract.docx", "Uploading contract.docx"]}
             />,
         );
 
-        const row = screen.getByText("Uploading contract.docx").closest("div");
+        const rows = screen.getAllByText("Uploading contract.docx");
+        expect(rows).toHaveLength(2);
+        const row = rows[0].closest("div");
         expect(row?.children[0]).toHaveClass("animate-spin");
         expect(row?.children[1]).toHaveClass("grayscale", "opacity-35");
     });

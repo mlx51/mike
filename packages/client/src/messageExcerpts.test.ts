@@ -22,8 +22,10 @@ describe("messageExcerpts", () => {
 
         expect(content).toBe(
             [
+                "<!-- mike:excerpt -->",
                 "> The notice period is 30 days.",
                 "",
+                "<!-- mike:excerpt -->",
                 "> First paragraph.",
                 ">",
                 "> Second paragraph.",
@@ -42,7 +44,7 @@ describe("messageExcerpts", () => {
         const excerpts = [{ text: "Clause 4", note: "Why?" }];
         const content = serializeExcerpts(excerpts, "");
 
-        expect(content).toBe("> Clause 4\nNote: Why?");
+        expect(content).toBe("<!-- mike:excerpt -->\n> Clause 4\nNote: Why?");
         expect(parseExcerpts(content)).toEqual({ excerpts, body: "" });
     });
 
@@ -54,6 +56,13 @@ describe("messageExcerpts", () => {
     it("treats a quote that runs straight into prose as the writer's own", () => {
         const content = "> quoted\nand then prose";
         expect(parseExcerpts(content)).toEqual({ excerpts: [], body: content });
+    });
+
+    it("leaves a typed leading blockquote intact, including after an attached excerpt", () => {
+        const body = "> The Supplier shall indemnify the Customer.\n\nIs this enforceable?";
+        expect(parseExcerpts(body)).toEqual({ excerpts: [], body });
+        const excerpts = [{ text: "Context" }];
+        expect(parseExcerpts(serializeExcerpts(excerpts, body))).toEqual({ excerpts, body });
     });
 
     it("keeps a multi-line body intact", () => {
@@ -85,7 +94,7 @@ describe("source response context", () => {
     it("follows the message, where the model reads it", () => {
         const content = serializeExcerpts([excerpt], "Is that negotiable?");
 
-        expect(content.startsWith("> 30 days\n\nIs that negotiable?\n\n")).toBe(
+        expect(content.startsWith("<!-- mike:excerpt -->\n> 30 days\n\nIs that negotiable?\n\n")).toBe(
             true,
         );
         expect(content).toContain(
@@ -119,7 +128,7 @@ describe("source response context", () => {
 
     it("leaves a message without context exactly as it was", () => {
         expect(serializeExcerpts([{ text: "30 days" }], "Why?")).toBe(
-            "> 30 days\n\nWhy?",
+            "<!-- mike:excerpt -->\n> 30 days\n\nWhy?",
         );
     });
 
@@ -137,7 +146,7 @@ describe("source response context", () => {
             "What does this mean?\n\n<source_response>\nsome XML I pasted\n</source_response>";
 
         expect(parseExcerpts(typed)).toEqual({ excerpts: [], body: typed });
-        expect(parseExcerpts(`> a passage\n\n${typed}`)).toEqual({
+        expect(parseExcerpts(serializeExcerpts([{ text: "a passage" }], typed))).toEqual({
             excerpts: [{ text: "a passage" }],
             body: typed,
         });

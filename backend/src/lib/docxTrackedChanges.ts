@@ -6,7 +6,7 @@
  * replacements. `resolveTrackedChange` accepts or rejects one change by
  * its `w:id`, producing a new .docx with only that change collapsed.
  *
- * Only text inside `<w:p><w:r><w:t>` is considered. Headers, footers,
+ * Only body paragraphs and their inline content are considered. Headers, footers,
  * comments, footnotes are left alone. Pre-existing tracked changes in the
  * paragraph are presented to the matcher in *accepted view*: w:ins runs are
  * treated as normal text, w:del wrappers are invisible. When a new edit's
@@ -163,11 +163,10 @@ function getTextContent(wtEl: XNode): string {
 function buildRun(rPr: XNode | null, text: string, tagName: "w:t" | "w:delText"): XNode {
     const children: XNode[] = [];
     if (rPr) children.push(cloneNode(rPr));
-    const segments = text.split("\n");
-    for (let i = 0; i < segments.length; i++) {
-        if (i > 0) children.push(makeEl("w:br", []));
-        const seg = segments[i];
-        if (seg.length > 0) {
+    for (const seg of text.split(/([\n\t])/)) {
+        if (seg === "\n") children.push(makeEl("w:br"));
+        else if (seg === "\t") children.push(makeEl("w:tab"));
+        else if (seg.length > 0) {
             children.push(
                 makeEl(tagName, [makeText(seg)], { "xml:space": "preserve" }),
             );
@@ -187,11 +186,8 @@ function cloneNode<T>(n: T): T {
 interface RunSlot {
     childIndex: number;         // index in paragraph.children
     rPr: XNode | null;          // reference (not cloned)
-    /**
-     * Per-w:t info. Slots preserve the relative order of the run's textual
-     * children. Non-textual run children (w:tab, w:br, ...) are ignored for
-     * the char stream but left in place via their surrounding w:r.
-     */
+    /** The legacy rewriter cannot replace a structured wrapper with bare runs. */
+    wrapped: boolean;
     textNodes: { wtEl: XNode; text: string; paraStart: number; paraEnd: number }[];
 }
 
@@ -218,7 +214,7 @@ function flattenParagraph(paraChildren: XNode[]): Flattened {
     const runs: RunSlot[] = [];
     let paraText = "";
 
-    const processRun = (rEl: XNode, topChildIdx: number) => {
+    const processRun = (rEl: XNode, topChildIdx: number, wrapped: boolean) => {
         const rKids = elChildren(rEl);
         let rPr: XNode | null = null;
         const textNodes: RunSlot["textNodes"] = [];
@@ -226,8 +222,8 @@ function flattenParagraph(paraChildren: XNode[]): Flattened {
             const name = elName(rk);
             if (name === "w:rPr") {
                 rPr = rk;
-            } else if (name === "w:t") {
-                const txt = getTextContent(rk);
+            } else if (name === "w:t" || name === "w:tab" || name === "w:br" || name === "w:cr") {
+                const txt = name === "w:t" ? getTextContent(rk) : name === "w:tab" ? "\t" : "\n";
                 const start = paraText.length;
                 textNodes.push({
                     wtEl: rk,
@@ -237,26 +233,23 @@ function flattenParagraph(paraChildren: XNode[]): Flattened {
                 });
                 paraText += txt;
             }
-            // other run children (w:tab, w:br, w:sym, …) are left alone
         }
-        runs.push({ childIndex: topChildIdx, rPr, textNodes });
+        runs.push({ childIndex: topChildIdx, rPr, textNodes, wrapped });
     };
 
-    for (let ci = 0; ci < paraChildren.length; ci++) {
-        const child = paraChildren[ci];
-        const name = elName(child);
+    // Only descend through visible content. In particular, skip deletions,
+    // field instructions and the properties of structured document tags.
+    const visit = (node: XNode, ci: number, wrapped: boolean) => {
+        const name = elName(node);
         if (name === "w:r") {
-            processRun(child, ci);
-        } else if (name === "w:ins") {
-            // Accepted view: include inner runs as if bare. childIndex points
-            // at the w:ins wrapper so reconstruction can drop the wrapper
-            // whole when a new edit touches any of these runs.
-            for (const inner of elChildren(child)) {
-                if (elName(inner) === "w:r") processRun(inner, ci);
-            }
+            processRun(node, ci, wrapped);
+        } else if (name === "w:ins" || name === "w:sdt" || name === "w:sdtContent" ||
+                   name === "w:hyperlink" || name === "w:fldSimple" ||
+                   name === "w:smartTag" || name === "w:customXml") {
+            for (const inner of elChildren(node)) visit(inner, ci, wrapped || name !== "w:ins");
         }
-        // w:del: skip entirely — accepted view excludes deleted text.
-    }
+    };
+    paraChildren.forEach((child, ci) => visit(child, ci, false));
 
     return { paraText, runs };
 }
@@ -327,6 +320,20 @@ export function collapseDiff(find: string, replace: string): { deleted: string; 
 // Paragraph reconstruction
 // ---------------------------------------------------------------------------
 
+/** An insertion inherits the next run, or the preceding one at the end. */
+function touchedRuns(flat: Flattened, plan: PlannedChange[]) {
+    const { charRun } = charMaps(flat);
+    let firstRunIdx = flat.runs.length;
+    let lastRunIdx = -1;
+    for (const change of plan) {
+        const first = Math.min(change.deleteStart, flat.paraText.length - 1);
+        if (first < 0) continue;
+        firstRunIdx = Math.min(firstRunIdx, charRun[first]);
+        lastRunIdx = Math.max(lastRunIdx, charRun[Math.max(first, change.deleteEnd - 1)]);
+    }
+    return { firstRunIdx, lastRunIdx };
+}
+
 /**
  * Given a paragraph's children and a sorted, non-overlapping list of
  * `PlannedChange`s that fall within it, return a new children array with
@@ -342,27 +349,7 @@ function reconstructParagraph(
     if (plan.length === 0) return paraChildren;
     const { charRun, charTextNode } = charMaps(flat);
 
-    // Determine the run-index span that edits touch.
-    let firstRunIdx = flat.runs.length;
-    let lastRunIdx = -1;
-    for (const p of plan) {
-        for (let pos = p.deleteStart; pos < p.deleteEnd; pos++) {
-            const r = charRun[pos];
-            if (r < firstRunIdx) firstRunIdx = r;
-            if (r > lastRunIdx) lastRunIdx = r;
-        }
-        // Also include the run to the left/right of a pure insertion so we
-        // can inherit its rPr.
-        if (p.deleteStart === p.deleteEnd && p.deleteStart < flat.paraText.length) {
-            const r = charRun[p.deleteStart];
-            if (r < firstRunIdx) firstRunIdx = r;
-            if (r > lastRunIdx) lastRunIdx = r;
-        } else if (p.deleteStart === p.deleteEnd && p.deleteStart > 0) {
-            const r = charRun[p.deleteStart - 1];
-            if (r < firstRunIdx) firstRunIdx = r;
-            if (r > lastRunIdx) lastRunIdx = r;
-        }
-    }
+    const { firstRunIdx, lastRunIdx } = touchedRuns(flat, plan);
     if (firstRunIdx > lastRunIdx) {
         // No runs touched (edits against empty paragraph?) — nothing to do.
         return paraChildren;
@@ -652,10 +639,8 @@ export type EditLocation = { paraIdx: number; start: number; end: number };
  * view `readDocxParagraphTexts` returns). Both edit engines locate with this,
  * so an edit lands on the same characters whichever one applies it.
  *
- * Strategy, strictest first:
- *   1) find + full context
- *   2) find + half context  (drop whichever context side is shorter)
- *   3) find alone           (only if globally unique across the document)
+ * All supplied context is required. Dropping even one side can produce
+ * a unique match in a different clause.
  * "Unique across the document" means exactly one paragraph yields exactly one
  * match. Edits themselves must stay inside a single paragraph.
  */
@@ -673,66 +658,23 @@ export function createEditLocator(
         const ctxBeforeNorm = normalizeWs(ctxBefore).norm;
         const ctxAfterNorm = normalizeWs(ctxAfter).norm;
 
-        type Hit = { paraIdx: number; normStart: number; normEnd: number };
-
-        /**
-         * Search every paragraph with the given context sides. If any
-         * paragraph returns a match AND no paragraph is internally ambiguous,
-         * return the collected hits; otherwise signal ambiguous.
-         */
-        const tryStrategy = (
-            cb: string,
-            ca: string,
-        ): { kind: "ok"; hits: Hit[] } | { kind: "ambiguous" } => {
-            const hits: Hit[] = [];
-            let ambiguous = false;
-            for (let pi = 0; pi < paraNorms.length; pi++) {
-                const r = findUniqueAnchor(paraNorms[pi].norm, findNorm, cb, ca);
-                if ("error" in r) {
-                    if (r.error === "ambiguous") ambiguous = true;
-                    continue;
-                }
-                hits.push({ paraIdx: pi, normStart: r.start, normEnd: r.end });
+        let selected: EditLocation | undefined;
+        for (let pi = 0; pi < paraNorms.length; pi++) {
+            const hit = findUniqueAnchor(paraNorms[pi].norm, findNorm, ctxBeforeNorm, ctxAfterNorm);
+            if ("error" in hit && hit.error === "none") continue;
+            if ("error" in hit || selected) {
+                return {
+                    error: `Ambiguous match for find="${truncate(find, 80)}". Add longer context_before / context_after so the anchor is unique.`,
+                };
             }
-            if (ambiguous || hits.length > 1) return { kind: "ambiguous" };
-            return { kind: "ok", hits };
-        };
-
-        let selected: Hit | null = null;
-        const attempts = [
-            { cb: ctxBeforeNorm, ca: ctxAfterNorm },
-            { cb: ctxBeforeNorm, ca: "" },
-            { cb: "", ca: ctxAfterNorm },
-            { cb: "", ca: "" }, // find-only
-        ];
-        let sawAmbiguous = false;
-        for (const { cb, ca } of attempts) {
-            const r = tryStrategy(cb, ca);
-            if (r.kind === "ambiguous") {
-                sawAmbiguous = true;
-                continue;
-            }
-            if (r.hits.length === 1) {
-                selected = r.hits[0];
-                break;
-            }
-        }
-
-        if (!selected) {
-            return {
-                error: sawAmbiguous
-                    ? `Ambiguous match for find="${truncate(find, 80)}". Add longer context_before / context_after so the anchor is unique.`
-                    : `Could not locate find="${truncate(find, 80)}" in the document. Re-read the document and copy context verbatim (including punctuation & whitespace).`,
+            selected = {
+                paraIdx: pi,
+                ...mapNormRangeToOriginal(paraNorms[pi], paraTexts[pi].length, hit.start, hit.end),
             };
         }
-
-        const { start, end } = mapNormRangeToOriginal(
-            paraNorms[selected.paraIdx],
-            paraTexts[selected.paraIdx].length,
-            selected.normStart,
-            selected.normEnd,
-        );
-        return { paraIdx: selected.paraIdx, start, end };
+        return selected ?? {
+            error: `Could not locate find="${truncate(find, 80)}" in the document. Re-read the document and copy context verbatim (including punctuation & whitespace).`,
+        };
     };
 }
 
@@ -1021,6 +963,14 @@ export async function applyTrackedEdits(
 
         // Check for overlap with earlier plans in the same paragraph.
         const existing = plansPerParagraph.get(paraIdx) ?? [];
+        // reconstructParagraph rewrites every run between the first and
+        // last change. Never flatten a link, field or control in that span.
+        const flat = paragraphs[paraIdx].flat;
+        const { firstRunIdx, lastRunIdx } = touchedRuns(flat, [...existing, plan]);
+        if (flat.runs.slice(firstRunIdx, lastRunIdx + 1).some(run => run.wrapped)) {
+            errors.push({ index: editIdx, reason: "Cannot safely rewrite a link, field or content control in this paragraph." });
+            continue;
+        }
         const overlap = existing.some(
             (p) => !(plan.deleteEnd <= p.deleteStart || plan.deleteStart >= p.deleteEnd),
         );

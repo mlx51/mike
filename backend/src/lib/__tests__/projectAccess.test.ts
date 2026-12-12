@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { tableDb } from "../../__tests__/helpers/tableDb";
 import {
     deleteProjectGrant,
     listProjectAdminContacts,
@@ -293,7 +294,7 @@ describe("project access grants", () => {
 
 describe("project Owner contacts", () => {
     it("uses only effective organization Owners for an organization project", async () => {
-        const db = makeDb({
+        const { db } = tableDb({
             projects: [
                 {
                     id: "p1",
@@ -368,7 +369,7 @@ describe("project Owner contacts", () => {
     it("names only the creator for a private project, not the organization's owners", async () => {
         // The organization's owner has no standing on a member's private
         // matter, so they are not who you ask for access to it.
-        const db = makeDb({
+        const { db } = tableDb({
             projects: [
                 { id: "p1", user_id: "creator", org_id: "o1", visibility: "private" },
             ],
@@ -400,7 +401,7 @@ describe("project Owner contacts", () => {
     it("still names the org's owners when the creator's account is gone", async () => {
         // This is the case an org project is designed to survive: user_id is
         // NULL, and the firm's admins are who you ask.
-        const db = makeDb({
+        const { db } = tableDb({
             projects: [{ id: "p1", user_id: null, org_id: "o1" }],
             project_access_grants: [],
             org_members: [{ org_id: "o1", user_id: "boss", role: "owner" }],

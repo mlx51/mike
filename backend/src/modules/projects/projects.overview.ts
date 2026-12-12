@@ -73,7 +73,7 @@ export interface ProjectIdsOverviewRpcArgs {
     p_practice: string | null;
     p_owner_user_id: string | null;
     p_limit: number;
-    p_offset: number;
+    p_after_id: string | null;
     p_workspace?: string;
 }
 
@@ -90,7 +90,7 @@ export function buildProjectIdsOverviewRpcArgs(params: {
     practice?: string | null;
     ownerUserId?: string | null;
     workspace?: WorkspaceFilter;
-    pagination: { limit: number; offset: number };
+    pagination: { limit: number; afterId: string | null };
 }): ProjectIdsOverviewRpcArgs {
     return {
         p_user_id: params.userId,
@@ -100,7 +100,7 @@ export function buildProjectIdsOverviewRpcArgs(params: {
         p_practice: params.practice ?? null,
         p_owner_user_id: params.ownerUserId ?? null,
         p_limit: params.pagination.limit,
-        p_offset: params.pagination.offset,
+        p_after_id: params.pagination.afterId,
         ...workspaceRpcArg(params.workspace),
     };
 }

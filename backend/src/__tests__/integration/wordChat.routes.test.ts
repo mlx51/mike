@@ -100,6 +100,8 @@ function makeQuery(table: string) {
     "contains",
   ];
   for (const method of chain) query[method] = vi.fn(() => query);
+  let offset = 0;
+  query.range = vi.fn((start: number) => { offset = start; return query; });
   query.insert = vi.fn((payload: unknown) => {
     recorded.op = "insert";
     recorded.payload = payload;
@@ -136,7 +138,10 @@ function makeQuery(table: string) {
         ? dbState.assistantUpdateGate
         : null;
     return (gate ?? Promise.resolve())
-      .then(() => resultForAwaitedQuery(table))
+      .then(() => {
+        const result = resultForAwaitedQuery(table);
+        return Array.isArray(result.data) ? { ...result, data: result.data.slice(offset) } : result;
+      })
       .then(resolve, reject);
   };
   return query;
@@ -1200,7 +1205,7 @@ describe("server-owned Word turns", () => {
     ).toBe(false);
   });
 
-  it("replays a client tool call that is still pending, but not one that has settled", async () => {
+  it("sends a pending client tool call to just one of two attached panes", async () => {
     let forwarded!: Promise<unknown>;
     const started = new Promise<StreamParams>((resolve) => {
       runLLMStream.mockImplementation(async (raw: unknown) => {
@@ -1223,8 +1228,7 @@ describe("server-owned Word turns", () => {
     await started;
     const turnId = (await detail()).body.active_turn.id as string;
 
-    // A pane that reattaches while the call is OUTSTANDING is handed it
-    // again — that is how a pane closed mid-call can still answer it.
+    // The first pane is still attached and owns the pending call.
     // `.end()`, not `await`: superagent only dispatches when the request is
     // consumed, and this one has to be ATTACHED before the call settles —
     // that is the whole point of the assertion below.
@@ -1244,8 +1248,10 @@ describe("server-owned Word turns", () => {
       .set(...AUTH);
 
     const pendingReplay = await attached;
-    expect(pendingReplay.text).toContain('"type":"client_tool_call"');
-    await firstDone;
+    expect((await firstDone).text).toContain('"type":"client_tool_call"');
+    expect(pendingReplay.text).toContain('"type":"chat_id"');
+    expect(pendingReplay.text).toContain('"clientTools":true');
+    expect(pendingReplay.text).not.toContain('"type":"client_tool_call"');
 
     // The stop settled the call. Attaching again — the run is retained for a
     // late reader — must NOT hand it out a second time: executing it twice
@@ -1304,7 +1310,11 @@ describe("Word chat workspaces", () => {
       error: null,
     };
 
-    const res = await send({ org_id: FIRM });
+    const skill = { id: "builtin-review", title: "Review" };
+    const res = await send({
+      org_id: FIRM,
+      messages: [{ role: "user", content: "Revise this clause", skill }],
+    });
 
     expect(res.status).toBe(200);
     expect(chatInsert()?.payload).toMatchObject({ org_id: FIRM });
@@ -1320,6 +1330,7 @@ describe("Word chat workspaces", () => {
       "u1@test.local",
       expect.anything(),
       FIRM,
+      skill.id,
     );
     expect(runLLMStream).toHaveBeenCalledWith(
       expect.objectContaining({ orgId: FIRM }),

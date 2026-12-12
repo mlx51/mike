@@ -793,10 +793,11 @@ export function LibraryCollectionPage({
   }, []);
 
   const handleSelectAllMatching = useCallback(
-    (query: DocTableQuery) =>
+    (query: DocTableQuery, signal: AbortSignal) =>
       listLibraryDocumentIds(scoped(kind), {
         search: query.search.trim() || undefined,
         fileType: query.fileType ?? undefined,
+        signal,
       }),
     [kind, scoped],
   );

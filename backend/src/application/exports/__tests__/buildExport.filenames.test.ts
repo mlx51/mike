@@ -5,7 +5,7 @@ import type { ExportBuildRequest } from "../exportContracts";
 const { filenames, deniedIds, download, upload } = vi.hoisted(() => ({
     filenames: new Map<string, { filename: string | null; version_number?: number; source?: string }>(),
     deniedIds: new Set<string>(),
-    download: vi.fn<(key: string) => Promise<ArrayBuffer>>(),
+    download: vi.fn<(key: string) => Promise<ArrayBuffer | null>>(),
     upload: vi.fn<(key: string, bytes: ArrayBuffer, contentType: string) => Promise<void>>(),
 }));
 
@@ -114,15 +114,21 @@ describe("queued document ZIP filenames", () => {
         await expectArchive(["d1.docx", "d2.docx"], ["d1", "d2"]);
     });
 
-    it("does not read or reserve a name for a document that is no longer accessible", async () => {
+    it("does not publish a partial archive when a selected object is missing", async () => {
+        const document_ids = Array.from({ length: 26 }, (_, i) => `d${i}`);
+        download.mockResolvedValueOnce(null);
+        await expect(buildExport(db as never, { ...job, payload: { ...job.payload, document_ids } })).rejects.toThrow();
+        expect(upload).not.toHaveBeenCalled();
+    });
+
+    it("fails before downloading when a document is no longer accessible", async () => {
         filenames.set("d1", { filename: "Agreement.pdf" });
         filenames.set("d2", { filename: "Agreement.pdf" });
         deniedIds.add("d1");
 
-        await buildExport(db as never, job);
-
-        expect(download).toHaveBeenCalledExactlyOnceWith("d2.docx");
-        await expectArchive(["Agreement.pdf"], ["d2"]);
+        await expect(buildExport(db as never, job)).rejects.toThrow();
+        expect(download).not.toHaveBeenCalled();
+        expect(upload).not.toHaveBeenCalled();
     });
 
     it("does not publish a partial archive when an accessible source read fails", async () => {

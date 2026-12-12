@@ -436,12 +436,13 @@ describe("NewTRModal", () => {
         ).not.toBeInTheDocument();
     });
 
-    async function attachFileOnDocumentsStep(filename: string) {
+    async function attachFileOnDocumentsStep(...filenames: string[]) {
+        const onAdd = vi.fn();
         render(
             <NewTRModal
                 open
                 onClose={vi.fn()}
-                onAdd={vi.fn()}
+                onAdd={onAdd}
                 projectId="project-1"
                 projectDocs={[]}
                 projectFolders={[]}
@@ -457,9 +458,10 @@ describe("NewTRModal", () => {
             document.querySelector<HTMLInputElement>('input[type="file"]');
         fireEvent.change(input!, {
             target: {
-                files: [new File(["body"], filename, { type: "application/pdf" })],
+                files: filenames.map((filename) => new File(["body"], filename, { type: "application/pdf" })),
             },
         });
+        return onAdd;
     }
 
     it("names file types the converter cannot read instead of uploading them", async () => {
@@ -547,10 +549,17 @@ describe("NewTRModal", () => {
         );
     });
 
-    it("reports a thrown upload batch failure", async () => {
+    it("keeps successful documents selected when a batch is interrupted", async () => {
         const { UploadBatchError } = await import("@/app/lib/mikeApi");
         vi.mocked(uploadProjectDocuments).mockRejectedValue(
             new UploadBatchError("batch failed", [
+                {
+                    clientId: "client-2",
+                    filename: "Saved.pdf",
+                    status: "completed",
+                    result: { id: "doc-2", project_id: "project-1", filename: "Saved.pdf", file_type: "pdf" },
+                    errorCode: null,
+                },
                 {
                     clientId: "client-1",
                     filename: "Rejected.pdf",
@@ -561,13 +570,15 @@ describe("NewTRModal", () => {
             ]),
         );
 
-        await attachFileOnDocumentsStep("Rejected.pdf");
+        const onAdd = await attachFileOnDocumentsStep("Saved.pdf", "Rejected.pdf");
 
         await waitFor(() =>
             expect(screen.getByRole("alert")).toHaveTextContent(
                 "Rejected.pdf could not be uploaded. Please try again.",
             ),
         );
+        await userEvent.setup().click(screen.getByRole("button", { name: "Create" }));
+        expect(onAdd.mock.calls[0]?.[2]).toEqual(["doc-2"]);
     });
 
     it("reports a transport failure without leaking the raw error", async () => {

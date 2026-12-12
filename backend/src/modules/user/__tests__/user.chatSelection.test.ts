@@ -50,7 +50,7 @@ describe("cross-surface chat selection", () => {
     [{ requestedReasoning: "high", chatReasoningLevel: "medium" }, "high"],
     [{ chatReasoningLevel: "medium" }, "medium"],
     [{}, "low"],
-    [{ requestedReasoning: "max" }, "xhigh"],
+    [{ requestedReasoning: "max" }, "high"],
   ])(
     "selects and normalizes reasoning: %j",
     async (args, selectedReasoningLevel) => {

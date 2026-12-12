@@ -11,6 +11,7 @@ import { requireAuth } from "../../middleware/auth";
 import { asyncRoute, routerErrorHandler } from "../../middleware/asyncRoute";
 import { createServerSupabase, type Db } from "../../lib/supabase";
 import { sendInternalError } from "../../lib/httpError";
+import { PROVIDER_CATALOG_UNAVAILABLE_CODE, PROVIDER_CATALOG_UNAVAILABLE_MESSAGE } from "../../lib/reportedUpstreamCodes";
 import {
     PERSONAL_WORKSPACE,
     resolveWorkspaceFilter,
@@ -46,7 +47,12 @@ function sendCatalogFailure(res: Response, failure: CatalogFailure): void {
                 reason: failure.error.message,
             });
         }
-        sendInternalError(res, failure.error, 502, { report: failure.report });
+        sendInternalError(res, failure.error, 502, {
+            report: failure.report,
+            answer: failure.report === false
+                ? { code: PROVIDER_CATALOG_UNAVAILABLE_CODE, detail: PROVIDER_CATALOG_UNAVAILABLE_MESSAGE }
+                : undefined,
+        });
         return;
     }
     sendInternalError(res, failure.error);

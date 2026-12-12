@@ -7,7 +7,7 @@ vi.mock("../tabular.extract", () => ({ extractDocumentMarkdown: mocks.extract })
 import { loadRowDocumentText, type ReviewRow } from "../tabular.rows";
 import { ExtractionParseError } from "../../../lib/extraction/failure";
 import { createTextExtractionCache } from "../../../lib/textExtractionCache";
-const row = { id: "row", document_id: "doc" } as ReviewRow;
+const row = { id: "row", document_id: "doc", source_document_ids: ["doc"] } as ReviewRow;
 const fake = (text_revision?: string) => scriptedDb([{ table: "documents", data: [{ text_revision, id: "doc", filename: "contract", storage_path: "source", current_version_id: "v", file_type: "docx" }] }]);
 beforeEach(() => { vi.clearAllMocks(); mocks.extract.mockResolvedValue("Parsed"); });
 it("reads indexed text without parsing for repeated generations", async () => {
@@ -42,4 +42,22 @@ it("cache regression: transfers ready text once per distinct source revision", a
     mocks.state.mockResolvedValue({ revision: "r2", text: "Two", textlessPageCount: 0 });
     expect(await loadRowDocumentText(fake("r2").db, row, cache)).toContain("Two");
     expect(mocks.state).toHaveBeenCalledTimes(2);
+});
+
+it("propagates a download failure instead of returning a document heading alone", async () => {
+    mocks.state.mockResolvedValue(null);
+    const failure = new Error("storage unavailable");
+    mocks.extract.mockRejectedValueOnce(failure);
+    await expect(loadRowDocumentText(fake().db, row)).rejects.toBe(failure);
+});
+
+it("rejects an unavailable source in a multi-document row", async () => {
+    const { db } = scriptedDb([{ table: "documents", data: [{ id: "doc", storage_path: "ok" }] }]);
+    await expect(loadRowDocumentText(db, { ...row, source_document_ids: ["doc", "missing"] })).rejects.toThrow(/missing/);
+    expect(mocks.extract).not.toHaveBeenCalled();
+});
+
+it("rejects a source with no active storage path", async () => {
+    const { db } = scriptedDb([{ table: "documents", data: [{ id: "doc", storage_path: null }] }]);
+    await expect(loadRowDocumentText(db, row)).rejects.toThrow(/storage path/);
 });

@@ -146,7 +146,7 @@ export type UserApiKeys = {
     /** Explicitly disabled providers must never fall back to deployment keys. */
     disabledProviders?: readonly string[];
     /**
-     * Providers where the user saved a key whose setting (region, endpoint,
+     * Providers where a saved key cannot be read or its setting (region, endpoint,
      * location, base URL) no longer validates. The user's key is unusable,
      * and — like a disabled provider — it must never fall back to the
      * deployment's key either: the user chose their own account.
@@ -242,6 +242,13 @@ export type StreamChatParams = {
     /** Length of the reusable source prefix in a single extraction message. */
     sourcePrefixLength?: number;
     /**
+     * How much of `systemPrompt`, from its start, is the same on every turn
+     * of the conversation: the instructions, before the chat's document
+     * list. A Claude conversation request marks that part as a prompt-cache
+     * breakpoint of its own. Leave unset to send the system prompt whole.
+     */
+    systemStableLength?: number;
+    /**
      * Offer the provider's own web search tool, when the adapter has one, for
      * at most `maxSearches` searches in each request.
      */
@@ -270,17 +277,26 @@ export type CompleteProviderParams = {
     model: string;
     systemPrompt?: string;
     user: string;
-    maxTokens?: number;
+    /** "chat" uses the adapter's chat budget for a full-length answer. */
+    maxTokens?: number | "chat";
     abortSignal?: AbortSignal;
     apiKeys?: UserApiKeys;
     /** Records the call's tokens against this person and workspace. */
     usage?: UsageContext;
+    onFinishReason?: (reason: string) => void;
     /** The completion's tokens, when the provider reports them. */
     onUsage?: (usage: TokenUsage) => void;
 };
 
 export type StreamChatResult = {
     fullText: string;
+    /**
+     * How the answer's last step ended, as the SDK names it ("stop",
+     * "tool-calls", "length", "content-filter", "error", "interrupted",
+     * "other", "unknown"). Absent when no step finished. Unlike `onUsage`,
+     * it is reported even when the provider sent no token counts.
+     */
+    finishReason?: string;
 };
 
 // ---------------------------------------------------------------------------

@@ -130,6 +130,11 @@ function makeQuery(table: string) {
     "contains",
     ];
     for (const m of chain) q[m] = vi.fn(() => q);
+    let pastFirstPage = false;
+    q.range = vi.fn((start: number) => {
+        pastFirstPage = start > 0;
+        return q;
+    });
     let assistantInsert = false;
     q.insert = vi.fn((payload: unknown) => {
         supabaseState.inserts.push({ table, payload });
@@ -155,7 +160,7 @@ function makeQuery(table: string) {
     // while the turn is being saved.
     const gate = assistantInsert ? supabaseState.assistantInsertGate : null;
     return (gate ?? Promise.resolve())
-      .then(() => resultForTable(table))
+      .then(() => pastFirstPage ? { data: [], error: null } : resultForTable(table))
       .then(resolve, reject);
   };
     return q;
@@ -170,6 +175,11 @@ function mockSupabase() {
         rpc: vi.fn((fn: string, args: unknown) => {
             supabaseState.operations.push(`rpc:${fn}`);
             supabaseState.rpcCalls.push({ fn, args });
+            if (fn === "save_tabular_selection") return Promise.resolve(resultForTable("tabular_reviews"));
+            if (fn === "claim_missing_tabular_cells") {
+                const { p_cells } = args as { p_cells: Record<string, unknown>[] };
+                return Promise.resolve({ data: p_cells.map((cell, i) => ({ ...cell, id: String(i) })), error: null });
+            }
             return Promise.resolve(supabaseState.rpc);
         }),
         auth: {
@@ -257,6 +267,7 @@ vi.mock("../../lib/documentVersions", () => ({
 }));
 
 import { app } from "../../app";
+import * as llm from "../../lib/llm";
 import { resetStreamRunsForTests } from "../../lib/streamRuns";
 import { REVIEW_EDIT_FORBIDDEN } from "../../modules/tabular/tabular.service";
 
@@ -307,6 +318,19 @@ describe("tabular.routes", () => {
             received: new Set<number>(),
             missing: [],
         });
+    });
+
+    it("returns a coded, backend-owned 502 for a failed prompt provider", async () => {
+        const provider = vi.spyOn(llm, "completeText").mockRejectedValue(new Error("private provider failure"));
+        try {
+            const res = await request(app).post("/tabular-review/prompt").set(...AUTH).send({ title: "Name" });
+            expect(provider).toHaveBeenCalledOnce();
+            expect(res.status).toBe(502);
+            expect(res.body).toMatchObject({ code: "upstream_unavailable", reporting_owner: "backend" });
+            expect(JSON.stringify(res.body)).not.toContain("private provider failure");
+        } finally {
+            provider.mockRestore();
+        }
     });
 
     // ── GET /tabular-review/creators ──────────────────────────────────────
@@ -406,7 +430,7 @@ describe("tabular.routes", () => {
                 args: expect.objectContaining({ p_project_id: "p1", p_owner_user_id: "u2" }),
             });
             expect(supabaseState.rpcCalls).toContainEqual({
-                fn: "get_tabular_review_ids_overview",
+                fn: "get_tabular_review_ids_overview_after",
                 args: expect.objectContaining({ p_project_id: "p1", p_owner_user_id: "u2" }),
             });
         });
@@ -549,6 +573,10 @@ describe("tabular.routes", () => {
                 ],
                 error: null,
             };
+            supabaseState.tables.tabular_review_row_sources = {
+                data: [{ row_id: "row-1", document_id: "d1", sort_index: 0 }],
+                error: null,
+            };
             supabaseState.tables.tabular_review_rows = {
                 data: [
                     {
@@ -579,26 +607,12 @@ describe("tabular.routes", () => {
             expect(res.status).toBe(201);
             expect(res.body).toMatchObject({ id: "r9" });
 
-            const reviewInsert = supabaseState.inserts.find(
-                (i) => i.table === "tabular_reviews",
-            );
-            expect(reviewInsert?.payload).toMatchObject({
-                document_ids: ["d1"],
-                org_id: null,
+            expect(supabaseState.rpcCalls).toContainEqual({
+                fn: "save_tabular_selection", args: expect.objectContaining({
+                    p_patch: expect.objectContaining({ document_ids: ["d1"], org_id: null }),
+                    p_rows: [expect.objectContaining({ sources: ["d1"] })],
+                }),
             });
-            // Cells are created for accessible review rows × columns only (1 × 1).
-            const cellInsert = supabaseState.inserts.find(
-                (i) => i.table === "tabular_cells",
-            );
-            expect(cellInsert?.payload).toEqual([
-                {
-                    review_id: "r9",
-                    row_id: "row-1",
-                    document_id: "d1",
-                    column_index: 0,
-                    status: "pending",
-                },
-            ]);
         });
 
         it("groups project-folder documents into one review row", async () => {
@@ -675,60 +689,17 @@ describe("tabular.routes", () => {
                 });
 
             expect(res.status).toBe(201);
-      expect(
-        supabaseState.inserts.find((i) => i.table === "tabular_reviews")
-          ?.payload,
-      ).toMatchObject({ document_grouping: "folder" });
-      expect(
-        supabaseState.inserts.find((i) => i.table === "tabular_review_rows")
-          ?.payload,
-      ).toEqual([
-                    {
-                        review_id: "r10",
-                        label: "Contracts",
-                        row_type: "folder",
-                        folder_id: "f1",
-                        library_folder_id: null,
-                        document_id: null,
-                        sort_index: 0,
-                    },
-                    {
-                        review_id: "r10",
-                        label: "Loose.pdf",
-                        row_type: "document",
-                        folder_id: null,
-                        library_folder_id: null,
-                        document_id: "d3",
-                        sort_index: 1,
-                    },
-                ]);
-      expect(
-        supabaseState.inserts.find(
-          (i) => i.table === "tabular_review_row_sources",
-        )?.payload,
-      ).toEqual([
-                    { row_id: "row-folder", document_id: "d1", sort_index: 0 },
-                    { row_id: "row-folder", document_id: "d2", sort_index: 1 },
-                    { row_id: "row-document", document_id: "d3", sort_index: 0 },
-                ]);
-      expect(
-        supabaseState.inserts.find((i) => i.table === "tabular_cells")?.payload,
-      ).toEqual([
-                    {
-                        review_id: "r10",
-                        row_id: "row-folder",
-                        document_id: null,
-                        column_index: 0,
-                        status: "pending",
-                    },
-                    {
-                        review_id: "r10",
-                        row_id: "row-document",
-                        document_id: "d3",
-                        column_index: 0,
-                        status: "pending",
-                    },
-                ]);
+            expect(supabaseState.rpcCalls).toContainEqual({
+                fn: "save_tabular_selection", args: expect.objectContaining({
+                    p_patch: expect.objectContaining({ document_grouping: "folder" }),
+                    p_rows: [
+                        { position: 0, label: "Contracts", row_type: "folder", folder_id: "f1",
+                          library_folder_id: null, document_id: null, sources: ["d1", "d2"] },
+                        { position: 1, label: "Loose.pdf", row_type: "document", folder_id: null,
+                          library_folder_id: null, document_id: "d3", sources: ["d3"] },
+                    ],
+                }),
+            });
         });
 
         it("groups library file-folder documents into one review row", async () => {
@@ -795,37 +766,15 @@ describe("tabular.routes", () => {
                 });
 
             expect(res.status).toBe(201);
-            expect(
-                supabaseState.inserts.find(
-                    (insert) => insert.table === "tabular_review_rows",
-                )?.payload,
-            ).toEqual([
-                {
-                    review_id: "r11",
-                    label: "Precedents",
-                    row_type: "folder",
-                    folder_id: null,
-                    library_folder_id: "lf1",
-                    document_id: null,
-                    sort_index: 0,
-                },
-            ]);
-            expect(
-                supabaseState.inserts.find(
-                    (insert) => insert.table === "tabular_review_row_sources",
-                )?.payload,
-            ).toEqual([
-                {
-                    row_id: "row-library-folder",
-                    document_id: "d1",
-                    sort_index: 0,
-                },
-                {
-                    row_id: "row-library-folder",
-                    document_id: "d2",
-                    sort_index: 1,
-                },
-            ]);
+            expect(supabaseState.rpcCalls).toContainEqual({
+                fn: "save_tabular_selection", args: expect.objectContaining({
+                    p_patch: expect.objectContaining({ document_grouping: "folder" }),
+                    p_rows: [
+                        { position: 0, label: "Precedents", row_type: "folder", folder_id: null,
+                          library_folder_id: "lf1", document_id: null, sources: ["d1", "d2"] },
+                    ],
+                }),
+            });
         });
 
         it("returns 404 when project access is denied", async () => {
@@ -906,6 +855,10 @@ describe("tabular.routes", () => {
                 },
                 error: null,
             };
+            supabaseState.tables.tabular_review_row_sources = {
+                data: [{ row_id: "row-1", document_id: "d1", sort_index: 0 }],
+                error: null,
+            };
             supabaseState.tables.tabular_review_rows = {
                 data: [
                     {
@@ -963,6 +916,10 @@ describe("tabular.routes", () => {
                     document_ids: ["d1"],
                     columns_config: [],
                 },
+                error: null,
+            };
+            supabaseState.tables.tabular_review_row_sources = {
+                data: [{ row_id: "row-1", document_id: "d1", sort_index: 0 }],
                 error: null,
             };
             supabaseState.tables.tabular_review_rows = {
@@ -1159,9 +1116,11 @@ describe("tabular.routes", () => {
                 projectRole: "owner",
             });
         };
-        const movePayload = () =>
-            supabaseState.updates.find((u) => u.table === "tabular_reviews")
-                ?.payload as Record<string, unknown> | undefined;
+        const movePayload = () => {
+            const call = supabaseState.rpcCalls.find((c) => c.fn === "save_tabular_selection");
+            return (call?.args as { p_patch?: Record<string, unknown> } | undefined)?.p_patch
+                ?? supabaseState.updates.find((u) => u.table === "tabular_reviews")?.payload;
+        };
 
         it("400s moving an organization's review into a personal project", async () => {
             // What belongs to an organization stays in it: carried into
@@ -2057,6 +2016,10 @@ describe("tabular.routes", () => {
                 },
                 error: null,
             };
+            supabaseState.tables.tabular_review_row_sources = {
+                data: [{ row_id: "row-1", document_id: "d1", sort_index: 0 }],
+                error: null,
+            };
             supabaseState.tables.tabular_review_rows = {
                 data: [
                     {
@@ -2313,6 +2276,13 @@ describe("tabular.routes", () => {
         describe("replay narrowed to the attaching viewer's documents", () => {
             /** row-1 reads d1, row-2 reads d2; both extract until released. */
             function startTwoRowRun() {
+                supabaseState.tables.tabular_review_row_sources = {
+                    data: [
+                        { row_id: "row-1", document_id: "d1", sort_index: 0 },
+                        { row_id: "row-2", document_id: "d2", sort_index: 0 },
+                    ],
+                    error: null,
+                };
                 supabaseState.tables.tabular_review_rows = {
                     data: ["d1", "d2"].map((documentId, index) => ({
                         id: `row-${index + 1}`,
@@ -3243,6 +3213,26 @@ describe("tabular.routes", () => {
 
             held.release();
             await firstDone;
+        });
+
+        it("does not replay a live answer to a reader who lost source access", async () => {
+            const held = heldGeneration();
+            const first = send().then(res => res);
+            await held.started;
+            const turnId = await activeTurnId();
+            supabaseState.tables.tabular_review_chat_messages = {
+                data: [{ id: "m1", chat_id: "review-chat-1", source_document_ids: ["private"] }],
+                error: null,
+            };
+            filterAccessibleDocumentIds.mockResolvedValue([]);
+            const attached = request(app)
+                .get(`/tabular-review/r1/chats/review-chat-1/turn/${turnId}/stream`)
+                .set(...AUTH).then(res => res);
+            held.release();
+            await first;
+            const response = await attached;
+            expect(response.status).toBe(404);
+            expect(response.text).not.toContain("First");
         });
 
         it("refuses a viewer on attach and a non-creator on stop", async () => {

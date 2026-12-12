@@ -31,16 +31,13 @@ function friendlyDocumentError(reason: unknown): string {
     } catch {
         // Keep the original message.
     }
-    // The source-documents endpoint answers 400 only with a fixed sentence
-    // written for the reader: a connection to set up or fix in Settings.
-    const status = (reason as { status?: unknown }).status;
-    if (status === 400 && message.trim()) return message;
-    if (message.includes("429") || /rate limit|throttled/i.test(message)) {
-        const wait = message.match(/available in\s+(\d+)\s+seconds/i)?.[1];
-        return wait
-            ? `This source is temporarily rate limited. Please try again in about ${wait} seconds.`
-            : "This source is temporarily rate limited. Please try again shortly.";
+    // The source endpoint supplies fixed reader-facing details for a
+    // missing connection and provider throttling, including the retry delay.
+    const { status, code } = reason as { status?: unknown; code?: unknown };
+    if ((status === 400 || (status === 429 && code === "rate_limited")) && message.trim()) {
+        return message;
     }
+    if (status === 429) return "This source is temporarily rate limited. Please try again shortly.";
     return "Could not load this document. Please try again shortly.";
 }
 

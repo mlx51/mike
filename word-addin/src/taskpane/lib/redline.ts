@@ -53,6 +53,9 @@ export interface RedlineStreamProjection {
   protocolStarted: boolean;
 }
 
+export const WORD_EDIT_SEARCH_CHARS = 200;
+export const MAX_WORD_PARAGRAPH_CHARS = 10_000;
+
 const JSON_EDITS_OPEN = "<edits>";
 const JSON_EDITS_CLOSE = "</edits>";
 
@@ -110,8 +113,10 @@ function parseJsonStreamingEdit(
   let candidate: unknown;
   try {
     candidate = JSON.parse(value);
+    // Some legacy responses encode individual rows as JSON strings.
+    if (typeof candidate === "string") candidate = JSON.parse(candidate);
   } catch {
-    // A half-streamed object, not a fault: the next chunk completes it.
+    // Leave an incomplete card for a malformed row. Never repair legal text.
     return null;
   }
   if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
@@ -120,7 +125,10 @@ function parseJsonStreamingEdit(
   const row = candidate as Record<string, unknown>;
   if (row.type !== "edit_data" || row.kind !== "edit") return null;
   const original = typeof row.deleted_text === "string" ? row.deleted_text : "";
-  if (!original.trim() || original.length > 200) return null;
+  const limit = row.inserted_text === "" && row.occurrence !== "all"
+    ? MAX_WORD_PARAGRAPH_CHARS
+    : WORD_EDIT_SEARCH_CHARS;
+  if (!original.trim() || original.length > limit) return null;
 
   const hasReplacement = Object.prototype.hasOwnProperty.call(
     row,
@@ -167,293 +175,154 @@ function parseJsonStreamingEdit(
   };
 }
 
-/** Only expose objects after a delimiter proves they are valid array items. */
-function completedJsonObjects(value: string): {
-  objects: string[];
-  hasIncompleteObject: boolean;
-} {
-  const arrayStart = value.indexOf("[");
-  if (arrayStart < 0) return { objects: [], hasIncompleteObject: false };
-  const objects: string[] = [];
-  let inString = false;
-  let escaped = false;
-  let depth = 0;
-  let objectStart = -1;
-  let hasUnsealedObject = false;
-  for (let index = arrayStart + 1; index < value.length; index += 1) {
-    const character = value[index];
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (character === "\\" && inString) {
-      escaped = true;
-      continue;
-    }
-    if (character === '"') {
-      inString = !inString;
-      continue;
-    }
-    if (inString) continue;
-    if (character === "{") {
-      if (depth === 0) objectStart = index;
-      depth += 1;
-    } else if (character === "}" && depth > 0) {
-      depth -= 1;
-      if (depth === 0 && objectStart >= 0) {
-        let delimiterIndex = index + 1;
-        while (/\s/.test(value[delimiterIndex] ?? "")) delimiterIndex += 1;
-        const delimiter = value[delimiterIndex];
-        if (delimiter === "," || delimiter === "]") {
-          objects.push(value.slice(objectStart, index + 1));
-        } else {
-          hasUnsealedObject = true;
-        }
-        objectStart = -1;
-      }
-    }
-  }
-  return { objects, hasIncompleteObject: depth > 0 || hasUnsealedObject };
-}
-
-function hasJsonEditsProtocol(text: string): boolean {
-  if (/<EDITS>/i.test(text)) return true;
-  return partialTagStartAtEnd(text, JSON_EDITS_OPEN) >= 0;
-}
-
-function projectPlainStream(text: string): RedlineStreamProjection {
-  const visibleProse = normalizeVisibleProse(text);
-  return {
-    visibleProse,
-    edits: [],
-    safeEdits: [],
-    blockCount: 0,
-    segments: visibleProse ? [{ kind: "prose", text: visibleProse }] : [],
-    protocolStarted: false,
-  };
-}
-
-function projectJsonEditsStream(text: string): RedlineStreamProjection {
-  const lower = text.toLowerCase();
-  const openIndex = lower.indexOf(JSON_EDITS_OPEN);
-  if (openIndex < 0) {
-    const partialStart = partialTagStartAtEnd(text, JSON_EDITS_OPEN);
-    const prose = partialStart >= 0 ? text.slice(0, partialStart) : text;
-    const visibleProse = normalizeVisibleProse(prose);
-    return {
-      visibleProse,
-      edits: [],
-      safeEdits: [],
-      blockCount: 0,
-      segments: visibleProse ? [{ kind: "prose", text: visibleProse }] : [],
-      protocolStarted: true,
-    };
-  }
-
-  const valueStart = openIndex + JSON_EDITS_OPEN.length;
-  const closeIndex = lower.indexOf(JSON_EDITS_CLOSE, valueStart);
-  const jsonSource = text.slice(
-    valueStart,
-    closeIndex >= 0 ? closeIndex : undefined,
-  );
-  const prefix = normalizeVisibleProse(text.slice(0, openIndex));
-  const suffix =
-    closeIndex >= 0
-      ? normalizeVisibleProse(text.slice(closeIndex + JSON_EDITS_CLOSE.length))
-      : "";
-  const scanned = completedJsonObjects(jsonSource);
-  let objectValues: unknown[] = scanned.objects;
-  if (closeIndex >= 0) {
-    try {
-      const parsed = JSON.parse(jsonSource);
-      if (Array.isArray(parsed)) objectValues = parsed;
-    } catch {
-      // Valid delimited objects already streamed remain actionable.
-    }
-  }
-
-  const edits: StreamingRedlineEdit[] = [];
-  const safeEdits: RedlineEdit[] = [];
-  const seenSafeOriginals = new Set<string>();
-  for (const [blockIndex, value] of objectValues.entries()) {
-    const raw = typeof value === "string" ? value : JSON.stringify(value);
-    const edit = parseJsonStreamingEdit(raw, blockIndex);
-    if (!edit) {
-      edits.push({ blockIndex, original: "", sealed: false });
-      continue;
-    }
-    if (seenSafeOriginals.has(edit.original)) continue;
-    seenSafeOriginals.add(edit.original);
-    edits.push(edit);
-    safeEdits.push({
-      original: edit.original,
-      replacement: edit.replacement ?? "",
-      ...(edit.format ? { format: edit.format } : {}),
-      ...(edit.occurrence ? { occurrence: edit.occurrence } : {}),
-      ...(edit.reason ? { reason: edit.reason } : {}),
-    });
-  }
-
-  const segments: RedlineStreamSegment[] = [];
-  if (prefix) segments.push({ kind: "prose", text: prefix });
-  segments.push(...edits.map((edit) => ({ kind: "edit" as const, edit })));
-  const blockCount =
-    objectValues.length +
-    (closeIndex < 0 && scanned.hasIncompleteObject ? 1 : 0);
-  if (closeIndex < 0 && scanned.hasIncompleteObject) {
-    const provisional: StreamingRedlineEdit = {
-      blockIndex: objectValues.length,
-      original: "",
-      sealed: false,
-    };
-    edits.push(provisional);
-    segments.push({ kind: "edit", edit: provisional });
-  }
-  if (suffix) segments.push({ kind: "prose", text: suffix });
-
-  return {
-    visibleProse: normalizeVisibleProse(
-      [prefix, suffix].filter(Boolean).join("\n\n"),
-    ),
-    edits,
-    safeEdits,
-    blockCount,
-    segments,
-    protocolStarted: true,
-  };
-}
-
 let lastProjectionText: string | null = null;
 let lastProjection: RedlineStreamProjection | null = null;
 
 export function projectRedlineStream(text: string): RedlineStreamProjection {
   if (lastProjection && lastProjectionText === text) return lastProjection;
-  const projection = hasJsonEditsProtocol(text)
-    ? projectJsonEditsStream(text)
-    : projectPlainStream(text);
+  lastProjection = createRedlineStreamProjector().append(text);
   lastProjectionText = text;
-  lastProjection = projection;
-  return projection;
+  return lastProjection;
 }
 
 /**
- * Append-only parser owned by one streamed response. A partially received JSON
- * string is scanned once; sealed objects are parsed once. Snapshots remain
- * immutable so React can retain completed edit cards.
+ * One parser for both streamed and saved messages. Each array row owns an
+ * ordinal across all blocks, including invalid rows and repeated passages.
+ * Seal only at a top-level delimiter, never while receiving a JSON string.
  */
 export function createRedlineStreamProjector() {
   let text = "";
-  let open = -1;
   let cursor = 0;
-  let arrayStarted = false, inString = false, escaped = false;
-  let depth = 0, objectStart = -1, objectEnd = -1;
-  let invalidUnsealed = false, closed = false, rawCount = 0;
-  let prefix = "";
-  let suffixStart = -1;
-  let closedSegments: RedlineStreamSegment[] = [];
+  let prose = createProseNormalizer(0);
+  let committedProse = "";
+  let examined = 0;
+  let inBlock = false;
+  let rowStart = -1;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let arrayClosed = false;
+  let projection: RedlineStreamProjection = {
+    visibleProse: "", edits: [], safeEdits: [], segments: [],
+    blockCount: 0, protocolStarted: false,
+  };
   const edits: StreamingRedlineEdit[] = [];
   const safeEdits: RedlineEdit[] = [];
-  const originals = new Set<string>();
-  let projection = projectPlainStream("");
-  let scannedCharacters = 0;
-  // Prose before <edits> (or the whole answer when there is none) and prose
-  // after </edits> are normalized incrementally: re-normalizing the whole
-  // answer per SSE chunk made every prose stream O(n²).
-  const leadingProse = createProseNormalizer(0);
-  let trailingProse: ReturnType<typeof createProseNormalizer> | null = null;
-  let suffixLength = 0;
+  const segments: RedlineStreamSegment[] = [];
 
-  function snapshot(incomplete: boolean): RedlineStreamProjection {
-    const visibleEdits = [...edits];
-    if (incomplete) visibleEdits.push({ blockIndex: rawCount, original: "", sealed: false });
-    return {
-      visibleProse: prefix, edits: visibleEdits, safeEdits: [...safeEdits],
-      blockCount: rawCount + (incomplete ? 1 : 0), protocolStarted: true,
-      segments: [
-        ...(prefix ? [{ kind: "prose" as const, text: prefix }] : []),
-        ...visibleEdits.map(edit => ({ kind: "edit" as const, edit })),
-      ],
-    };
+  function sealRow(source: string) {
+    const blockIndex = edits.length;
+    const edit = parseJsonStreamingEdit(source, blockIndex);
+    const row = edit ?? { blockIndex, original: "", sealed: false };
+    edits.push(row);
+    segments.push({ kind: "edit", edit: row });
+    if (edit) {
+      safeEdits.push({
+        original: edit.original,
+        replacement: edit.replacement ?? "",
+        ...(edit.format ? { format: edit.format } : {}),
+        ...(edit.occurrence ? { occurrence: edit.occurrence } : {}),
+        ...(edit.reason ? { reason: edit.reason } : {}),
+      });
+    }
   }
+
+  function scanRows(end: number) {
+    for (; cursor < end; cursor++) {
+      examined++;
+      const char = text[cursor]!;
+      if (arrayClosed) continue;
+      if (rowStart < 0) {
+        if (char === "[") rowStart = cursor + 1;
+        else if (!/\s/.test(char)) {
+          // Reject the entire wrapper before any nested array can apply.
+          sealRow("");
+          arrayClosed = true;
+        }
+        continue;
+      }
+      if (escaped) { escaped = false; continue; }
+      if (inString && char === "\\") { escaped = true; continue; }
+      if (char === '"') { inString = !inString; continue; }
+      if (inString) continue;
+      if (depth === 0 && (char === "," || char === "]")) {
+        const source = text.slice(rowStart, cursor).trim();
+        if (source || char === ",") sealRow(source);
+        rowStart = cursor + 1;
+        arrayClosed = char === "]";
+      } else if (char === "{" || char === "[") depth++;
+      else if (char === "}" || char === "]") depth--;
+    }
+  }
+
+  const joinProse = (suffix: string) =>
+    committedProse && suffix ? committedProse + "\n\n" + suffix : committedProse || suffix;
+
   return {
     get projection() { return projection; },
-    get scannedCharacters() { return scannedCharacters + leadingProse.examined + (trailingProse?.examined ?? 0); },
+    get scannedCharacters() { return examined + prose.examined; },
     append(delta: string): RedlineStreamProjection {
-      const previousLength = text.length;
+      if (!delta) return projection;
       text += delta;
-      if (closed) {
-        const suffix = trailingProse!.feed(text, text.length);
-        // Unchanged visible prose keeps the same snapshot, so frame readers
-        // can short-circuit on identity.
-        if (suffix.length === suffixLength) return projection;
-        suffixLength = suffix.length;
-        // Both halves are already normalized (trimmed, no newline runs), so
-        // joining them needs no second normalization pass.
-        return projection = { ...projection,
-          visibleProse: prefix && suffix ? `${prefix}\n\n${suffix}` : prefix || suffix,
-          segments: [...closedSegments, ...(suffix ? [{ kind: "prose" as const, text: suffix }] : [])],
-        };
-      }
-      if (open < 0) {
-        const start = Math.max(0, previousLength - JSON_EDITS_OPEN.length + 1);
-        const found = text.slice(start).toLowerCase().indexOf(JSON_EDITS_OPEN);
-        if (found < 0) {
-          // A trailing "<", "<ed", ... may become the protocol tag: hold it
-          // back from the visible prose, exactly as projectJsonEditsStream does.
-          const partialStart = partialTagStartAtEnd(text, JSON_EDITS_OPEN);
-          const protocolStarted = partialStart >= 0;
-          const visibleProse = leadingProse.feed(text, protocolStarted ? partialStart : text.length);
-          if (projection.visibleProse.length === visibleProse.length && projection.protocolStarted === protocolStarted) return projection;
-          return projection = {
-            visibleProse, edits: [], safeEdits: [], blockCount: 0, protocolStarted,
-            segments: visibleProse ? [{ kind: "prose", text: visibleProse }] : [],
-          };
+      let suffix = "";
+      let partial = false;
+      while (cursor < text.length) {
+        if (!inBlock) {
+          const start = text.slice(cursor).search(/<edits>/i);
+          if (start < 0) {
+            const held = partialTagStartAtEnd(text, JSON_EDITS_OPEN);
+            partial = held >= cursor;
+            cursor = partial ? held : text.length;
+            suffix = prose.feed(text, cursor);
+            break;
+          }
+          const prefix = prose.feed(text, cursor + start);
+          if (prefix) segments.push({ kind: "prose", text: prefix });
+          committedProse = joinProse(prefix);
+          examined += prose.examined;
+          prose = createProseNormalizer(0);
+          cursor += start + JSON_EDITS_OPEN.length;
+          inBlock = true;
+          depth = 0;
+          rowStart = -1;
+          inString = escaped = arrayClosed = false;
         }
-        open = start + found;
-        prefix = normalizeVisibleProse(text.slice(0, open));
-        cursor = open + JSON_EDITS_OPEN.length;
-      }
-      const closeStart = Math.max(open + JSON_EDITS_OPEN.length, previousLength - JSON_EDITS_CLOSE.length + 1);
-      const closeOffset = text.slice(closeStart).toLowerCase().indexOf(JSON_EDITS_CLOSE);
-      if (closeOffset >= 0) {
-        closed = true;
-        suffixStart = closeStart + closeOffset + JSON_EDITS_CLOSE.length;
-        // One final parse preserves validation of the entire array, including
-        // malformed/non-object entries that the streaming scanner won't seal.
-        projection = projectJsonEditsStream(text);
-        trailingProse = createProseNormalizer(suffixStart);
-        suffixLength = trailingProse.feed(text, text.length).length;
-        const hasSuffix = suffixLength > 0;
-        closedSegments = hasSuffix ? projection.segments.slice(0, -1) : projection.segments;
-        return projection;
-      }
-      const previousCount = rawCount;
-      const wasIncomplete = depth > 0 || objectEnd >= 0 || invalidUnsealed;
-      for (; cursor < text.length; cursor++) {
-        scannedCharacters++;
-        const character = text[cursor]!;
-        if (!arrayStarted) { if (character === "[") arrayStarted = true; continue; }
-        if (objectEnd >= 0 && !/\s/.test(character)) {
-          if (character === "," || character === "]") {
-            const edit = parseJsonStreamingEdit(text.slice(objectStart, objectEnd + 1), rawCount++);
-            if (!edit) edits.push({ blockIndex: rawCount - 1, original: "", sealed: false });
-            else if (!originals.has(edit.original)) {
-              originals.add(edit.original); edits.push(edit);
-              safeEdits.push({ original: edit.original, replacement: edit.replacement ?? "", ...(edit.format ? { format: edit.format } : {}), ...(edit.occurrence ? { occurrence: edit.occurrence } : {}), ...(edit.reason ? { reason: edit.reason } : {}) });
-            }
-          } else invalidUnsealed = true;
-          objectStart = -1; objectEnd = -1;
+        const close = text.slice(cursor).search(/<\/edits>/i);
+        if (close < 0) {
+          const held = partialTagStartAtEnd(text, JSON_EDITS_CLOSE);
+          scanRows(held >= cursor ? held : text.length);
+          break;
         }
-        if (escaped) { escaped = false; continue; }
-        if (character === "\\" && inString) { escaped = true; continue; }
-        if (character === '"') { inString = !inString; continue; }
-        if (inString) continue;
-        if (character === "{") { if (depth === 0) objectStart = cursor; depth++; }
-        else if (character === "}" && depth > 0) { depth--; if (depth === 0 && objectStart >= 0) objectEnd = cursor; }
+        scanRows(cursor + close);
+        // A closed but malformed block needs a visible incomplete card
+        // even when no object reached a delimiter.
+        if (!arrayClosed) sealRow("");
+        cursor += JSON_EDITS_CLOSE.length;
+        inBlock = false;
+        prose = createProseNormalizer(cursor);
       }
-      const incomplete = depth > 0 || objectEnd >= 0 || invalidUnsealed;
-      if (projection.protocolStarted && previousCount === rawCount && wasIncomplete === incomplete) return projection;
-      return projection = snapshot(incomplete);
+
+      const incomplete = inBlock && depth > 0;
+      const visibleProse = joinProse(suffix);
+      const protocolStarted = partial || inBlock || segments.length > 0;
+      const blockCount = edits.length + Number(incomplete);
+      if (projection.visibleProse === visibleProse &&
+          projection.protocolStarted === protocolStarted &&
+          projection.blockCount === blockCount &&
+          projection.edits[edits.length - 1] === edits.at(-1)) return projection;
+
+      const visibleEdits = [...edits];
+      const visibleSegments = [...segments];
+      if (incomplete) {
+        const pending = { blockIndex: edits.length, original: "", sealed: false };
+        visibleEdits.push(pending);
+        visibleSegments.push({ kind: "edit", edit: pending });
+      }
+      if (suffix) visibleSegments.push({ kind: "prose", text: suffix });
+      return projection = {
+        visibleProse, protocolStarted, blockCount,
+        edits: visibleEdits, safeEdits: [...safeEdits], segments: visibleSegments,
+      };
     },
   };
 }

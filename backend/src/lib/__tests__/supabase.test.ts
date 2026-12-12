@@ -25,6 +25,7 @@ describe("createServerSupabase", () => {
       process.env.SUPABASE_URL,
       process.env.SUPABASE_SECRET_KEY,
       {
+        global: { fetch: expect.any(Function) },
         auth: {
           persistSession: false,
           autoRefreshToken: false,

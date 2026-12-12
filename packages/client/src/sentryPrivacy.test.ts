@@ -1,6 +1,6 @@
 import { eventBudget } from "./sentryVolume";
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { identifyApplicationError, diagnosticEnvelope, diagnosticErrorTags, diagnosticEvent, diagnosticRoute, privacyBoundaryIntegration, retainExceptionTypes } from './sentryPrivacy';
+import { carryClassification, classificationOf, identifyApplicationError, diagnosticEnvelope, diagnosticErrorTags, diagnosticEvent, diagnosticRoute, privacyBoundaryIntegration, retainExceptionTypes } from './sentryPrivacy';
 
 const id = '8f1c2a3e-1234-4bcd-9e0f-1234567890ab';
 const eventId = '1234567890abcdef1234567890abcdef';
@@ -345,9 +345,21 @@ it('retains provider categories and retry status without response bodies or cred
   expect(diagnosticErrorTags(cyclic)).toEqual({});
 });
 
+it('reads back a carried classification, and only its fixed vocabulary', () => {
+  const original = { name: 'AI_APICallError', statusCode: 400, message: 'prompt is too long: PRIVATE_', data: { error: { type: 'invalid_request_error' } } };
+  const classification = classificationOf(original)!;
+  expect(classification).toEqual({ provider_error: 'api_call', provider_error_type: 'invalid_request_error', provider_reason: 'prompt_too_long', dependency_status: 400 });
+  expect(diagnosticErrorTags({ cause: carryClassification(new Error('fixed'), classification) })).toEqual(classification);
+  expect(classificationOf(new Error('nothing to say'))).toBeUndefined();
+  const forged = carryClassification(new Error('fixed'), { provider_error_type: 'PRIVATE_type', provider_reason: 'PRIVATE_reason', failure_code: 'PRIVATE_code', dependency_status: 99, error_kind: 'private.kind' });
+  expect(diagnosticErrorTags(forged)).toEqual({});
+});
+
 it('allows only bounded network context and known model endpoints', () => {
   expect(diagnosticEvent({ tags: { network_state: 'offline', request_origin: 'cross-origin' } }).tags).toEqual({ network_state: 'offline', request_origin: 'cross-origin' });
   expect(diagnosticEvent({ tags: { network_state: 'private-network', request_origin: 'https://private.example', provider_error: 'private' } }).tags).toEqual({});
+  expect(diagnosticEvent({ tags: { request_elapsed: 'lt_100ms', visible_for: 'hidden' } }).tags).toEqual({ request_elapsed: 'lt_100ms', visible_for: 'hidden' });
+  expect(diagnosticEvent({ tags: { request_elapsed: '1234ms', visible_for: 42 } }).tags).toEqual({});
   for (const operation of ['configured', 'ollama', 'openrouter', 'vercel', 'opencode-go']) {
     expect(diagnosticRoute(`/api/models/${operation}?key=private`)).toBe(`/api/models/${operation}`);
   }
@@ -402,6 +414,8 @@ it('groups a pinned unreachable-dependency condition as one issue per cause', ()
   // Unknown caller fingerprints keep the default, code-location grouping.
   expect((diagnosticEvent({ fingerprint: ['PRIVATE_TEXT'], tags: { component: 'api-gateway' } }).fingerprint as string[])[0]).toBe('{{ default }}');
   expect(diagnosticEvent({ tags: { error_code: 'upstream_unavailable', failure_code: 'EHOSTUNREACH' } }).tags).toEqual({ error_code: 'upstream_unavailable', failure_code: 'EHOSTUNREACH' });
+  expect(diagnosticEvent({ tags: { response_kind: 'non_json' } }).tags).toEqual({ response_kind: 'non_json' });
+  expect(diagnosticEvent({ tags: { response_kind: 'private body' } }).tags).not.toHaveProperty('response_kind');
   // Migrations not applied: the backend answers 503 schema_out_of_date.
   expect(diagnosticEvent({ tags: { error_code: 'schema_out_of_date' } }).tags).toEqual({ error_code: 'schema_out_of_date' });
 });
@@ -561,4 +575,39 @@ it('groups a misconfigured gateway as one issue per cause, whatever the route', 
   expect(session.tags).toMatchObject({ failure_code: 'api_base_url_missing' });
   expect(gateway('POST', '/chat').fingerprint).toEqual(session.fingerprint);
   expect(gateway('GET', '/auth/session', 'api_base_url_invalid').fingerprint).not.toEqual(session.fingerprint);
+});
+
+describe('browser failure diagnostics', () => {
+  it.each([
+    [new Error('Minified React error #418; visit https://example.test/?args[]=PRIVATE'), 'react_418'],
+    [Object.assign(new Error('Loading chunk PRIVATE failed'), { name: 'ChunkLoadError' }), 'ChunkLoadError'],
+    [new Error('ChunkLoadError: PRIVATE'), 'ChunkLoadError'],
+    [new ReferenceError('OfficeRuntime is not defined'), 'undefined_OfficeRuntime'],
+    [new ReferenceError('PRIVATE_IDENTIFIER is not defined'), 'undefined_identifier'],
+  ] as const)('keeps only an allowlisted classification for %s', (error, failure_code) => {
+    const out = diagnosticEvent({ tags: diagnosticErrorTags(error) });
+    expect(out.tags).toEqual({ failure_code });
+    expect(out.fingerprint).toContain(failure_code);
+    expect(JSON.stringify(out)).not.toContain('PRIVATE');
+  });
+
+  it('rejects arbitrary identifiers, unbounded numbers and similar prose', () => {
+    expect(diagnosticEvent({ tags: { failure_code: 'undefined_PRIVATE' } }).tags).toEqual({});
+    expect(diagnosticErrorTags(new Error('Minified React error #123456; visit PRIVATE'))).toEqual({});
+    expect(diagnosticErrorTags(new Error('OfficeRuntime is not defined'))).toEqual({});
+  });
+
+  it('splits only stackless events by source and runtime', () => {
+    const fingerprint = (capture_source: string, runtime: string, filename?: string) =>
+      diagnosticEvent({
+        tags: { capture_source, runtime },
+        exception: { values: [{ type: 'Error', stacktrace: { frames: [{ filename }] } }] },
+      }).fingerprint;
+    expect(fingerprint('console', 'browser')).not.toEqual(fingerprint('unhandled', 'browser'));
+    expect(fingerprint('console', 'browser')).not.toEqual(fingerprint('console', 'server'));
+    expect(fingerprint('console', 'browser', '200.js')).toEqual(fingerprint('console', 'browser'));
+    expect(fingerprint('console', 'browser', 'src/app.ts')).toEqual(fingerprint('unhandled', 'server', 'src/app.ts'));
+    expect(diagnosticEvent({ tags: { capture_source: 'console', runtime: 'browser' }, fingerprint: ['api-unreachable'] }).fingerprint)
+      .toEqual(['api-unreachable', 'application', '']);
+  });
 });

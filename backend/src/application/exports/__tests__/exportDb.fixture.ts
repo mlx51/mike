@@ -26,6 +26,10 @@ export function makeExportDb(
                 orders.push([col, options?.ascending !== false]);
                 return builder;
             },
+            range: (from: number, to: number) => {
+                rows = rows.slice(from, to + 1);
+                return builder;
+            },
             limit: (count: number) => {
                 limit = count;
                 return builder;

@@ -7,9 +7,12 @@ import type { Db } from "../../lib/supabase";
 export type { Db };
 /** Trusted internal delete: callers must establish document access first.
  * Cascading version triggers capture all cleanup keys before rows disappear. */
-export async function deleteDocumentAndVersionFiles(db: Db, documentId: string) {
+export async function deleteDocumentAndVersionFiles(db: Db, documentId: string, expectedVersionId?: string) {
     const keys = await captureInlineDocumentCleanup(db, { documentIds: [documentId] });
-    const result = await db.from("documents").delete().eq("id", documentId);
+    const deletion = db.from("documents").delete().eq("id", documentId);
+    // A new version may have landed while a move committed its target.
+    // Keep the newer source in that case, leaving the completed copy alone.
+    const result = await (expectedVersionId ? deletion.eq("current_version_id", expectedVersionId) : deletion);
     if (!result.error) await completeInlineDocumentCleanup(db, keys);
     return result;
 }

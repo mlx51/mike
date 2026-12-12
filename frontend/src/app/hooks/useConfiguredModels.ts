@@ -63,11 +63,11 @@ export function clearConfiguredModels(): void {
     listeners.forEach((listener) => listener());
 }
 
-export function useConfiguredModels(): ConfiguredModelOption[] {
-    const [models, setModels] = useState<ConfiguredModelOption[]>(cache ?? []);
+export function useConfiguredModels(): ConfiguredModelOption[] | null {
+    const [models, setModels] = useState<ConfiguredModelOption[] | null>(cache);
 
     useEffect(() => {
-        const update = () => setModels(cache ?? []);
+        const update = () => setModels(cache);
         listeners.add(update);
         // Use the shared catalog while it is fresh. Invalidation is the
         // provider's job: UserProfileProvider clears/refreshes it on every
@@ -87,4 +87,8 @@ export function useConfiguredModels(): ConfiguredModelOption[] {
     }, []);
 
     return models;
+}
+
+export function retryConfiguredModels(): void {
+    void refreshConfiguredModels();
 }

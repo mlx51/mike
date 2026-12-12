@@ -1,3 +1,4 @@
+import type { TRCitationAnnotation } from "@/app/lib/mikeApi";
 /**
  * Optimistic updates in the review view are reverted when a save fails.
  * These tests pin the part that is easy to get wrong: a revert (and the
@@ -40,6 +41,7 @@ const { tableProps } = vi.hoisted(() => ({
             columns: ColumnConfig[];
             cells: TabularCell[];
             cellStore: ReviewCellStore;
+            highlightedCell: { colIdx: number; rowIdx: number } | null;
             rows: TabularReviewRow[];
             onUpdateColumn: (column: ColumnConfig) => void;
             onDeleteColumn: (columnIndex: number) => void;
@@ -80,7 +82,18 @@ vi.mock("./TRSkillModal", () => ({
     TRSkillModal: ({ onApply }: { onApply: (skill: unknown) => void }) =>
         <button onClick={() => onApply({ metadata: {title: "New skill"}, columns_config: [{index: 0, name: "New column", prompt: "new?"}] })}>Apply test skill</button>,
 }));
-vi.mock("./TRChatPanel", () => ({ TRChatPanel: () => <div /> }));
+vi.mock("./TRChatPanel", () => ({
+    TRChatPanel: ({ onCitationClick }: { onCitationClick: (citation: TRCitationAnnotation) => void }) =>
+        <button onClick={() => onCitationClick({
+            type: "tabular_citation", ref: 1, row_index: 0, col_index: 0,
+            row_id: "row", column_index: 0, cell_id: "row-0",
+            doc_name: "row", col_name: "Parties", quote: "Old answer",
+        })}>Open old citation</button>,
+}));
+vi.mock("./AddColumnModal", () => ({
+    AddColumnModal: ({ open, onAdd }: { open: boolean; onAdd: (columns: ColumnConfig[]) => void }) =>
+        open && <button onClick={() => onAdd([columnB])}>Add replacement column</button>,
+}));
 vi.mock("./TRSidePanel", () => ({ TRSidePanel: () => <div /> }));
 function ObservedTestCell({ cell, store }: { cell: TabularCell; store: ReviewCellStore }) {
     const current = useSyncExternalStore(
@@ -236,6 +249,39 @@ describe("TRView optimistic reverts", () => {
         expect(await screen.findByTestId("col-0")).toHaveTextContent("Parties");
         return tableProps.current!;
     }
+
+    it("drops old answers and refuses old citations when a new column reuses an index", async () => {
+        const user = userEvent.setup();
+        vi.mocked(updateTabularReview).mockImplementation(async (_id, patch) => ({ ...detail().review, ...patch }));
+        vi.mocked(getTabularReview).mockResolvedValue(detail({
+            columns: [columnA], rows: [makeRow("row")], cells: [makeCell("row", "Old answer")],
+        }));
+        await renderView();
+        expect(screen.getByText("Old answer")).toBeVisible();
+        await act(async () => { tableProps.current!.onDeleteColumn(0); });
+        expect(screen.queryByTestId("col-0")).toBeNull();
+        expect(tableProps.current!.cells).toEqual([]);
+        expect(tableProps.current!.cellStore.get("row", 0)).toBeUndefined();
+        await user.click(screen.getByText("Add Columns"));
+        await user.click(screen.getByText("Add replacement column"));
+        expect(screen.getByTestId("col-0")).toHaveTextContent("Term");
+        expect(tableProps.current!.cellStore.get("row", 0)?.status).toBe("pending");
+        await user.click(screen.getByTitle("Open chat"));
+        await user.click(screen.getByText("Open old citation"));
+        expect(screen.getByText("Cited cell unavailable")).toBeVisible();
+        expect(tableProps.current!.highlightedCell).toBeNull();
+    });
+
+    it("still follows a citation to its original cell while a rerun is pending", async () => {
+        const user = userEvent.setup();
+        vi.mocked(getTabularReview).mockResolvedValue(detail({
+            columns: [columnA], rows: [makeRow("row")], cells: [makeCell("row", null)],
+        }));
+        await renderView();
+        await user.click(screen.getByTitle("Open chat"));
+        await user.click(screen.getByText("Open old citation"));
+        expect(tableProps.current!.highlightedCell).toEqual({ colIdx: 0, rowIdx: 0 });
+    });
 
     it("keeps a concurrent column edit when another column's save fails", async () => {
         const first = deferred<unknown>();

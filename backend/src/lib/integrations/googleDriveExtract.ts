@@ -11,6 +11,7 @@ let activeParsers = 0;
 export async function extractGoogleDriveBinary(
     filename: string,
     mimeType: string,
+    maxTextChars: number,
 ): Promise<string> {
     if (activeParsers >= 2) {
         throw new GoogleDriveUserError(
@@ -61,7 +62,7 @@ export async function extractGoogleDriveBinary(
                 finish(typeof text === "string" ? text : undefined);
             });
             child.send(
-                { filename, mimeType, expandedBytes: limits.expandedBytes },
+                { filename, mimeType, maxTextChars, expandedBytes: limits.expandedBytes },
                 (error) => {
                     if (error) finish();
                 },

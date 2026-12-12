@@ -6,7 +6,9 @@ vi.mock("../../../../../lib/documentVersions", async load => ({ ...await load<ob
 vi.mock("../../../../../lib/documentTextCache", async load => ({ ...await load<object>(), loadVersionTextState: mocks.text }));
 vi.mock("../../../../documents/documents.service", async load => ({ ...await load<object>(), loadCurrentVersionBytes: mocks.bytes }));
 vi.mock("../../../../../lib/extraction/isolated", async load => ({ ...await load<object>(), withExtractionRequest: (work: (extract: typeof mocks.extract) => unknown) => work(mocks.extract) }));
-import { readDocumentContent } from "../documentOps";
+import { ExtractionBusyError, ExtractionParseError } from "../../../../../lib/extraction/isolated";
+import { runToolCalls } from "../toolDispatcher";
+import { type TurnReadState, findInDocumentContent, readDocumentContent } from "../documentOps";
 const index: DocIndex = { D1: { document_id: "doc", filename: "test.docx", version_id: "version" } };
 const store = (): DocStore => new Map([["D1", { storage_path: "source", filename: "test.docx", file_type: "docx" }]]);
 beforeEach(() => {
@@ -39,4 +41,39 @@ it("keeps turn caches separate", async () => {
   await readDocumentContent("D1", store(), () => {}, index, {} as Db);
   await readDocumentContent("D1", store(), () => {}, index, {} as Db);
   expect(mocks.text).toHaveBeenCalledTimes(2);
+});
+
+it.each(["read_document", "fetch_documents"])("leaves failed %s reads retryable in the same turn", async name => {
+  mocks.text.mockResolvedValue(null);
+  mocks.extract.mockRejectedValueOnce(new ExtractionBusyError());
+  const docs = store();
+  const turnReads: TurnReadState = new Map();
+  const run = () => runToolCalls(
+    [{ id: "call", function: { name, arguments: JSON.stringify({ doc_id: "D1", doc_ids: ["D1"] }) } }],
+    docs, "user", {} as Db, () => {}, undefined, undefined, index, undefined, turnReads,
+  );
+  const first = await run();
+  expect(first.toolResults[0]).toMatchObject({ content: expect.stringContaining("busy") });
+  const retry = await run();
+  expect(retry.toolResults[0]).toMatchObject({ content: expect.stringContaining("Parsed contract") });
+  expect(first.docsRead).toEqual([]);
+  expect(turnReads.size).toBe(1);
+});
+
+it("reports a busy extractor instead of searching the error message", async () => {
+  mocks.text.mockResolvedValue(null);
+  mocks.extract.mockRejectedValueOnce(new ExtractionBusyError());
+  const result = await findInDocumentContent({
+    docLabel: "D1", query: "indemnity", docStore: store(), write: () => {}, docIndex: index, db: {} as Db,
+  });
+  expect(JSON.parse(result)).toMatchObject({ ok: false, error: expect.stringContaining("busy") });
+});
+
+it("reports unreadable PDFs without exposing the parser error to the model", async () => {
+  mocks.text.mockResolvedValue(null);
+  mocks.extract.mockRejectedValueOnce(new ExtractionParseError("extraction.pdf_parse_failed", "private details"));
+  const docs = store();
+  docs.set("D1", { filename: "protected.pdf", file_type: "pdf", storage_path: "source" });
+  await expect(readDocumentContent("D1", docs, () => {}, index, {} as Db))
+    .rejects.toThrow("This PDF could not be read. It may be password-protected or damaged.");
 });

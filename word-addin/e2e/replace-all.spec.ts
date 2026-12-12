@@ -55,7 +55,7 @@ async function applyReviewProposal(page: Page): Promise<void> {
   await apply.click();
 }
 
-async function mockPersistedChat(addin: Addin): Promise<void> {
+async function mockPersistedChat(addin: Addin, count: number): Promise<void> {
   await addin.mockChatStream([REPLACE_ALL_BLOCK], {
     chatId: CHAT_ID,
     assistantMessageId: ASSISTANT_MESSAGE_ID,
@@ -89,8 +89,8 @@ async function mockPersistedChat(addin: Addin): Promise<void> {
             apply_mode: "approval",
             apply_status: "applied",
             resolution_status: null,
-            matched_occurrences: 3,
-            applied_occurrences: 3,
+            matched_occurrences: count,
+            applied_occurrences: count,
           },
         ],
         created_at: "2026-08-19T00:00:01Z",
@@ -208,8 +208,9 @@ test("a replace-all card survives a task-pane reload and still resolves all occu
   addin,
   page,
 }) => {
-  await mockPersistedChat(addin);
-  await addin.gotoTaskpane({ documentText: DOC_TEXT });
+  const count = 20;
+  await mockPersistedChat(addin, count);
+  await addin.gotoTaskpane({ documentText: "Acme Corp. ".repeat(count) });
   await addin.expectAuthedShell();
 
   await page
@@ -223,7 +224,9 @@ test("a replace-all card survives a task-pane reload and still resolves all occu
   // One hidden bookmark per applied occurrence.
   await expect
     .poll(async () => (await addin.wordDocument()).bookmarks.length)
-    .toBe(3);
+    .toBe(count);
+  // A failed settings save can leave the bookmarks without an index.
+  await addin.removeWordDocumentSetting("mike.wordEditAnchors.v1");
 
   // Reloading destroys every Office.js proxy and React ref; only the mock
   // Word document (bookmarks, revisions, settings) survives.
@@ -239,15 +242,11 @@ test("a replace-all card survives a task-pane reload and still resolves all occu
   await expect(accept).toHaveCount(1);
   await accept.click();
   await expect(page.getByText("Accepted.", { exact: true })).toBeVisible();
-  expect((await addin.wordCalls()).acceptedChanges).toEqual([
-    WRITE,
-    WRITE,
-    WRITE,
-  ]);
+  expect((await addin.wordCalls()).acceptedChanges).toEqual(Array(count).fill(WRITE));
 });
 
 
-test("replace-all keeps reverse host order, saves once per pass, and stops at fifty", async ({ addin, page }) => {
+test("replace-all keeps reverse host order, saves once per pass, and applies every match beyond fifty", async ({ addin, page }) => {
   const text = Array.from({ length: 51 }, () => "Acme Corp").join(". ");
   await addin.mockChatStream([REPLACE_ALL_BLOCK]);
   await addin.gotoTaskpane({ documentText: text });
@@ -257,13 +256,13 @@ test("replace-all keeps reverse host order, saves once per pass, and stops at fi
   await expect(page.getByRole("button", { name: "Apply", exact: true })).toBeVisible();
   const savesBefore = (await addin.wordCalls()).settingsSaves;
   await applyReviewProposal(page);
-  await expect(page.getByText(/Applied 50 of 51 occurrences/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "Accept", exact: true })).toBeVisible();
   const calls = await addin.wordCalls();
-  expect(calls.replacementPositions).toEqual(Array.from({ length: 50 }, (_, i) => `Acme Corp#${50 - i}`));
-  expect(calls.trackedChanges).toHaveLength(50);
+  expect(calls.replacementPositions).toEqual(Array.from({ length: 51 }, (_, i) => `Acme Corp#${50 - i}`));
+  expect(calls.trackedChanges).toHaveLength(51);
   // Document-local durable markers still survive each host call; batching
   // anchors and replay IDs removes the old second whole-settings save.
-  expect(calls.settingsSaves - savesBefore).toBeLessThanOrEqual(50);
+  expect(calls.settingsSaves - savesBefore).toBeLessThanOrEqual(51);
   expect(calls.acceptedChanges).toEqual([]);
 });
 

@@ -21,7 +21,7 @@ beforeEach(() => {
 async function warmAndCold(bytes: ArrayBuffer, fileType: string) {
     const indexed = await extractDocumentText(bytes, fileType);
     mocks.download.mockResolvedValue(bytes);
-    const row = { id: "row", document_id: "doc" } as ReviewRow;
+    const row = { id: "row", document_id: "doc", source_document_ids: ["doc"] } as ReviewRow;
     const db = () => scriptedDb([{ table: "documents", data: [{ id: "doc", filename: `source.${fileType}`, storage_path: "source", current_version_id: "v", file_type: fileType }] }]).db;
     mocks.state.mockResolvedValue({ revision: "r", text: null, textlessPageCount: 0 });
     const cold = await loadRowDocumentText(db(), row);

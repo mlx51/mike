@@ -26,6 +26,7 @@ import type { TextExtractionCache } from "../../lib/textExtractionCache";
 // lease itself.
 
 import { ExtractionParseError } from "../../lib/extraction/failure";
+import { claimMissingCells, type CellPosition } from "./tabular.cellGrid";
 import { AppError } from "../../lib/appError";
 import { reportError } from "../../lib/observability/sentry";
 import { ExtractionBusyError, ExtractionLimitError } from "../../lib/extraction/limits";
@@ -160,10 +161,14 @@ export async function extractRowColumns(args: {
     try {
         markdown = await loadRowDocumentText(db, row, args.textCache);
     } catch (error) {
-        if (!(error instanceof ExtractionLimitError || error instanceof ExtractionBusyError || error instanceof ExtractionParseError)) throw error;
         if (abortSignal?.aborted) return untouched();
-        if (error instanceof ExtractionParseError && args.reportFailure !== false) {
-            reportError(error, { level: "warning", tags: { operation: "tabular.row", stage: "source-parse" } });
+        if (args.reportFailure !== false && !(error instanceof ExtractionLimitError || error instanceof ExtractionBusyError)) {
+            if (error instanceof ExtractionParseError)
+                reportError(error, { level: "warning", tags: { operation: "tabular.row", stage: "source-parse" } });
+            else
+                reportError(new AppError("extraction.failed", "Tabular source document load failed", { cause: error }), {
+                    extra: { row_id: row.id },
+                });
         }
         // Fail this row without asking the model to answer from an empty source.
         return { processed, received: new Set(), missing: processed.map((col) => col.index), error };
@@ -184,25 +189,18 @@ export async function extractRowColumns(args: {
     // for a run that still owns its cells this matches, and for one that has
     // been superseded it matches nothing.
     //
-    // Two writes per row (one update over the existing cells, one insert of
-    // the new ones) rather than one round trip per column before the model
+    // Two writes per row (one update over the existing cells, one RPC to
+    // claim any missing ones) rather than one round trip per column before the model
     // is even called; a row has at most one cell per column, so the id list
     // is bounded by the column count.
     const existingIds: string[] = [];
-    const inserts: Record<string, unknown>[] = [];
+    const unclaimed: CellPosition[] = [];
     for (const col of processed) {
         await sink.generating(row.id, col.index);
         const existing = existingByColumn.get(col.index);
         if (existing?.id) existingIds.push(existing.id as string);
         else
-            inserts.push({
-                review_id: reviewId,
-                row_id: row.id,
-                document_id: row.document_id,
-                column_index: col.index,
-                status: "generating",
-                generation_id: generationId ?? null,
-            });
+            unclaimed.push({ row_id: row.id, column_index: col.index });
     }
     if (existingIds.length) {
         const markQuery = db
@@ -217,7 +215,8 @@ export async function extractRowColumns(args: {
             ? markQuery.eq("generation_id", generationId)
             : markQuery);
     }
-    if (inserts.length) await db.from("tabular_cells").insert(inserts);
+    if (unclaimed.length)
+        await claimMissingCells(db, reviewId, generationId ?? null, unclaimed, "generating");
 
     // One LLM call for all outstanding columns; persist + announce each result.
     const received = new Set<number>();

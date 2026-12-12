@@ -127,15 +127,13 @@ export const TRTable = forwardRef<TRTableHandle, Props>(function TRTable(
         }
     }
 
-    const sortedColumns = useMemo(() => [...columns].sort((a, b) => a.index - b.index), [columns]);
-    const columnPositions = useMemo(() => new Map(sortedColumns.map((column, index) => [column.index, index])), [sortedColumns]);
     const documentsById = useMemo(() => new Map(documents.map((document) => [document.id, document])), [documents]);
     const cellsByRow = useMemo(() => indexReviewCells(cells), [cells]);
     const selectedRows = useIdSet(selectedRowIds);
     const firstColumnLabel =
         documentGrouping === "folder" ? "Folder / Document" : "Document";
     const totalContentWidth =
-        DOC_COL_W_PX + sortedColumns.length * DATA_COL_W_PX + 32;
+        DOC_COL_W_PX + columns.length * DATA_COL_W_PX + 32;
     const skeletonContentWidth =
         DOC_COL_W_PX + SKELETON_COLS * DATA_COL_W_PX + 32;
     useImperativeHandle(ref, () => ({
@@ -143,25 +141,15 @@ export const TRTable = forwardRef<TRTableHandle, Props>(function TRTable(
             const container = scrollContainerRef.current;
             if (!container) return;
 
-            // Vertical: find actual row via DOM (handles variable row heights)
-            const allRows = container.querySelectorAll<HTMLElement>(
-                ":scope > div.flex.min-w-full",
-            );
-            const targetRow = allRows[rowIdx];
-            if (targetRow) {
-                container.scrollTo({
-                    top: Math.max(0, targetRow.offsetTop - 40),
-                    behavior: "smooth",
-                });
-            }
-
-            // Horizontal: fixed column widths — center the target column in view
-            const targetScrollLeft =
-                STICKY_LEFT_PX +
-                colIdx * DATA_COL_W_PX -
-                container.clientWidth / 2 +
-                DATA_COL_W_PX / 2;
-            container.scrollLeft = Math.max(0, targetScrollLeft);
+            const targetRow = container.querySelector<HTMLElement>(`[data-tr-row="${rowIdx}"]`);
+            if (!targetRow) return;
+            // The rows are nested under a positioned wrapper. Measure in the
+            // viewport's coordinates and leave room for the sticky header.
+            const top = container.scrollTop + targetRow.getBoundingClientRect().top
+                - container.getBoundingClientRect().top - 40;
+            const left = STICKY_LEFT_PX + colIdx * DATA_COL_W_PX
+                - container.clientWidth / 2 + DATA_COL_W_PX / 2;
+            container.scrollTo({ top: Math.max(0, top), left: Math.max(0, left), behavior: "smooth" });
         },
     }));
 
@@ -352,9 +340,9 @@ export const TRTable = forwardRef<TRTableHandle, Props>(function TRTable(
                     {dragOverFiles && (
                         <div className="absolute inset-0 z-[90] border-2 border-blue-400 bg-blue-50/40 pointer-events-none" />
                     )}
-                    {uploadingFilenames.map((filename) => (
+                    {uploadingFilenames.map((filename, index) => (
                     <div
-                        key={`uploading-${filename}`}
+                        key={`uploading-${index}-${filename}`}
                         className="flex h-10"
                         style={{ minWidth: totalContentWidth }}
                     >
@@ -372,7 +360,7 @@ export const TRTable = forwardRef<TRTableHandle, Props>(function TRTable(
                                 {filename}
                             </span>
                         </div>
-                        {sortedColumns.map((col) => (
+                        {columns.map((col) => (
                             <div
                                 key={col.index}
                                 className={`${COL_W} flex items-center border-b border-r border-gray-200 p-2`}
@@ -399,6 +387,7 @@ export const TRTable = forwardRef<TRTableHandle, Props>(function TRTable(
                     return (
                         <TableRow
                             key={row.id}
+                            data-tr-row={rowIdx}
                             interactive={false}
                             selected={isSelected}
                             rightClickDropdown={rightClickDropdown ? (close) => rightClickDropdown(row, close) : undefined}
@@ -416,9 +405,8 @@ export const TRTable = forwardRef<TRTableHandle, Props>(function TRTable(
                                 }
                                 className={`${TR_STICKY_CELL_CLASS} sticky left-0 z-[60] ${DOC_COL_W} border-b border-r border-gray-200 py-2 pl-3 pr-2 text-xs text-gray-800 flex items-center transition-colors ${stickyRowBg} ${isSelected ? "" : LIQUID_GLASS_GROUP_HOVER_CLASS}`}
                             />
-                            {columns.map((col) => {
+                            {columns.map((col, colPos) => {
                                 const cell = cellsByRow.get(row.id)?.get(col.index);
-                                const colPos = columnPositions.get(col.index);
                                 const isHighlighted =
                                     highlightedCell?.colIdx === colPos &&
                                     highlightedCell?.rowIdx === rowIdx;

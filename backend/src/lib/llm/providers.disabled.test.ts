@@ -1,3 +1,4 @@
+import { TEST_USAGE } from "../../__tests__/helpers/modelUsage";
 import { afterEach, expect, it, vi } from "vitest";
 import { completeWithProvider } from "./providers";
 import { hasApiKeyForModel } from "../modelSelection";
@@ -6,6 +7,17 @@ import { azureCredentials, bedrockCredentials } from "./cloudProviders";
 afterEach(() => {
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
+});
+
+it("blocks an unreadable saved credential before an SDK can use its environment fallback", async () => {
+    vi.stubEnv("OPENAI_API_KEY", "server-key");
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(completeWithProvider({
+        usage: TEST_USAGE, model: "gpt-6-astra", user: "Test",
+        apiKeys: { openai: null, unusableProviders: ["openai"] },
+    })).rejects.toThrow(/re-enter/i);
+    expect(fetchMock).not.toHaveBeenCalled();
 });
 
 it.each([

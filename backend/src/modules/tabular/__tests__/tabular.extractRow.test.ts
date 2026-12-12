@@ -33,10 +33,6 @@ function makeDb() {
                 state.payload = payload;
                 return b;
             },
-            insert(payload: Record<string, unknown>) {
-                calls.push({ table, op: "insert", payload, filters: {} });
-                return Promise.resolve({ data: null, error: null });
-            },
             eq(col: string, val: unknown) {
                 state.filters[col] = val;
                 return b;
@@ -55,7 +51,11 @@ function makeDb() {
         };
         return b;
     }
-    return { calls, from };
+    const rpc = async (name: string, args: { p_cells: unknown[] }) => {
+        calls.push({ table: name, op: "rpc", payload: args, filters: {} });
+        return { data: args.p_cells, error: null };
+    };
+    return { calls, from, rpc };
 }
 
 const COLUMNS = [
@@ -89,7 +89,7 @@ beforeEach(() => {
 });
 
 describe("extractRowColumns", () => {
-    it.each([new ExtractionLimitError("too large"), new ExtractionBusyError(), new ExtractionParseError("extraction.parse_failed", "unreadable docx")])(
+    it.each([new Error("download failed"), new ExtractionLimitError("too large"), new ExtractionBusyError(), new ExtractionParseError("extraction.parse_failed", "unreadable docx")])(
         "contains %s to its row and continues the run without querying empty text",
         async (error) => {
             loadRowDocumentText.mockRejectedValueOnce(error);
@@ -152,15 +152,14 @@ describe("extractRowColumns", () => {
         expect(out.processed).toHaveLength(2);
         expect([...out.received].sort()).toEqual([0, 1]);
         expect(out.missing).toEqual([]);
-        // new cells are inserted together, with the row identity attached
-        const inserts = db.calls.filter((c) => c.op === "insert");
-        expect(inserts).toHaveLength(1);
-        expect((inserts[0].payload as unknown as unknown[])).toHaveLength(2);
-        expect((inserts[0].payload as unknown as unknown[])[0]).toMatchObject({
-            review_id: "rev-1",
-            row_id: "row-1",
-            document_id: "doc-1",
-        });
+        // One claim per row. SQL resolves the document id from the row.
+        expect(db.calls.filter((c) => c.op === "rpc")).toMatchObject([{
+            table: "claim_missing_tabular_cells",
+            payload: {
+                p_review_id: "rev-1", p_generation_id: null, p_generating: true,
+                p_cells: [{ row_id: "row-1", column_index: 0 }, { row_id: "row-1", column_index: 1 }],
+            },
+        }]);
         expect(sink.generating).toHaveBeenCalledTimes(2);
         expect(sink.generating).toHaveBeenCalledWith("row-1", 0);
         expect(sink.done).toHaveBeenCalledTimes(2);
@@ -219,7 +218,7 @@ describe("extractRowColumns", () => {
         expect(out.missing).toEqual([1]);
         expect(sink.done).toHaveBeenCalledTimes(1);
         // pre-existing cells → update (not insert) to mark generating
-        expect(db.calls.filter((c) => c.op === "insert")).toHaveLength(0);
+        expect(db.calls.filter((c) => c.op === "rpc")).toHaveLength(0);
     });
 
     it("returns the stream error alongside missing columns", async () => {
@@ -272,7 +271,7 @@ describe("extractRowColumns generation isolation", () => {
         });
         expect(writesBeforeModel).toBe(2);
         expect(db.calls[0].filters).toMatchObject({ id: ["c0", "c1", "c2", "c3", "c4"], generation_id: "gen-1" });
-        expect((db.calls[1].payload as unknown as unknown[]).length).toBe(5);
+        expect(db.calls[1].payload?.p_cells).toHaveLength(5);
     });
 
     it("stamps every write with the generation id and guards the terminal one", async () => {
@@ -304,9 +303,9 @@ describe("extractRowColumns generation isolation", () => {
         expect(generating).toHaveLength(1);
         expect(generating[0].payload?.generation_id).toBe("gen-1");
         // A brand-new cell carries the stamp from birth.
-        const inserts = db.calls.filter((c) => c.op === "insert");
+        const inserts = db.calls.filter((c) => c.op === "rpc");
         expect(inserts).toHaveLength(1);
-        expect((inserts[0].payload as unknown as unknown[])[0]).toMatchObject({ generation_id: "gen-1" });
+        expect(inserts[0].payload).toMatchObject({ p_generation_id: "gen-1", p_generating: true });
 
         const done = db.calls.filter(
             (c) => c.op === "update" && c.payload?.status === "done",

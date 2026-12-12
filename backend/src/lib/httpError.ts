@@ -1,3 +1,4 @@
+import { findAppError } from "./appError";
 import { BACKEND_REPORTING_OWNER } from "./reportedUpstreamCodes";
 import type { Response } from "express";
 import { reportError, requestRoutePattern } from "./observability/sentry";
@@ -17,6 +18,8 @@ export {
   UPSTREAM_UNAVAILABLE_MESSAGE,
 } from "./reportedUpstreamCodes";
 import {
+  API_KEYS_UNAVAILABLE_CODE,
+  API_KEYS_UNAVAILABLE_MESSAGE,
   SCHEMA_OUT_OF_DATE_MESSAGE,
   UPSTREAM_UNAVAILABLE_CODE,
   UPSTREAM_UNAVAILABLE_MESSAGE,
@@ -115,6 +118,8 @@ export interface PublicFailure {
 
 /** What sendInternalError answers and how it reports, when not the default. */
 export interface InternalErrorOptions {
+  /** Expected dependency or configuration failure, still owned by this route. */
+  level?: "warning" | "error";
   /** The public body instead of internal_error (schema drift always wins). */
   answer?: PublicFailure;
   /**
@@ -161,6 +166,7 @@ export function sendInternalError(
   // bridge then knows this error is already accounted for.
   if (report) {
     reportError(error, {
+      ...(options.level ? { level: options.level } : {}),
       tags: {
         component: "http",
         http_status: status,
@@ -184,7 +190,10 @@ export function sendInternalError(
         "already reported, see the [schema-out-of-date] line for what to do.",
     );
   }
-  if (report) {
+  if (report && options.level === "warning") {
+    // A provider's response can appear even in an ordinary JSON parse error.
+    console.warn("[http/internal-error]", { requestId, method, route, status });
+  } else if (report) {
     console.error("[http/internal-error]", {
       requestId,
       method,
@@ -203,6 +212,17 @@ export function sendInternalError(
     ...body,
     reporting_owner: BACKEND_REPORTING_OWNER,
     ...(requestId ? { request_id: requestId } : {}),
+  });
+}
+
+/** Both personal and organization writes use the same encryption secret. */
+export function sendApiKeySaveFailure(res: Response, error: unknown): Response {
+  if (findAppError(error)?.kind !== "configuration.encryption_secret_missing")
+    return sendInternalError(res, error);
+  return sendInternalError(res, error, 503, {
+    answer: { code: API_KEYS_UNAVAILABLE_CODE, detail: API_KEYS_UNAVAILABLE_MESSAGE },
+    // The store owns the single warning across startup, reads and writes.
+    report: false,
   });
 }
 

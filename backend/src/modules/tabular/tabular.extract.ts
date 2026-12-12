@@ -43,8 +43,11 @@ The "summary" field must contain only the extracted value with inline citations 
         raw = await completeText({
             model,
             systemPrompt: EXTRACTION_SYSTEM,
+            maxTokens: "chat",
+            onFinishReason: (reason) => {
+                if (reason === "length") throw new Error("The model reached its output limit.");
+            },
             user: `Document: ${filename}\n\n${documentText}\n\n---\nInstruction: ${fullPrompt}`,
-            maxTokens: 2048,
             apiKeys,
             usage,
         });
@@ -76,10 +79,10 @@ The "summary" field must contain only the extracted value with inline citations 
             flag?: unknown;
             reasoning?: unknown;
         };
+        const summary = parsed.summary ?? parsed.value;
+        if (typeof summary !== "string") throw new Error("Missing summary");
         return {
-            summary:
-                String(parsed.summary ?? parsed.value ?? "").trim() ||
-                "Not addressed",
+            summary: summary.trim() || "Not addressed",
             flag: (["green", "grey", "yellow", "red"] as const).includes(
                 parsed.flag as "green",
             )
@@ -88,13 +91,9 @@ The "summary" field must contain only the extracted value with inline citations 
             reasoning: String(parsed.reasoning ?? ""),
         };
     } catch {
-        return raw.trim()
-            ? {
-                  summary: raw.trim().slice(0, 500),
-                  flag: "grey" as const,
-                  reasoning: "",
-              }
-            : null;
+        // Keep an incomplete JSON response out of the grid. The caller
+        // marks this cell as failed and reports the generation failure.
+        throw new Error("The model returned an invalid tabular answer.");
     }
 }
 

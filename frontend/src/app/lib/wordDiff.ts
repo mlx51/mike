@@ -26,13 +26,28 @@ function push(segments: DiffSegment[], type: DiffSegment["type"], text: string) 
 export function diffWords(before: string, after: string): DiffSegment[] {
   const a = tokenize(before);
   const b = tokenize(after);
-  if (!a.length && !b.length) return [];
-  if (a.length * b.length > MAX_CELLS) {
-    const whole: DiffSegment[] = [];
-    if (before) whole.push({ type: "removed", text: before });
-    if (after) whole.push({ type: "added", text: after });
-    return whole;
-  }
+  if (a.length * b.length <= MAX_CELLS) return diffTokens(a, b);
+
+  // Large clauses often differ by a single phrase. Spend the comparison
+  // budget only on the text between the common edges.
+  const shortest = Math.min(a.length, b.length);
+  let start = 0;
+  while (start < shortest && a[start] === b[start]) start++;
+  let end = 0;
+  while (end < shortest - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end++;
+  const middleA = a.slice(start, a.length - end);
+  const middleB = b.slice(start, b.length - end);
+  if (middleA.length * middleB.length > MAX_CELLS)
+    return [{ type: "removed", text: before }, { type: "added", text: after }];
+
+  const result: DiffSegment[] = [];
+  if (start) push(result, "equal", a.slice(0, start).join(""));
+  result.push(...diffTokens(middleA, middleB));
+  if (end) push(result, "equal", a.slice(-end).join(""));
+  return result;
+}
+
+function diffTokens(a: string[], b: string[]): DiffSegment[] {
 
   // lengths[i][j]: the common subsequence length of a[i..] and b[j..].
   const width = b.length + 1;

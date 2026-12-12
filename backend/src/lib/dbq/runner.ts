@@ -15,6 +15,7 @@
 
 import { AppError } from "../appError";
 import { createServerSupabase } from "../supabase";
+import { createJobHeartbeat } from "./jobHeartbeat";
 import { jobErrorMessage } from "./jobError";
 import { runIsolated } from "./jobScope";
 import { deleteFile } from "../storage";
@@ -74,7 +75,8 @@ const CLAIM_BATCH = 5;
  * A "running" job whose claim is older than this is presumed crashed.
  * Exported because a handler that claims sibling rows of its own kind (the
  * document.cleanup coalescer) has to use the same stale threshold this loop
- * does, or the two disagree about who owns a row.
+ * does, or the two disagree about who owns a row. Keep this in sync with
+ * the expiry check in public.renew_db_job.
  */
 export const STALE_SECONDS = 600;
 /** Retention: how long finished rows are kept for inspection. */
@@ -176,6 +178,7 @@ async function dispatchClaimedJob(
      * name one specific claim of one specific row; with `status = 'running'`
      * they let exactly one claimant finalize.
      */
+    const lease = createJobHeartbeat(db, job);
     const fence = <T extends { eq(column: string, value: unknown): T }>(
         query: T,
     ): T =>
@@ -183,7 +186,7 @@ async function dispatchClaimedJob(
             .eq("id", job.id)
             .eq("status", "running")
             .eq("attempts", job.attempts)
-            .eq("claimed_at", job.claimed_at);
+            .eq("claimed_at", lease.token);
 
     const retryUntilSuccess = RETRY_UNTIL_SUCCESS_KINDS.has(job.kind);
     const handler = handlers[job.kind];
@@ -211,7 +214,7 @@ async function dispatchClaimedJob(
         return;
     }
 
-    await runClaimedJob(db, handler, job, fence, retryUntilSuccess, failureHooks);
+    await runClaimedJob(db, handler, job, fence, lease, retryUntilSuccess, failureHooks);
 }
 
 async function runClaimedJob(
@@ -219,12 +222,20 @@ async function runClaimedJob(
     handler: DbJobHandlers[string] | undefined,
     job: DbJob,
     fence: <T extends { eq(column: string, value: unknown): T }>(query: T) => T,
+    lease: ReturnType<typeof createJobHeartbeat>,
     retryUntilSuccess: boolean,
     failureHooks: Readonly<Record<string, DbJobFailureHook>>,
 ): Promise<void> {
     try {
         if (!handler) throw new AppError("dbq.unknown_job_kind", `unknown job kind: ${job.kind}`);
-        const result = await handler(db, job);
+        let result: Record<string, unknown> | void;
+        try {
+            result = await handler(db, job, lease.heartbeat);
+        } finally {
+            // Freeze the latest token before either completion or retry.
+            await lease.close();
+        }
+        if (lease.lost) return;
         await fence(
             db.from("db_jobs").update({
                 status: "done",
@@ -234,6 +245,7 @@ async function runClaimedJob(
             }),
         );
     } catch (err) {
+        if (lease.lost) return;
         const message = jobErrorMessage(err);
         // Destructive memory operations remove version metadata only after a
         // cleanup job owns the object path. That job is the last durable
@@ -247,6 +259,30 @@ async function runClaimedJob(
             (!deferred &&
                 job.attempts >= job.max_attempts &&
                 !retryUntilSuccess);
+        const reportable = asReportableError(err, processClaimedJob);
+        // A handler may say its terminal failure is quieter than an error,
+        // or not worth sending at all (NonRetryableJobError.reportLevel).
+        const level =
+            err instanceof NonRetryableJobError
+                ? err.reportLevel
+                : spent
+                  ? "error"
+                  : "warning";
+        if (!deferred && level === null) {
+            markErrorHandled(reportable);
+        } else if (!deferred && level !== null) {
+            reportError(reportable, {
+                level,
+                tags: {
+                    component: "dbq",
+                    job_kind: job.kind,
+                    attempt: job.attempts,
+                    max_attempts: job.max_attempts,
+                    terminal: spent,
+                },
+                extra: { job_id: job.id, dedupe_key: job.dedupe_key ?? null },
+            });
+        }
         const deferredAt = deferred ? Date.parse(err.runAt) : Number.NaN;
         const delayMs = deferred
             ? Math.max(
@@ -255,7 +291,7 @@ async function runClaimedJob(
                       Date.now(),
               )
             : retryDelayMs(job.attempts);
-        await fence(
+        const outcome = fence(
             db.from("db_jobs").update(
                 spent
                     ? {
@@ -278,24 +314,30 @@ async function runClaimedJob(
                       },
             ),
         );
-        if (spent) {
-            const hook = failureHooks[job.kind];
-            if (hook) {
-                try {
-                    await hook(db, job);
-                } catch (hookErr) {
-                    reportError(hookErr, {
-                        tags: { component: "dbq", job_kind: job.kind, stage: "failure-hook" },
-                        extra: { job_id: job.id },
-                    });
-                    console.error("[dbq] failure hook crashed", {
-                        id: job.id,
-                        kind: job.kind,
-                        hookErr,
-                    });
-                }
+        // A stale attempt cannot run a domain failure hook on behalf of
+        // the new worker. Check that our conditional update actually won.
+        const hook = spent ? failureHooks[job.kind] : undefined;
+        if (hook) {
+            const { data, error } = await outcome.select("id");
+            if (error) throw error;
+            if (!data?.length) return;
+            try {
+                await hook(db, job);
+            } catch (hookErr) {
+                reportError(hookErr, {
+                    tags: { component: "dbq", job_kind: job.kind, stage: "failure-hook" },
+                    extra: { job_id: job.id },
+                });
+                console.error("[dbq] failure hook crashed", {
+                    id: job.id,
+                    kind: job.kind,
+                    hookErr,
+                });
             }
-        } else if (redisEnabled()) {
+        } else {
+            await outcome;
+        }
+        if (!spent && redisEnabled()) {
             // Redeliver the retry at its backoff time so it doesn't wait for
             // the (slow, backstop-cadence) poller. Best-effort — the poller
             // covers a failed redelivery.
@@ -322,30 +364,6 @@ async function runClaimedJob(
         // A handler can reject with a PostgREST plain object: give it a stack
         // and keep its code on the cause chain (failure_code), as the claim
         // path does. Errors pass through unchanged.
-        const reportable = asReportableError(err, processClaimedJob);
-        // A handler may say its terminal failure is quieter than an error,
-        // or not worth sending at all (NonRetryableJobError.reportLevel).
-        const level =
-            err instanceof NonRetryableJobError
-                ? err.reportLevel
-                : spent
-                  ? "error"
-                  : "warning";
-        if (!deferred && level === null) {
-            markErrorHandled(reportable);
-        } else if (!deferred && level !== null) {
-            reportError(reportable, {
-                level,
-                tags: {
-                    component: "dbq",
-                    job_kind: job.kind,
-                    attempt: job.attempts,
-                    max_attempts: job.max_attempts,
-                    terminal: spent,
-                },
-                extra: { job_id: job.id, dedupe_key: job.dedupe_key ?? null },
-            });
-        }
         const summary = { id: job.id, kind: job.kind, attempts: job.attempts, message };
         if (deferred) {
             // Not a failure, and not reported: console.error would reach
@@ -383,10 +401,10 @@ async function claimDbJobs(
         // Table/function missing (migration not applied yet) or transient DB
         // trouble: log and try again later — never crash the server.
         //
-        // asReportableError keeps the PostgREST object as the cause, so its
-        // `code` (PGRST202 = RPC missing) reaches failure_code and the issue
-        // title says why; re-wrapping `error.message` in a new Error lost it.
-        const failure = asReportableError(withResponseStatus(error, status), claimDbJobs);
+        // Keep the PostgREST code on the cause while capturing a stack at the claim.
+        const failure = new AppError("dbq.claim_failed", "Job claim failed", {
+            cause: withResponseStatus(error, status),
+        });
         if (claimGate.failure(failure).report) {
             reportError(failure, {
                 tags: { component: "dbq", stage: "claim" },

@@ -531,7 +531,7 @@ describe("applyDocxEdits", () => {
         expect(restored).not.toContain("Times New Roman");
     });
 
-    it("locates text the accepted view shows without a tab or a link's words", async () => {
+    it("locates text beside tabs and links in the accepted view", async () => {
         const source = await docxOf([
             new Paragraph({ children: [
                 new TextRun("( x )"),
@@ -540,13 +540,12 @@ describe("applyDocxEdits", () => {
                 new TextRun(" for the notice period of thirty days."),
             ] }),
         ]);
-        // The model reads this paragraph without the tab or the link text.
         await expect(extractDocxBodyText(source)).resolves.toBe(
-            "( x )Date of last signature. See  for the notice period of thirty days.",
+            "( x )\tDate of last signature. See our site for the notice period of thirty days.",
         );
         const result = await applyDocxEdits(source, [
             { find: "thirty", replace: "sixty", context_before: "period of ", context_after: " days" },
-            { find: "Date of last", replace: "Date of final", context_before: "( x )", context_after: " signature" },
+            { find: "Date of last", replace: "Date of final", context_before: "( x )\t", context_after: " signature" },
         ], { author: AUTHOR });
 
         expect(result.errors).toEqual([]);
@@ -566,10 +565,9 @@ describe("applyDocxEdits", () => {
                 new TextRun("Fee: $100."),
             ] }),
         ]);
-        // Only the ordinary run is in what the model reads.
-        await expect(extractDocxBodyText(source)).resolves.toBe("Fee: $100.");
+        await expect(extractDocxBodyText(source)).resolves.toBe("Fee: $100.Fee: $100.");
         const result = await applyDocxEdits(source, [
-            { find: "$100", replace: "$200", context_before: "Fee: ", context_after: "." },
+            { find: "$100", replace: "$200", context_before: ".Fee: ", context_after: "." },
         ], { author: AUTHOR });
 
         expect(result.errors).toEqual([]);
@@ -578,7 +576,7 @@ describe("applyDocxEdits", () => {
         expect(link).toContain("Fee: $100.");
         expect(link).not.toContain("<w:del ");
         expect(xml.slice(xml.indexOf("</w:hyperlink>"))).toContain("<w:delText>1</w:delText>");
-        await expect(extractDocxBodyText(result.bytes)).resolves.toBe("Fee: $200.");
+        await expect(extractDocxBodyText(result.bytes)).resolves.toBe("Fee: $100.Fee: $200.");
     });
 
     it("refuses a replacement made only of characters the file cannot carry, rather than deleting", async () => {

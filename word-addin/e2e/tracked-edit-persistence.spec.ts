@@ -11,9 +11,6 @@ const PERSISTED_EDIT_ID = "33333333-3333-4333-8333-333333333333";
 const ANCHOR_SETTINGS_KEY = "mike.wordEditAnchors.v1";
 const ORIGINAL = "The Suplier shall deliver the goods.";
 const REPLACEMENT = "The Supplier shall deliver the goods.";
-const REDLINE = wordEdits(
-  replacementEdit(ORIGINAL, REPLACEMENT, "Correct the defined party name."),
-);
 
 const CHAT = {
   id: CHAT_ID,
@@ -27,8 +24,11 @@ test.beforeEach(async ({ addin }) => {
   addin.seedToken(TOKEN);
 });
 
-async function mockPersistedChat(addin: Addin): Promise<void> {
-  await addin.mockChatStream([REDLINE], {
+async function mockPersistedChat(addin: Addin, prefix = ""): Promise<void> {
+  const original = prefix + ORIGINAL;
+  const replacement = prefix + REPLACEMENT;
+  const redline = wordEdits(replacementEdit(original, replacement, "Correct the defined party name."));
+  await addin.mockChatStream([redline], {
     chatId: CHAT_ID,
     assistantMessageId: ASSISTANT_MESSAGE_ID,
   });
@@ -53,8 +53,8 @@ async function mockPersistedChat(addin: Addin): Promise<void> {
             id: PERSISTED_EDIT_ID,
             word_chat_message_id: ASSISTANT_MESSAGE_ID,
             block_index: 0,
-            original_text: ORIGINAL,
-            replacement_text: REPLACEMENT,
+            original_text: original,
+            replacement_text: replacement,
             formats: [],
             occurrence: null,
             reason: "Correct the defined party name.",
@@ -74,8 +74,12 @@ async function mockPersistedChat(addin: Addin): Promise<void> {
 async function applyPersistedEdit(
   addin: Addin,
   page: Page,
+  listString?: string,
 ): Promise<WordBookmarkSnapshot> {
-  await addin.gotoTaskpane({ documentText: ORIGINAL });
+  await addin.gotoTaskpane({
+    documentText: ORIGINAL,
+    ...(listString && { documentBlocks: [{ text: ORIGINAL, listString }] }),
+  });
   await addin.expectAuthedShell();
   await page
     .getByPlaceholder("How can I help?")
@@ -167,6 +171,26 @@ test("rehydrates View from a hidden Word bookmark after the task pane reloads", 
   expect(calls.acceptedChanges).toEqual([
     { text: REPLACEMENT, location: "After", original: ORIGINAL },
   ]);
+});
+
+test("a verified automatic label stays out of the revision text after a reload", async ({ addin, page }) => {
+  await mockPersistedChat(addin, "4.2 ");
+  await applyPersistedEdit(addin, page, "4.2");
+  await reloadAndOpenPersistedChat(addin, page);
+  await page.getByRole("button", { name: "Accept", exact: true }).click();
+  await expect(page.getByText("Accepted.", { exact: true })).toBeVisible();
+  expect((await addin.wordCalls()).acceptedChanges).toEqual([
+    { original: ORIGINAL, text: REPLACEMENT, location: "After" },
+  ]);
+});
+
+test("a missing registry never authorizes guessing whether a label was stripped", async ({ addin, page }) => {
+  await mockPersistedChat(addin, "4.2 ");
+  await applyPersistedEdit(addin, page, "4.2");
+  await addin.removeWordDocumentSetting(ANCHOR_SETTINGS_KEY);
+  await reloadAndOpenPersistedChat(addin, page);
+  await expect(page.getByText("Tracked change found — review it in Word.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Accept", exact: true })).toHaveCount(0);
 });
 
 test("restores from the deterministic bookmark name when the settings registry is missing", async ({

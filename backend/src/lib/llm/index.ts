@@ -3,7 +3,7 @@ import type {
     StreamChatParams,
     StreamChatResult,
     UsageContext,
-    UserApiKeys,
+    CompleteProviderParams,
 } from "./types";
 
 export * from "./types";
@@ -19,14 +19,8 @@ export async function streamChatWithTools(
     return streamWithProvider(params);
 }
 
-export async function completeText(params: {
-    model: string;
-    systemPrompt?: string;
-    user: string;
-    maxTokens?: number;
-    abortSignal?: AbortSignal;
-    apiKeys?: UserApiKeys;
-    usage: UsageContext;
-}): Promise<string> {
+export async function completeText(
+    params: Omit<CompleteProviderParams, "onUsage">,
+): Promise<string> {
     return completeWithProvider(params);
 }

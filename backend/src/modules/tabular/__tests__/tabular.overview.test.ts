@@ -60,7 +60,7 @@ describe("buildTabularReviewIdsOverviewRpcArgs", () => {
                 projectIdFilter: "project-1",
                 scope: "in-project",
                 searchTerm: "merger",
-                pagination: { limit: 1000, offset: 2000 },
+                pagination: { limit: 1000, afterId: "last" },
             }),
         ).toEqual({
             p_user_id: "user-1",
@@ -69,7 +69,7 @@ describe("buildTabularReviewIdsOverviewRpcArgs", () => {
             p_scope: "in-project",
             p_search_term: "merger",
             p_limit: 1000,
-            p_offset: 2000,
+            p_after_id: "last",
         });
     });
 
@@ -79,7 +79,7 @@ describe("buildTabularReviewIdsOverviewRpcArgs", () => {
                 userId: "user-1",
                 userEmail: undefined,
                 projectIdFilter: null,
-                pagination: { limit: 1000, offset: 0 },
+                pagination: { limit: 1000, afterId: null },
             }),
         ).toEqual({
             p_user_id: "user-1",
@@ -88,7 +88,7 @@ describe("buildTabularReviewIdsOverviewRpcArgs", () => {
             p_scope: "all",
             p_search_term: null,
             p_limit: 1000,
-            p_offset: 0,
+            p_after_id: null,
         });
     });
 });

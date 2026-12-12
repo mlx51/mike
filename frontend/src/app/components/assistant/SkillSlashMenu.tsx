@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
+import { AccessScopeLabel } from "../shared/AccessScopeLabel";
 import type { Skill } from "../shared/types";
 import { skillSlashCommand } from "./skillSlashCommands";
 import { LIQUID_GLASS_TRANSLUCENT_CLASS } from "@/app/components/ui/liquid-surface";
@@ -10,10 +11,11 @@ export const SKILL_SLASH_MENU_ID = "skill-slash-menu";
 interface Props {
     skills: Skill[];
     activeIndex: number;
+    ambiguous: boolean;
     onSelect: (skill: Skill) => void;
 }
 
-export function SkillSlashMenu({ skills, activeIndex, onSelect }: Props) {
+export function SkillSlashMenu({ skills, activeIndex, ambiguous, onSelect }: Props) {
     const activeOptionRef = useRef<HTMLButtonElement>(null);
 
     useEffect(() => {
@@ -33,6 +35,7 @@ export function SkillSlashMenu({ skills, activeIndex, onSelect }: Props) {
                 const trigger = skillSlashCommand(skill);
                 if (!trigger) return null;
                 const active = index === activeIndex;
+                const scope = ambiguous ? skill.access_scope ?? "private" : "";
                 return (
                     <button
                         ref={active ? activeOptionRef : undefined}
@@ -40,7 +43,7 @@ export function SkillSlashMenu({ skills, activeIndex, onSelect }: Props) {
                         id={`${SKILL_SLASH_MENU_ID}-${index}`}
                         type="button"
                         role="option"
-                        aria-label={`${trigger} ${skill.metadata.title}`}
+                        aria-label={[`${trigger} ${skill.metadata.title}`, scope].filter(Boolean).join(" ")}
                         aria-selected={active}
                         onClick={() => onSelect(skill)}
                         className={`theme-dropdown-item flex w-full items-center gap-3 rounded-xl px-3 py-2 text-left text-sm transition-colors ${
@@ -55,6 +58,13 @@ export function SkillSlashMenu({ skills, activeIndex, onSelect }: Props) {
                         <span className="truncate text-gray-500">
                             {skill.metadata.title}
                         </span>
+                        {ambiguous && (
+                            <AccessScopeLabel
+                                scope={skill.access_scope}
+                                organizationName={skill.organization_name}
+                                directGrantCount={skill.direct_grant_count}
+                            />
+                        )}
                     </button>
                 );
             })}

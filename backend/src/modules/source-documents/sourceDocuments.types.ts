@@ -14,6 +14,7 @@ export type SourceDocumentResult =
   | { ok: true; document: SourceDocument }
   | { ok: false; kind: "not_found"; detail: string }
   | { ok: false; kind: "credentials"; detail: string }
+  | { ok: false; kind: "rate_limited"; retryAfter: number | null }
   | { ok: false; kind: "error"; error: unknown };
 
 export type SourceProviderFetchArgs = {

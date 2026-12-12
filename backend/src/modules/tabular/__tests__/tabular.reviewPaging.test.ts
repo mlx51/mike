@@ -14,7 +14,11 @@ describe("whole-review reads past PostgREST max_rows", () => {
       id: `cell-${String(r * 15 + c).padStart(5, "0")}`, review_id: "rev", row_id: row.id,
       column_index: c, status: "done", content: "x",
     })));
-    const fake = tableDb({ tabular_review_rows: rows, tabular_cells: cells, tabular_review_row_sources: [] });
+    const sources = rows.map(row => ({ row_id: row.id, document_id: `doc-${row.id}`, sort_index: 0 }));
+    const fake = tableDb({
+      tabular_review_rows: rows, tabular_cells: cells, tabular_review_row_sources: sources,
+      documents: sources.map(source => ({ id: source.document_id, user_id: "u" })),
+    });
     const work = await loadTabularGenerateWork(fake.db, { reviewId: "rev", userId: "u", userEmail: undefined });
     expect(work.ok && work.data.rows.length).toBe(100);
     // Truncated at 1000, generation would treat 500 finished cells as missing.

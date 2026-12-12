@@ -1,3 +1,5 @@
+import { readDocumentResponse, downloadBlob } from "@/app/lib/downloadDocument";
+import { notifyError } from "@/app/lib/userFacingError";
 import { useMarkdownCheckpoint } from "./markdownCheckpoint";
 import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import { useReasoningDisclosure, DocEditBlockUI, DocFindBlockUI, DocReadBlockUI, EventSourceUI } from "@mike/ui";
@@ -11,7 +13,6 @@ import {
 import { SkillSkeuoIcon } from "@/app/components/shared/AppSidebarSkeuoIcons";
 import { VersionChip } from "@/app/components/shared/VersionChip";
 import { API_BASE } from "@/app/lib/mikeApi";
-import { authenticatedFetch } from "@/app/lib/authEvents";
 import type { AssistantEvent } from "../../shared/types";
 import { FileTypeIcon } from "../../shared/FileTypeIcon";
 import { RESPONSE_GLASS_SURFACE, withoutMarkdownNode } from "./messageStyles";
@@ -460,17 +461,10 @@ export function DocDownloadBlock({
         if (busy || isReloading || !href) return;
         setBusy(true);
         try {
-            const resp = await authenticatedFetch(href);
-            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-            const blob = await resp.blob();
-            const blobUrl = URL.createObjectURL(blob);
-            const a = document.createElement("a");
-            a.href = blobUrl;
-            a.download = filename;
-            document.body.appendChild(a);
-            a.click();
-            a.remove();
-            setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+            const blob = await readDocumentResponse(href, (response) => response.blob());
+            downloadBlob(blob, filename);
+        } catch (error) {
+            notifyError(error, { action: "download this document", operation: "documents.open" });
         } finally {
             setBusy(false);
         }

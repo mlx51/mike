@@ -190,6 +190,7 @@ export function PlaybookNewRun({
           {/* Empty by default: the review already knows how to review. */}
           <textarea
             id={instructionsId}
+            maxLength={8_000}
             disabled={disabled}
             value={instructions}
             onChange={(event) => onInstructionsChange(event.target.value)}
@@ -197,7 +198,7 @@ export function PlaybookNewRun({
             className={PLAYBOOK_TEXTAREA_CLASS}
           />
           <p id={instructionsHelpId} className={PLAYBOOK_HELP_CLASS}>
-            Optional.
+            Optional. Up to 8,000 characters.
           </p>
         </div>
       </div>

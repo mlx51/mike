@@ -34,7 +34,7 @@ import { scrubEvent } from "../../../lib/observability/sentry";
 import { diagnosticEvent } from "../../../lib/observability/sentryPrivacy";
 import { AppError } from "../../../lib/appError";
 import { blankPlaybookContent } from "../playbooks.operations";
-import { removePlaybookObjects } from "../playbooks.reporting";
+import { removePlaybookObjects, reportPlaybookFailure } from "../playbooks.reporting";
 import {
   handlePlaybookImport,
   handlePlaybookReview,
@@ -378,6 +378,20 @@ describe("reporting playbook job failures", () => {
       tags: { component: "playbooks", stage: "import.cleanup" },
       extra: { import_id: IMPORT },
     });
+  });
+});
+
+describe("playbook failure severity", () => {
+  it.each([
+    ["review.model", 429, "warning"],
+    ["import.compile", 503, "warning"],
+    ["review.model", 400, "error"],
+    ["review.save", 503, "error"],
+  ] as const)("reports %s with a wrapped %i response as %s", (stage, statusCode, level) => {
+    const cause = Object.assign(new Error("response"), { statusCode, name: "AI_APICallError" });
+    const failure = new Error("wrapped", { cause });
+    reportPlaybookFailure(failure, { stage, jobKind: stage === "import.compile" ? "playbook.import" : "playbook.review", ids: {} });
+    expect(reportError).toHaveBeenCalledWith(failure, expect.objectContaining({ level }));
   });
 });
 

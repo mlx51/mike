@@ -1,3 +1,4 @@
+import { TEST_USAGE } from "../../../__tests__/helpers/modelUsage";
 // How the two model calls behind a tabular cell report a provider failure.
 //
 // Each used to `console.error` the raw provider error, which reached Sentry
@@ -63,6 +64,21 @@ afterEach(() => {
 const USAGE = { userId: "user-1", orgId: null, surface: "tabular_extract" } as const;
 
 describe("queryTabularCell", () => {
+    it.each(['{"summary":"cut', "Here is the answer", "{}"])("rejects unusable output %s", async (raw) => {
+        completeText.mockResolvedValue(raw);
+        await expect(queryTabularCell("m", "Contract.pdf", "text", "p", TEST_USAGE))
+            .rejects.toThrow(/invalid tabular answer/);
+    });
+
+    it("rejects a length-limited answer even if the JSON parses", async () => {
+        completeText.mockImplementationOnce(({ onFinishReason }) => {
+            onFinishReason("length");
+            return '{"summary":"cut off"}';
+        });
+        await expect(queryTabularCell("m", "Contract.pdf", "text", "p", TEST_USAGE))
+            .resolves.toBeNull();
+    });
+
     it("answers null and reports the provider failure once, under its kind, with the cause", async () => {
         const cause = providerError();
         completeText.mockRejectedValue(cause);
@@ -121,6 +137,7 @@ describe("queryTabularCell", () => {
         await expect(
             queryTabularCell("m", "Contract.pdf", "text", "p", USAGE),
         ).resolves.toMatchObject({ summary: "NY" });
+        expect(completeText).toHaveBeenCalledWith(expect.objectContaining({ maxTokens: "chat" }));
         expect(reportError).not.toHaveBeenCalled();
     });
 });

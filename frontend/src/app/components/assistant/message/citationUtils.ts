@@ -1,32 +1,33 @@
-export function preprocessCitations<T extends { ref: number }>(
-    text: string,
-    citations: T[],
-    inlineCitationTargets: T[],
-): string {
-    // Replace [N] or [N, M, ...] inline markers with internal §idx§ tokens backed by citations.
-    return text.replace(/\[(\d+(?:,\s*\d+)*)\]/g, (full, refsStr) => {
-        const refs = (refsStr as string)
-            .split(",")
-            .map((s: string) => parseInt(s.trim(), 10));
-        // A group none of whose refs is cited stays as written: it may not be
-        // a citation marker at all (a quote, a paragraph reference).
-        if (!refs.some((ref) => citations.some((a) => a.ref === ref))) return full;
-        // In a partly cited group, an uncited ref stays as text in its place.
-        return refs
-            .map((ref: number) => {
-                const citation = citations.find((a) => a.ref === ref);
-                if (!citation) return `[${ref}]`;
-                const idx = inlineCitationTargets.length;
-                inlineCitationTargets.push(citation);
-                return `\`§${idx}§\`\u200B`;
-            })
-            .join("");
-    });
-}
+import type { ElementContent } from "hast";
 
-// ---------------------------------------------------------------------------
-// Markdown renderer (shared config)
-// ---------------------------------------------------------------------------
+// Legal paragraph numbers share the citation syntax. Keep explicit pinpoints,
+// including lists such as "at [2] and [3]", in the writer's prose.
+const PINPOINT = /\b(?:at|paras?\.?|paragraphs?)\s+(?:\[\d+\]\s*(?:,|and|or|to|[-–—])\s*)*$/i;
+
+export function citationMarkers(text: string, cited: ReadonlySet<number>): ElementContent[] {
+    const parts: ElementContent[] = [];
+    let start = 0;
+    for (const match of text.matchAll(/\[(\d+(?:,\s*\d+)*)\]/g)) {
+        const refs = match[1].split(",").map(Number);
+        if (!refs.some((ref) => cited.has(ref)) || PINPOINT.test(text.slice(0, match.index))) continue;
+        if (match.index > start) parts.push({ type: "text", value: text.slice(start, match.index) });
+        for (const ref of refs) {
+            if (cited.has(ref)) {
+                parts.push({
+                    type: "element",
+                    tagName: "code",
+                    properties: { dataCitationRef: ref },
+                    children: [{ type: "text", value: `[${ref}]` }],
+                });
+            } else {
+                parts.push({ type: "text", value: `[${ref}]` });
+            }
+        }
+        start = match.index + match[0].length;
+    }
+    if (start < text.length) parts.push({ type: "text", value: text.slice(start) });
+    return parts;
+}
 
 export function internalCaseHref(
     value: string | number | null | undefined,

@@ -15,6 +15,7 @@ vi.mock("../../../word-addin/src/taskpane/lib/localWordChats", () => ({ saveLoca
 vi.mock("../../../word-addin/src/taskpane/lib/wordDocumentIdentity", () => ({ readCurrentDocumentName: () => "PrivateDocument.docx" }));
 
 import { useWordAssistantChat } from "../../../word-addin/src/taskpane/hooks/useWordAssistantChat";
+import { normalizeStoredAssistantEvents } from "../../../word-addin/src/taskpane/lib/wordChatEvents";
 import { resumeAssistant } from "../../../word-addin/src/taskpane/api/stream";
 import { MikeApiError } from "../../../word-addin/src/taskpane/api/client";
 import { isReported, scrubEvent } from "../../../word-addin/src/taskpane/lib/errorReporting";
@@ -36,22 +37,59 @@ beforeEach(() => {
 afterEach(async () => { clearToasts(); await Sentry.close(); });
 
 function response(status: number, owner?: string) {
-    return Response.json({ detail: "PRIVATE_BACKEND_DETAIL", code: "upstream_unavailable", request_id: requestId, reporting_owner: owner }, { status });
+    return Response.json({ detail: "PRIVATE_BACKEND_DETAIL", code: status >= 500 ? "upstream_unavailable" : undefined, request_id: requestId, reporting_owner: owner }, { status });
 }
 
-it.each([[500, "backend"], [503, "backend"], [500, undefined], [503, undefined]] as const)("honors ownership through the Word POST parser, hook and notifier for %i (%s)", async (status, owner) => {
-    mocks.stream.mockResolvedValueOnce(response(status, owner));
-    const { result } = renderHook(() => useWordAssistantChat({
+function renderWordChat() {
+    return renderHook(() => useWordAssistantChat({
         sessionKey: 1, chatId: "chat-1", initialMessages: [],
         onChatIdChange: vi.fn(), onChatStarted: vi.fn(), wordDocumentId: "doc-1",
         wordChatStorage: "cloud", wordChatOwnerId: "user-1", workspace: "personal", editApplyMode: "direct",
         editController: { applyToolEdits: vi.fn().mockResolvedValue([]), processLiveRedlines: vi.fn(), markIncompleteRedlines: vi.fn(), waitForMessageEdits: vi.fn().mockResolvedValue(undefined) },
     }));
+}
+
+it("keeps a failed attachment read interrupted while allowing a later successful retry", async () => {
+    const attachment = { filename: "agreement.pdf", document_id: "file-1" };
+    const start = { ...attachment, type: "doc_read_start" };
+    const finish = { ...attachment, type: "doc_read" };
+    const failure = { ...finish, error: "This PDF could not be read." };
+    const { result } = renderWordChat();
+    for (const retry of [false, true]) {
+        const frames = [start, failure, ...(retry ? [start, finish] : []), { type: "content_delta", text: "Answer" }];
+        mocks.stream.mockResolvedValueOnce(new Response(
+            frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n",
+        ));
+        await act(async () => {
+            await result.current.handleChat({ content: "Read this", model: "gpt-5.4", reasoning: "none" });
+        });
+        const message = result.current.messages.at(-1);
+        expect(message?.role).toBe("assistant");
+        if (message?.role !== "assistant") return;
+        const reads = message.events.filter(event => event.type === "doc_read");
+        expect(reads).toMatchObject([{ documentId: "file-1", status: retry ? "read" : "interrupted" }]);
+        expect(normalizeStoredAssistantEvents(reads)).toMatchObject(reads);
+    }
+});
+
+it("does not turn interrupted document activity into a successful read on reload", () => {
+    const read = { type: "doc_read", filename: "agreement.pdf" };
+    expect(normalizeStoredAssistantEvents([{ ...read, interrupted: true }, { ...read, status: "interrupted" }]))
+        .toMatchObject([{ status: "interrupted" }, { status: "interrupted" }]);
+});
+
+it.each([
+    [400, undefined], [403, undefined], [409, undefined], [429, undefined],
+    [500, "backend"], [503, "backend"], [500, undefined], [503, undefined],
+] as const)("honors ownership through the Word POST parser, hook and notifier for %i (%s)", async (status, owner) => {
+    mocks.stream.mockResolvedValueOnce(response(status, owner));
+    const { result } = renderWordChat();
     await act(async () => { await result.current.handleChat({ content: "Private prompt", model: "gpt-5.4", reasoning: "none" }); });
     expect(result.current.isResponseLoading).toBe(false);
     expect(await Sentry.flush(2000)).toBe(true);
-    expect(events).toHaveLength(owner === "backend" ? 0 : 1);
-    if (owner !== "backend") expect(events[0]?.tags).toMatchObject({ operation: "word_chat.turn", http_status: status, http_method: "POST", request_id: requestId });
+    const clientReports = status >= 500 && owner !== "backend";
+    expect(events).toHaveLength(clientReports ? 1 : 0);
+    if (clientReports) expect(events[0]?.tags).toMatchObject({ operation: "word_chat.turn", http_status: status, http_method: "POST", request_id: requestId });
     expect(JSON.stringify(events)).not.toContain("PRIVATE_BACKEND_DETAIL");
 });
 

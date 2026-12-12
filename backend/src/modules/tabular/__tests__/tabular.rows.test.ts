@@ -21,10 +21,12 @@ describe("review row loading", () => {
     expect(await loadReviewRow(fake.db, "other-review", "row")).toBeNull();
     fake.done();
   });
-  it("preserves legacy document rows and empty folder rows", async () => {
+  it("hides a document row without an authoritative source and keeps an empty folder", async () => {
     for (const document_id of ["legacy", null]) {
       const fake = scriptedDb([{ table: "tabular_review_rows", data: { ...row, document_id } }, { table: "tabular_review_row_sources", data: [] }]);
-      expect((await loadReviewRow(fake.db, "review", "row"))?.source_document_ids).toEqual(document_id ? [document_id] : []);
+      const result = await loadReviewRow(fake.db, "review", "row");
+      if (document_id) expect(result).toBeNull();
+      else expect(result?.source_document_ids).toEqual([]);
       fake.done();
     }
   });

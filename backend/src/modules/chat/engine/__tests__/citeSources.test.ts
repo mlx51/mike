@@ -87,6 +87,13 @@ describe("cite_sources", () => {
     });
   });
 
+  it("tells the model which exact source words replaced a drifted quote", async () => {
+    const { rec } = setup();
+    const result = JSON.parse(await rec.record({ citations: [entry(1, "either party may terminate")] }));
+    expect(result.corrected_quotes).toEqual([{ ref: 1, quote: "Either party may terminate" }]);
+    expect(result.quotes_not_found).toBeUndefined();
+  });
+
   it("reports a quote that is not in its source, and a resent ref replaces it", async () => {
     const { rec, events } = setup();
     const first = JSON.parse(
@@ -311,6 +318,20 @@ describe("cite_sources in a tabular review", () => {
     expect(rec.citations()).toEqual([]);
   });
 
+  it("keeps the cited cell identity when earlier rows and columns disappear", async () => {
+    const review = store();
+    review.columns[1].index = 7;
+    review.cells.set("7:row-b", { summary: "Ten years" });
+    const rec = createCitationRecorder(tabularCitations(review));
+    await record(rec, [{ ref: 1, col_index: 1, row_index: 1, quote: "Ten years" }]);
+    review.columns.shift();
+    review.documents.shift();
+    expect(rec.citations()[0]).toMatchObject({
+      row_id: review.documents[0].id,
+      column_index: review.columns[0].index,
+    });
+  });
+
   it("records cells the model read, checked against their summaries", async () => {
     const rec = createCitationRecorder(tabularCitations(store()));
     const { result, event } = await record(rec, [
@@ -326,6 +347,8 @@ describe("cite_sources in a tabular review", () => {
         ref: 1,
         col_index: 0,
         row_index: 0,
+        row_id: "row-a",
+        column_index: 0,
         col_name: "Rent",
         doc_name: "Lease A.pdf",
         quote: "Rent is $5,000 per month",

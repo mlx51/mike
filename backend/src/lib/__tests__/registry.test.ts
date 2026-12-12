@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
     apiKeyForConfiguredModel,
@@ -96,6 +96,22 @@ describe("loadModelRegistry", () => {
         expect(configuredModelSummaries().map((summary) => summary.id)).toEqual([
             "local-qwen",
         ]);
+    });
+
+    it("identifies invalid entries and fields without logging secrets", () => {
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+            configure({
+                models: [{ ...LOCAL_QWEN, location: "Local", apiKey: "secret-token" }],
+                committees: [{ id: "review", chair: "chair" }],
+            });
+            expect(loadModelRegistry()).toEqual({ models: [], committees: [] });
+            expect(warn).toHaveBeenCalledWith(expect.stringMatching(/local-qwen.*location/));
+            expect(warn).toHaveBeenCalledWith(expect.stringMatching(/review.*members/));
+            expect(JSON.stringify(warn.mock.calls)).not.toContain("secret-token");
+        } finally {
+            warn.mockRestore();
+        }
     });
 
     it("normalizes strings and trailing URL slashes", () => {

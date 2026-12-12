@@ -72,7 +72,8 @@ for (const scope of ["assistant", "project", "tabular"] as const) {
                     if (path === "/api/chat/streaming-regression") {
                         return json({ chat, is_owner: true, access_role: "owner", messages: history() });
                     }
-                    if (["/api/chat", "/api/projects/stress-project/chat", "/api/tabular-review/stress-review/chat"].includes(path) && init?.method === "POST") {
+                    const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+                    if (["/api/chat", "/api/projects/stress-project/chat", "/api/tabular-review/stress-review/chat"].includes(path) && method === "POST") {
                         const answer = ++turn;
                         const encoder = new TextEncoder();
                         const stream = new ReadableStream({
@@ -218,7 +219,8 @@ test("scoped document search activity streams, renders mocked history after relo
                     { id: "question-1", role: "user", content: prompt },
                     { id: "answer-1", role: "assistant", content: [search, { type: "content", text: answer }] },
                 ] : [] });
-            if (path === "/api/chat" && init?.method === "POST") {
+            const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+            if (path === "/api/chat" && method === "POST") {
                 const encoder = new TextEncoder();
                 return Promise.resolve(new Response(new ReadableStream({ async start(controller) {
                     const send = (event: unknown) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));

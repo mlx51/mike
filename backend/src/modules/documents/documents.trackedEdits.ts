@@ -1,23 +1,31 @@
 // Tracked-change edits to a stored .docx: the edits become a new, active
 // document version with one document_edits row per change, which the user
-// later accepts or rejects. The assistant's edit_document tool and playbook
-// reviews both write through here, so version creation stays in this module.
+// later accepts or rejects. As with playbook reviews, one RPC publishes
+// the edits and version only if the document still matches the source.
+// The one exception is a document the same answer generated and has not yet
+// handed over: its edits are made outright (`untracked`).
 
 import crypto from "node:crypto";
 import type { DocEditReplay, EditAnnotation } from "@mike/contracts";
 import { can, ensureDocAccess } from "../../lib/access";
-import { applyDocxEdits, type DocxEdit } from "../../lib/docxEditEngine";
+import {
+  acceptAllDocxRevisions,
+  applyDocxEdits,
+  type DocxEdit,
+} from "../../lib/docxEditEngine";
 import { contentSha256, loadActiveVersion } from "../../lib/documentVersions";
 import { buildDownloadUrl } from "../../lib/downloadTokens";
 import { deleteFileBestEffort, downloadFile, uploadFile } from "../../lib/storage";
 import { reportError } from "../../lib/observability/sentry";
 import type { Db } from "../../lib/supabase";
 import { profileAttributionName } from "../../lib/userLookup";
+import { logError } from "../../lib/log";
+import { safeError } from "../../lib/safeError";
+import { processDocumentTextInline } from "./documents.indexing";
 import {
-  activateDocumentVersion,
-  createDocumentVersion,
-  updateDocumentVersion,
-} from "./documents.lifecycle";
+  captureInlineVersionUpdateCleanup,
+  completeInlineDocumentCleanup,
+} from "./documents.cleanupJobs";
 
 /**
  * Resolve the current .docx bytes for a document, preferring the active
@@ -35,6 +43,11 @@ export async function loadCurrentVersionBytes(
   return { bytes: Buffer.from(raw), storage_path: active.storage_path };
 }
 
+const documentChanged = {
+  ok: false,
+  error: "This document changed. Read the latest version and try again.",
+} as const;
+
 export async function applyTrackedEditsToDocument(params: {
   documentId: string;
   userId: string;
@@ -50,8 +63,8 @@ export async function applyTrackedEditsToDocument(params: {
   expectedVersion?: { id: string; storagePath: string };
   /**
    * If provided, append these edits to the existing turn-scoped version
-   * (overwrites the file at storagePath and reuses the document_versions
-   * row) instead of creating a new version. Used to collapse multiple
+   * (publishes a new file and reuses the document_versions row) instead
+   * of creating a new version. Used to collapse multiple
    * edit_document tool calls within a single assistant turn into one
    * version.
    */
@@ -60,6 +73,14 @@ export async function applyTrackedEditsToDocument(params: {
     versionNumber: number;
     storagePath: string;
   };
+  /**
+   * Make the edits outright in `reuseVersion`: the version is rewritten with
+   * every change accepted and no document_edits rows. For a document the
+   * same answer generated, which nobody else has seen. If the version has
+   * moved on since (the user saved over it, a review added a version), the
+   * edits are tracked in a new version as usual.
+   */
+  untracked?: boolean;
   /**
    * The assistant turn's signal. Checked once the edit is computed and before
    * anything is written: a turn stopped while the source was downloading
@@ -80,10 +101,12 @@ export async function applyTrackedEditsToDocument(params: {
        * edit could not be expressed that way.
        */
       replay: DocEditReplay | null;
+      /** The edits were made outright: the version has no tracked changes. */
+      untracked?: true;
     }
   | { ok: false; error: string }
 > {
-  const { documentId, userId, userEmail, edits, db, reuseVersion } = params;
+  const { documentId, userId, userEmail, edits, db } = params;
 
   const { data: doc } = await db
     .from("documents")
@@ -125,9 +148,6 @@ export async function applyTrackedEditsToDocument(params: {
   )) {
     return { ok: false, error: "This document changed. Run the review again before applying its suggestions." };
   }
-  let versionFilename =
-    activeVersion?.filename?.trim() || "Untitled document";
-
   let raw: ArrayBuffer | null;
   try {
     raw = activeVersion ? await downloadFile(activeVersion.storage_path) : null;
@@ -136,7 +156,26 @@ export async function applyTrackedEditsToDocument(params: {
     return { ok: false, error: "Could not load document bytes." };
   }
   if (!raw || !activeVersion) return { ok: false, error: "Could not load document bytes." };
-  const current = { bytes: Buffer.from(raw), storage_path: activeVersion.storage_path };
+  const current = Buffer.from(raw);
+  const sourceSha256 = contentSha256(current);
+  if (activeVersion.content_sha256 != null && activeVersion.content_sha256 !== sourceSha256)
+    return documentChanged;
+
+  // A draft is rewritten outright only while it is still the file this answer
+  // last wrote. Once someone else has saved over it, or a review has put a
+  // version on top, it is a document someone has seen: track the edits.
+  const draftCurrent =
+    params.untracked === true &&
+    !!params.reuseVersion &&
+    activeVersion.id === params.reuseVersion.versionId &&
+    activeVersion.storage_path === params.reuseVersion.storagePath;
+  const reuseVersion =
+    params.untracked === true && !draftCurrent ? undefined : params.reuseVersion;
+
+  if (reuseVersion && (
+    activeVersion.id !== reuseVersion.versionId ||
+    activeVersion.storage_path !== reuseVersion.storagePath
+  )) return documentChanged;
 
   const { data: authorProfile } = await db
     .from("user_profiles")
@@ -150,7 +189,7 @@ export async function applyTrackedEditsToDocument(params: {
     changes,
     errors,
     replay: steps,
-  } = await applyDocxEdits(current.bytes, edits, { author });
+  } = await applyDocxEdits(current, edits, { author });
 
   if (changes.length === 0) {
     return {
@@ -161,89 +200,41 @@ export async function applyTrackedEditsToDocument(params: {
     };
   }
 
-  const ab = editedBytes.buffer.slice(
-    editedBytes.byteOffset,
-    editedBytes.byteOffset + editedBytes.byteLength,
+  // Made outright: the edited bytes with every change accepted. If that would
+  // leave a revision behind, the changes stay tracked for the user instead.
+  const accepted = draftCurrent
+    ? await acceptAllDocxRevisions(
+        editedBytes,
+        changes.flatMap((change) => change.wIds),
+      )
+    : null;
+  const untracked = accepted !== null;
+  const savedBytes = accepted ?? editedBytes;
+
+  const ab = savedBytes.buffer.slice(
+    savedBytes.byteOffset,
+    savedBytes.byteOffset + savedBytes.byteLength,
   ) as ArrayBuffer;
 
   if (params.signal?.aborted) {
     return { ok: false, error: "The turn was stopped before the edit was saved." };
   }
 
-  let versionRowId: string;
-  let newPath: string;
-  let nextVersionNumber: number;
-
-  if (reuseVersion) {
-    // Reuse the version number, but never overwrite bytes an extraction job
-    // may be reading. Publish the new path/hash together after storage succeeds.
-    if (activeVersion?.id !== reuseVersion.versionId || current.storage_path !== reuseVersion.storagePath) {
-      return { ok: false, error: "This document changed. Read the latest version and try again." };
-    }
-    newPath = `documents/${userId}/${documentId}/edits/${crypto.randomUUID().replace(/-/g, "")}.docx`;
-    versionRowId = reuseVersion.versionId;
-    nextVersionNumber = reuseVersion.versionNumber;
-
-    await uploadFile(newPath, ab, "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
-    const updated = await updateDocumentVersion(db, documentId, versionRowId, {
-      storage_path: newPath,
-      file_type: "docx", size_bytes: editedBytes.byteLength, page_count: null,
-      content_sha256: contentSha256(editedBytes), pdf_storage_path: null,
-    }, { expectedStoragePath: reuseVersion.storagePath });
-    if (updated.error || !updated.data) {
-      // A transport/database error may arrive after the update committed. Only
-      // an acknowledged no-row result proves this new object is unreferenced;
-      // deleting it on an ambiguous failure could destroy the saved document.
-      if (!updated.error) await deleteFileBestEffort(newPath, "assistant-edit-conflict");
-      return { ok: false, error: "Failed to update document version. Read the latest version and try again." };
-    }
-  } else {
-    const versionId = crypto.randomUUID().replace(/-/g, "");
-    newPath = `documents/${userId}/${documentId}/edits/${versionId}.docx`;
-    await uploadFile(
-      newPath,
-      ab,
-      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    );
-
-    // Inherit the filename from the most recent prior version so
-    // user-applied renames carry forward through further edits. Malformed
-    // legacy rows without a filename get a neutral placeholder, not the
-    // parent document filename. We intentionally do NOT append "[Edited Vn]"
-    // — the version number is surfaced separately as a tag in the UI.
-    const { data: prevRow } = await db
-      .from("document_versions")
-      .select("filename, created_at")
-      .eq("document_id", documentId)
-      .order("created_at", { ascending: false })
-      .limit(1)
-      .maybeSingle();
-    const inheritedFilename =
-      (prevRow?.filename as string | null)?.trim() || "Untitled document";
-    versionFilename = inheritedFilename;
-
-    const { data: versionRow, error: verErr } = await createDocumentVersion(db, {
-        document_id: documentId,
-        storage_path: newPath,
-        source: "assistant_edit",
-
-        filename: inheritedFilename,
-        file_type: "docx",
-        size_bytes: editedBytes.byteLength,
-        page_count: null,
-        content_sha256: contentSha256(editedBytes),
-      }, { activate: false });
-    if (verErr || !versionRow) {
-      return { ok: false, error: "Failed to record document version." };
-    }
-    versionRowId = versionRow.id as string;
-    nextVersionNumber = versionRow.version_number;
-  }
-
-  // Insert one row per change
-  const editRows = changes.map((c) => ({
-    document_id: documentId,
-    version_id: versionRowId,
+  const newPath = `documents/${userId}/${documentId}/edits/${crypto.randomUUID().replace(/-/g, "")}.docx`;
+  const version = {
+    storage_path: newPath,
+    content_sha256: contentSha256(savedBytes),
+    size_bytes: savedBytes.byteLength,
+  };
+  const cleanupKeys = reuseVersion
+    ? await captureInlineVersionUpdateCleanup(db, documentId, activeVersion.id, {
+        ...version, pdf_storage_path: null,
+      })
+    : [];
+  // Allocate annotation IDs once. The transaction inserts these exact rows
+  // or none, so the response needn't echo the document text back to us.
+  const editRows = untracked ? [] : changes.map((c) => ({
+    id: crypto.randomUUID(),
     change_id: c.id,
     del_w_id: c.delId ?? null,
     ins_w_id: c.insId ?? null,
@@ -251,34 +242,66 @@ export async function applyTrackedEditsToDocument(params: {
     inserted_text: c.insertedText,
     context_before: c.contextBefore ?? "",
     context_after: c.contextAfter ?? "",
-    status: "pending" as const,
   }));
-  const { data: insertedEdits, error: editsErr } = await db
-    .from("document_edits")
-    .insert(editRows)
-    .select(
-      "id, change_id, del_w_id, ins_w_id, deleted_text, inserted_text, context_before, context_after",
-    );
-
-  if (editsErr || !insertedEdits) {
-    return { ok: false, error: "Failed to record edits." };
+  try {
+    await uploadFile(newPath, ab, "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+  } catch (error) {
+    // Even a lost upload response is safe to clean before publication.
+    await deleteFileBestEffort(newPath, "assistant-edit-upload");
+    throw error;
+  }
+  if (params.signal?.aborted) {
+    await deleteFileBestEffort(newPath, "assistant-edit-stopped");
+    return { ok: false, error: "The turn was stopped before the edit was saved." };
   }
 
-  const activation = await activateDocumentVersion(db, documentId, versionRowId);
-  if (activation.error || !activation.activated) {
-    return { ok: false, error: "Failed to activate document version." };
+  const { data, error } = await db.rpc("publish_document_edits", {
+    p_document_id: documentId,
+    p_expected_version_id: activeVersion.id,
+    p_expected_storage_path: activeVersion.storage_path,
+    p_expected_sha256: activeVersion.content_sha256 ?? null,
+    p_reuse: !!reuseVersion,
+    p_version: version,
+    p_edits: editRows,
+  });
+  if (!error && data?.disposition === "source_changed") {
+    await deleteFileBestEffort(newPath, "assistant-edit-conflict");
+    return documentChanged;
+  }
+  if (error || data?.disposition !== "published" || !data.version_id) {
+    // SQL validation/constraint errors prove rollback. A connection failure
+    // could follow a commit, in which case deleting would destroy live bytes.
+    if (error && (/^(22|23)/.test(error.code) || error.code === "P0002"))
+      await deleteFileBestEffort(newPath, "assistant-edit-rollback");
+    return { ok: false, error: "Failed to publish edits. Read the latest version and try again." };
+  }
+  const versionRowId = data.version_id as string;
+  const nextVersionNumber = (data.version_number ?? reuseVersion?.versionNumber) as number;
+  const versionFilename = (data.filename as string | null)?.trim() || "Untitled document";
+  if (reuseVersion) await completeInlineDocumentCleanup(db, cleanupKeys);
+  await processDocumentTextInline(db, [versionRowId])
+    .catch((err) => logError("document-text", safeError(err)));
+
+  // Edits made outright leave nothing to accept or reject, so no edit rows.
+  // No replay either: its steps would put tracked changes into an editor that
+  // has the draft open.
+  if (untracked) {
+    return {
+      ok: true,
+      version_id: versionRowId,
+      version_number: nextVersionNumber,
+      storage_path: newPath,
+      download_url: buildDownloadUrl(newPath, versionFilename),
+      annotations: [],
+      errors,
+      replay: null,
+      untracked: true,
+    };
   }
 
-  const annotations: EditAnnotation[] = insertedEdits.map(
-    (r: {
-      id: string;
-      change_id: string;
-      deleted_text: string;
-      inserted_text: string;
-      context_before: string | null;
-      context_after: string | null;
-    }) => {
-      const src = changes.find((c) => c.id === r.change_id);
+  const annotations: EditAnnotation[] = editRows.map(
+    (r, index) => {
+      const src = changes[index];
       return {
         kind: "edit",
         edit_id: r.id,
@@ -305,8 +328,7 @@ export async function applyTrackedEditsToDocument(params: {
 
   // Persistent, non-expiring permalink. The backend streams fresh bytes
   // on each request, so this URL stays valid as long as the file exists.
-  const resolvedFilename = versionFilename.trim() || "Untitled document.docx";
-  const permalink = buildDownloadUrl(newPath, resolvedFilename);
+  const permalink = buildDownloadUrl(newPath, versionFilename);
 
   return {
     ok: true,
@@ -317,8 +339,8 @@ export async function applyTrackedEditsToDocument(params: {
     annotations,
     errors,
     replay: steps && {
-      base_sha256: contentSha256(current.bytes),
-      result_sha256: contentSha256(editedBytes),
+      base_sha256: sourceSha256,
+      result_sha256: version.content_sha256,
       author: steps.author,
       text_digest: steps.textDigest,
       steps: steps.steps,

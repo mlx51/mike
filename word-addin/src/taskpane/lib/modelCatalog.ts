@@ -10,6 +10,7 @@
 // of Office globals and add-in-only packages: tests in frontend/src/wordAddin
 // import this file across packages.
 import {
+  hasConfiguredModelProvider as hasConfiguredModelProviderForKeys,
   isModelAvailable as isModelAvailableForKeys,
   noModelsReason as noModelsReasonForKeys,
   unavailableModelMessage as unavailableModelMessageForKeys,
@@ -21,7 +22,7 @@ import type { ApiKeyStatus } from "../types";
 
 /** GET /user/api-keys' flat map in the shape the shared rules read. */
 function providerKeyStates(status: ApiKeyStatus): ProviderKeyStates {
-  const { sources: _sources, enabled = {}, ...configured } = status;
+  const { sources = {}, enabled = {}, ...configured } = status;
   const providers = new Set([
     ...Object.keys(configured),
     ...Object.keys(enabled),
@@ -32,9 +33,15 @@ function providerKeyStates(status: ApiKeyStatus): ProviderKeyStates {
       {
         configured: configured[provider as keyof typeof configured] === true,
         enabled: enabled[provider],
+        source: sources[provider],
       },
     ]),
   );
+}
+
+/** Whether any model provider, a router included, can run work. */
+export function hasConfiguredModelProvider(status: ApiKeyStatus): boolean {
+  return hasConfiguredModelProviderForKeys(providerKeyStates(status));
 }
 
 export function isModelAvailable(
@@ -58,13 +65,15 @@ export function unavailableModelMessage(
   );
 }
 
-/** Why the picker is empty. */
+/** Why the picker is empty; in an organization, whether its admins can fix it. */
 export function noModelsReason(
   status: ApiKeyStatus | null,
   selections: Partial<RouterSelections>,
+  inOrganization = false,
 ): NoModelsReason {
   return noModelsReasonForKeys(
     status ? providerKeyStates(status) : null,
     selections,
+    inOrganization,
   );
 }

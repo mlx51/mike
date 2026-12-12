@@ -27,6 +27,7 @@ import {
     setApiKeyEnabledFor,
     type ApiKeyProvider,
     type ApiKeyStatus,
+    type SaveApiKeyResult,
 } from "../../lib/providerCredentials/index";
 import { normalizeRouterModels } from "../../lib/routerModelValidation";
 
@@ -122,7 +123,7 @@ export async function saveOrgApiKey(
         apiKey: string | null;
         settings?: unknown;
     },
-): Promise<OrgResult<{ settings: OrgApiKeySettings }>> {
+): Promise<OrgResult<{ settings: OrgApiKeySettings }> | Extract<SaveApiKeyResult, { kind: "save_failed" }>> {
     const role = await getOrgRole(params.actorId, params.orgId, db);
     if (!role) return { ok: false, kind: "not_found" };
     if (!isOrgAdmin(role)) return { ok: false, kind: "forbidden" };
@@ -135,15 +136,7 @@ export async function saveOrgApiKey(
         savedBy: params.actorId,
     });
     if (!saved.ok) {
-        if (saved.kind === "save_failed")
-            return {
-                ok: false,
-                kind: "db_error",
-                detail:
-                    saved.error instanceof Error
-                        ? saved.error.message
-                        : String(saved.error),
-            };
+        if (saved.kind === "save_failed") return saved;
         return { ok: false, kind: "validation", detail: saved.detail };
     }
 

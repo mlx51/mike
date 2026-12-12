@@ -1,3 +1,5 @@
+import { filterReadableReviewRows, loadReviewRows } from "../../modules/tabular/tabular.service";
+import { readableReviewChatSources } from "../../lib/tabularChatAccess";
 import { loadMemoryExport } from "../../lib/memory/export";
 import {
     checkProjectAccess,
@@ -214,14 +216,43 @@ async function loadUserTabularChats(
     const chats = candidates.filter(
         (chat) => typeof chat.review_id === "string" && reviewIds.has(chat.review_id),
     );
-    const chatIds = idsFrom(chats);
+    return exportReviewChats(db, readableReviews, chats, userId, userEmail);
+}
+
+/** Apply the same source permissions as the grid, even to the review creator. */
+async function exportReviewCells(
+    db: Db,
+    reviewIds: string[],
+    userId: string,
+    userEmail: string | null | undefined,
+) {
+    const cells = await selectByIds(db, "tabular_cells", "review_id", reviewIds);
+    if (!cells.length) return [];
+    const rows = await mapWithConcurrency(reviewIds, 8, id => loadReviewRows(db, id));
+    const visible = await filterReadableReviewRows(db, rows.flat(), [], userId, userEmail);
+    const allowed = new Set(visible.rows.map(row => row.id));
+    return cells.filter(cell => allowed.has(cell.row_id as string));
+}
+
+async function exportReviewChats(
+    db: Db,
+    reviews: Row[],
+    chats: Row[],
+    userId: string,
+    userEmail: string | null | undefined,
+) {
     const messages = await selectByIds(
         db,
         "tabular_review_chat_messages",
         "chat_id",
-        chatIds,
+        idsFrom(chats),
     );
-    return { chats, messages };
+    const readable = await readableReviewChatSources(db, reviews, chats, userId, userEmail);
+    return {
+        chats: chats.filter(chat => readable.has(chat.id as string)),
+        messages: messages.filter(message => readable.has(message.chat_id as string))
+            .map(({ source_document_ids, ...message }) => message),
+    };
 }
 
 /**
@@ -363,27 +394,16 @@ export async function buildUserTabularReviewsExport(
     const reviewIds = idsFrom(tabularReviews);
 
     const [cells, chats] = await Promise.all([
-        selectByIds(db, "tabular_cells", "review_id", reviewIds),
+        exportReviewCells(db, reviewIds, userId, userEmail),
         selectByIds(db, "tabular_review_chats", "review_id", reviewIds),
     ]);
-    const chatIds = idsFrom(chats);
-    const messages = await selectByIds(
-        db,
-        "tabular_review_chat_messages",
-        "chat_id",
-        chatIds,
-    );
-
     return {
         exported_at: new Date().toISOString(),
         user: { id: userId, email: userEmail ?? null },
         workspace: workspaceLabel(orgId),
         tabular_reviews: tabularReviews,
         tabular_cells: cells,
-        tabular_review_chats: {
-            chats,
-            messages,
-        },
+        tabular_review_chats: await exportReviewChats(db, tabularReviews, chats, userId, userEmail),
     };
 }
 
@@ -607,7 +627,7 @@ export async function buildUserAccountExport(
         selectByIds(db, "project_subfolders", "project_id", projectIds),
         selectByIds(db, "document_versions", "document_id", documentIds),
         selectByIds(db, "document_edits", "document_id", documentIds),
-        selectByIds(db, "tabular_cells", "review_id", reviewIds),
+        exportReviewCells(db, reviewIds, userId, userEmail),
     ]);
 
     return {

@@ -106,6 +106,21 @@ describe("insertAssistantMessage", () => {
         });
     });
 
+    it("distinguishes a deleted chat from an unrelated foreign-key failure", async () => {
+        for (const key of ["chat_id", "author_user_id"]) {
+            const error = { code: "23503", message: `violates foreign key constraint "chat_messages_${key}_fkey"` };
+            const { db } = makeDb(error);
+            const result = await insertAssistantMessage(db, {
+                chatId: "chat-1", assistantMessageId: "assistant-1", events, citations,
+                authorUserId: "user-1", inputMessageId: "input-1",
+            });
+            expect(result).toEqual({
+                ok: false, error: key === "chat_id"
+                    ? expect.objectContaining({ kind: "project_chat.chat_missing", cause: error }) : error,
+            });
+        }
+    });
+
     it("reports a driver error so the route can log its own save failure", async () => {
         const driverError = { message: "insert violates foreign key" };
         const { db } = makeDb(driverError);

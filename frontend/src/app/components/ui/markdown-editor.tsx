@@ -3,7 +3,7 @@
 import { useEditor, EditorContent, useEditorState } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import { TableKit } from "@tiptap/extension-table";
-import { Markdown } from "tiptap-markdown";
+import { Markdown, type MarkdownStorage } from "tiptap-markdown";
 import { marked } from "marked";
 import { useEffect, useRef, useState } from "react";
 import {
@@ -124,9 +124,9 @@ function AppToolbarButton({
 }
 
 function getEditorMarkdown(editor: NonNullable<ReturnType<typeof useEditor>>) {
-  // tiptap-markdown adds .markdown to storage but isn't typed on Editor.storage
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return (editor.storage as any).markdown.getMarkdown() as string;
+  // Only this editor is guaranteed to install the Markdown extension.
+  const storage = editor.storage as typeof editor.storage & { markdown: MarkdownStorage };
+  return storage.markdown.getMarkdown();
 }
 
 export function MarkdownEditor({

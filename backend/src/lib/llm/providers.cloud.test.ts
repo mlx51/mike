@@ -1,9 +1,16 @@
+import { TEST_USAGE } from "../../__tests__/helpers/modelUsage";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   bedrockModelSupportsCachePoint,
   completeWithProvider,
   streamWithProvider,
 } from "./providers";
+import {
+  isUserProviderRefusal,
+  providerFailureKind,
+  providerFailureLevel,
+} from "./providerErrors";
+import { UserFacingError } from "../userFacingError";
 
 function bedrockConverseResponse() {
   return Response.json({
@@ -283,6 +290,38 @@ describe("Azure OpenAI adapter", () => {
     expect(requestOf(fetchMock).url).toBe(
       "https://contoso.cognitiveservices.azure.com/openai/v1/responses?api-version=v1",
     );
+  });
+
+  // MIK-244: Azure answers 404 for a deployment name or an endpoint that is
+  // not there, in more than one body.
+  it.each([
+    ["an unknown deployment", '{"error":{"code":"DeploymentNotFound","message":"The API deployment for this resource does not exist."}}', true],
+    ["a path the resource does not serve", '{"error":{"code":"404","message":"Resource not found"}}', false],
+    ["an empty answer", "", false],
+  ])("tells the owner of the key which deployment a 404 was for: %s", async (_case, body, azuresOwnVerdict) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(body, { status: 404, headers: { "content-type": "application/json" } })),
+    );
+
+    const failure = await streamWithProvider({ usage: TEST_USAGE,
+      model: "azure/contract-review",
+      systemPrompt: "s",
+      messages: [{ role: "user", content: "x" }],
+      apiKeys: {
+        azure: "user-azure-key",
+        providerSettings: { azure: { endpoint: "contoso-openai" } },
+      },
+    }).catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(UserFacingError);
+    expect((failure as Error).message).toBe(
+      'Azure OpenAI found no deployment named "contract-review". Check the deployment name and the endpoint in Settings → API Keys, or select another model.',
+    );
+    expect(providerFailureKind(failure)).toBe("chat.provider_rejected");
+    // Only Azure's own verdict is kept out of Sentry; the rest is a warning there.
+    expect(isUserProviderRefusal(failure)).toBe(azuresOwnVerdict);
+    expect(providerFailureLevel(failure)).toBe("warning");
   });
 
   it("never sends a user's key to the deployment's endpoint", async () => {

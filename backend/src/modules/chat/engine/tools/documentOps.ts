@@ -37,6 +37,7 @@ import {
 import {
   ExtractionLimitError,
   ExtractionBusyError,
+  ExtractionParseError,
   withExtractionRequest,
 } from "../../../../lib/extraction/isolated";
 
@@ -205,24 +206,25 @@ export async function generateDocx(
     ];
     const normalizeTable = (
       table: unknown,
-    ): { headers: string[]; rows: string[][] } | null => {
+    ): { headers: string[]; rows: string[][]; adjusted?: string } | null => {
       if (!table || typeof table !== "object") return null;
       const raw = table as { headers?: unknown; rows?: unknown };
-      const headers = Array.isArray(raw.headers)
-        ? raw.headers
-            .map((header) => (typeof header === "string" ? header.trim() : ""))
-            .filter(Boolean)
-        : [];
+      const rawHeaders = Array.isArray(raw.headers) ? raw.headers : [];
+      const headers = rawHeaders.map(header => String(header ?? "").trim());
       if (headers.length === 0) return null;
 
       const rawRows = Array.isArray(raw.rows) ? raw.rows : [];
-      const rows = rawRows
-        .filter((row): row is unknown[] => Array.isArray(row))
-        .map((row) =>
-          headers.map((_, i) => (typeof row[i] === "string" ? row[i] : "")),
-        );
+      const rows = normalizeRows(rawRows, headers.length);
+      const notes: string[] = [];
+      const refitted = rawRows.filter(
+        row => Array.isArray(row) && row.length !== headers.length,
+      ).length;
+      if (refitted > 0)
+        notes.push(`${refitted} row(s) padded or cut to ${headers.length} cells`);
+      const dropped = rawRows.length - rows.length;
+      if (dropped > 0) notes.push(`${dropped} entry(ies) that were not rows dropped`);
 
-      return { headers, rows };
+      return { headers, rows, ...(notes.length ? { adjusted: notes.join("; ") } : {}) };
     };
     const stripManualNumbering = (
       value: string,
@@ -252,7 +254,7 @@ export async function generateDocx(
     const normalizeHeadingText = (value: string) =>
       value
         .trim()
-        .replace(/[^a-zA-Z0-9]+/g, " ")
+        .replace(/[^\p{L}\p{N}\p{M}]+/gu, " ")
         .trim()
         .toLowerCase();
 
@@ -592,9 +594,20 @@ function excelColumnName(index: number) {
   return name;
 }
 
-function normalizeSheetName(value: unknown, fallback: string) {
-  const raw = typeof value === "string" && value.trim() ? value.trim() : fallback;
-  return raw.replace(/[:\\/?*[\]]/g, " ").trim().slice(0, 31) || fallback;
+function uniqueSheetName(value: unknown, fallback: string, used: Set<string>) {
+  const raw = typeof value === "string" ? value : "";
+  const base = raw.replace(/[:\\/?*[\]]/g, " ").trim() || fallback;
+  // Excel counts the suffix towards the 31-character limit too.
+  for (let index = 1; ; index++) {
+    const suffix = index === 1 ? "" : ` (${index})`;
+    const stem = base.slice(0, 31 - suffix.length).replace(/[\uD800-\uDBFF]$/, "").trimEnd();
+    const name = stem + suffix;
+    const key = name.toLowerCase();
+    if (!used.has(key)) {
+      used.add(key);
+      return name;
+    }
+  }
 }
 
 function normalizeRows(rows: unknown, colCount: number) {
@@ -608,11 +621,12 @@ function normalizeRows(rows: unknown, colCount: number) {
     );
 }
 
-async function buildXlsxWorkbook(title: string, sheetsInput: unknown[]) {
+export async function buildXlsxWorkbook(title: string, sheetsInput: unknown[]) {
   const JSZip = (await import("jszip")).default;
   const zip = new JSZip();
   const sheets = sheetsInput.length ? sheetsInput : [{ name: title, columns: [], rows: [] }];
 
+  const usedNames = new Set<string>();
   const normalizedSheets = sheets.map((sheet, index) => {
     const raw = (sheet && typeof sheet === "object" ? sheet : {}) as {
       name?: unknown;
@@ -620,11 +634,11 @@ async function buildXlsxWorkbook(title: string, sheetsInput: unknown[]) {
       rows?: unknown;
     };
     const columns = Array.isArray(raw.columns)
-      ? raw.columns.map((col) => String(col ?? "")).filter((col) => col.trim())
+      ? raw.columns.map((col) => String(col ?? ""))
       : [];
     const fallbackColumns = columns.length ? columns : ["Value"];
     return {
-      name: normalizeSheetName(raw.name, `Sheet ${index + 1}`),
+      name: uniqueSheetName(raw.name, `Sheet ${index + 1}`, usedNames),
       columns: fallbackColumns,
       rows: normalizeRows(raw.rows, fallbackColumns.length),
     };
@@ -1205,6 +1219,9 @@ export function clearTurnReadsForDocument(
 // Lifetime is one turn's DocStore; retain only the latest read per label.
 const turnDocumentTexts = new WeakMap<DocStore, Map<string, { key: string; text: string }>>();
 
+/** Safe tool-facing failure. Never pass an error sentence off as source text. */
+export class DocumentReadError extends Error {}
+
 export async function readDocumentContent(
   docLabel: string,
   docStore: DocStore,
@@ -1224,7 +1241,7 @@ export async function readDocumentContent(
       `[read_document] MISS — docLabel "${docLabel}" not in docStore. Known labels:`,
       Array.from(docStore.keys()),
     );
-    return "Document not found.";
+    throw new DocumentReadError("Document not found.");
   }
   devLog(
     `[read_document] docInfo: filename="${docInfo.filename}", file_type="${docInfo.file_type}", storage_path="${docInfo.storage_path}"`,
@@ -1238,11 +1255,12 @@ export async function readDocumentContent(
     readIdentity?.versionId ?? docIndex?.[docLabel]?.version_id ?? null;
   const versionNumber =
     readIdentity?.versionNumber ?? docIndex?.[docLabel]?.version_number ?? null;
-  const emitDocRead = () => {
+  const emitDocRead = (error?: string) => {
     if (!emitEvents) return;
     write(
       `data: ${JSON.stringify({
         type: "doc_read",
+        ...(error ? { error } : {}),
         filename: docInfo.filename,
         document_id: readIdentity?.documentId ?? documentId,
         version_id: versionId,
@@ -1287,8 +1305,7 @@ export async function readDocumentContent(
     // version id. Recheck access before serving persisted text or any bytes.
     if (docInfo.search_source) {
       if (!db || !documentId || !versionId) {
-        emitDocRead();
-        return "Document could not be read.";
+        throw new DocumentReadError("Document could not be read.");
       }
       const actor = {
         userId: docInfo.search_source.userId, userEmail: docInfo.search_source.userEmail,
@@ -1301,13 +1318,13 @@ export async function readDocumentContent(
         const current = await storedDocumentTextCurrent(db, {
           ...actor, revision: docInfo.search_source.revision,
         });
+        if (!current) throw new DocumentReadError("Document could not be read.");
         emitDocRead();
-        return current ? cached.text : "Document could not be read.";
+        return cached.text;
       }
       const stored = await readStoredDocumentText(db, actor);
       if (!stored || stored.revision !== docInfo.search_source.revision || stored.status !== "ready") {
-        emitDocRead();
-        return "Document could not be read.";
+        throw new DocumentReadError("Document could not be read.");
       }
       emitDocRead();
       const notice = stored.textless_page_count
@@ -1362,8 +1379,7 @@ export async function readDocumentContent(
         devLog(
           `[read_document] FAILED to download any bytes for docLabel="${docLabel}" (tried path="${sourcePath}")`,
         );
-        emitDocRead();
-        return "Document could not be read.";
+        throw new DocumentReadError("Document could not be read.");
       }
       // Log the first 8 bytes so we can identify real file format regardless
       // of the declared file_type. Valid .docx starts with "PK\x03\x04"
@@ -1428,7 +1444,7 @@ export async function readDocumentContent(
             ? extractedTextKey(versionId)
             : null;
         const cached = cacheKey ? await downloadFileIfAvailable(cacheKey) : null;
-        if (cached) {
+        if (cached?.byteLength) {
           text = Buffer.from(cached).toString("utf8");
           devLog(
             `[read_document] legacy Office text served from cache key="${cacheKey}" length=${text.length} for filename="${docInfo.filename}"`,
@@ -1475,27 +1491,25 @@ export async function readDocumentContent(
       `[read_document] THREW for docLabel="${docLabel}" filename="${docInfo.filename}":`,
       err,
     );
-    if (emitEvents)
-      write(
-        `data: ${JSON.stringify({
-          type: "doc_read",
-          filename: docInfo.filename,
-          document_id: readIdentity?.documentId ?? documentId,
-          version_id: versionId,
-          version_number: versionNumber,
-        })}\n\n`,
-      );
-    if (err instanceof ExtractionBusyError) return "Document processing is busy. Try again shortly.";
-    return err instanceof ExtractionLimitError
-      ? "Document is too large to read."
-      : "Document could not be read.";
+    if (err instanceof DocumentReadError) {
+      emitDocRead(err.message);
+      throw err;
+    }
+    let message = "Document could not be read.";
+    if (err instanceof ExtractionBusyError) message = "Document processing is busy. Try again shortly.";
+    else if (err instanceof ExtractionLimitError) message = "Document is too large to read.";
+    else if (err instanceof ExtractionParseError && docInfo.file_type?.toLowerCase() === "pdf") {
+      message = "This PDF could not be read. It may be password-protected or damaged.";
+    }
+    emitDocRead(message);
+    throw new DocumentReadError(message, { cause: err });
   }
 }
 
-/** A hyphen, dash or minus sign directly between two digits. */
-function isDashBetweenDigits(text: string, i: number): boolean {
+/** A numeric separator, range dash or minus sign directly between digits. */
+function isNumericSeparator(text: string, i: number): boolean {
   return (
-    /[\p{Pd}\u2212]/u.test(text[i]) &&
+    /[.,\p{Pd}\u2212]/u.test(text[i]) &&
     /\p{N}/u.test(text[i - 1] ?? "") &&
     /\p{N}/u.test(text[i + 1] ?? "")
   );
@@ -1558,12 +1572,10 @@ export function normalizeWithMap(
         prevSpace = true;
       }
     } else if (stripPunctuation && isPunctuation(ch)) {
-      // A dash between two digits belongs to a number range or identifier
-      // ("pp. 3-7", "No. 21-1234"); deleting it would make "pp. 3-7" equal
-      // "pp. 37". Keep one canonical hyphen there instead, so "3-7" still
-      // matches "3–7" but never "37".
-      if (isDashBetweenDigits(text, i)) {
-        norm.push("-");
+      // Keep decimal, section and grouping separators. Treat dash styles
+      // alike in ranges and identifiers, but never turn 3–7 or 3.7 into 37.
+      if (isNumericSeparator(text, i)) {
+        norm.push(ch === "." || ch === "," ? ch : "-");
         origIdx.push(i);
         prevSpace = false;
       }
@@ -1571,8 +1583,10 @@ export function normalizeWithMap(
       // so "foo, bar" -> "foo bar" but "U.S." -> "us".
       continue;
     } else {
-      norm.push(ch.toLowerCase());
-      origIdx.push(i);
+      const lower = ch.toLowerCase();
+      norm.push(lower);
+      // String offsets count UTF-16 units. İ becomes i plus a combining dot.
+      for (let j = 0; j < lower.length; j++) origIdx.push(i);
       prevSpace = false;
     }
   }
@@ -1751,15 +1765,13 @@ export async function findInDocumentContent(params: {
     })}\n\n`,
   );
 
-  const text = await readDocumentContent(
-    docLabel,
-    docStore,
-    write,
-    docIndex,
-    db,
-    { emitEvents: false, readIdentity },
-  );
-  if (!text || text === "Document could not be read.") {
+  let text: string;
+  try {
+    text = await readDocumentContent(docLabel, docStore, write, docIndex, db, {
+      emitEvents: false, readIdentity,
+    });
+  } catch (error) {
+    if (!(error instanceof DocumentReadError)) throw error;
     write(
       `data: ${JSON.stringify({
         type: "doc_find",
@@ -1768,13 +1780,13 @@ export async function findInDocumentContent(params: {
         version_id: versionId,
         version_number: versionNumber,
         query,
-        total_matches: 0,
+        error: error.message,
       })}\n\n`,
     );
     return JSON.stringify({
       ok: false,
       filename: docInfo.filename,
-      error: "Document could not be read.",
+      error: error.message,
     });
   }
 
@@ -1835,6 +1847,7 @@ export type TurnEditState = Map<
 export type TurnReadState = Map<
   string,
   {
+    toolCallId?: string;
     docLabel: string;
     filename: string;
     documentId?: string;

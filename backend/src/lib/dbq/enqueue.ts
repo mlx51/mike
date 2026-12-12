@@ -225,7 +225,26 @@ export async function enqueueStorageCleanup(
     db: Db,
     keys: string[],
     prefixes: string[] = [],
+    failedUpload?: { documentId: string; userId: string },
 ): Promise<void> {
+    if (failedUpload) {
+        // Never fall back to deleting objects on a missing acknowledgement.
+        // Only the transaction knows whether a published version survived.
+        const { data, error } = await db.rpc("remove_failed_created_document", {
+            p_document_id: failedUpload.documentId,
+            p_user_id: failedUpload.userId,
+            p_keys: keys,
+        });
+        if (error) throw error;
+        if (data && redisEnabled()) {
+            try {
+                await enqueueAppJobDelivery(data as string);
+            } catch (err) {
+                reportDeliveryFailure("redis delivery failed", "storage.cleanup", err);
+            }
+        }
+        return;
+    }
     if (keys.length === 0 && prefixes.length === 0) return;
     try {
         await enqueueDbJob(db, {

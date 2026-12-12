@@ -16,6 +16,7 @@ import {
     citationVerificationAriaLabel,
     citationVerificationPillClassName,
 } from "./citationVerification";
+import { rehypeCitations } from "./citationPreprocessor";
 import { internalCaseHref } from "./citationUtils";
 
 function isSameOrigin(url: string): boolean {
@@ -71,7 +72,7 @@ function MarkdownContentImpl({
                     [remarkMath, { singleDollarTextMath: false }],
                     remarkGfm,
                 ]}
-                rehypePlugins={[rehypeKatex]}
+                rehypePlugins={[rehypeCitations(inlineCitationTargets), rehypeKatex]}
                 urlTransform={(url) =>
                     /^us-case-\d+$/.test(url) ? url : defaultUrlTransform(url)
                 }
@@ -200,11 +201,9 @@ function MarkdownContentImpl({
                     code: (props) => {
                         const { children, ...codeProps } =
                             withoutMarkdownNode(props);
-                        const text = String(children);
-                        const citMatch = text.match(/^§(\d+)§$/);
-                        if (citMatch) {
-                            const idx = parseInt(citMatch[1]);
-                            const annotation = inlineCitationTargets[idx];
+                        const ref = props.node?.properties.dataCitationRef;
+                        if (typeof ref === "number") {
+                            const annotation = inlineCitationTargets.find((item) => item.ref === ref);
                             if (annotation) {
                                 const tooltipText = citationTooltip(annotation);
                                 return (

@@ -11,6 +11,7 @@
 
 import { AppError } from "../../lib/appError";
 import { asReportableError } from "../../lib/httpError";
+import { providerFailureLevel } from "../../lib/llm/providerErrors";
 import {
   reportError,
   type ReportLevel,
@@ -65,20 +66,20 @@ export function importReportStage(
 
 /**
  * Failures that are the model's or the provider's, not ours: a timeout, an
- * answer that would not validate, a provider error. Still worth an issue, at
- * warning level, so a model that regresses shows up without paging anyone.
+ * answer that would not validate. Classify provider refusals and outages
+ * like chat, but only during model work. A 503 while saving is ours.
  */
 const WARNING_ERROR_NAMES = new Set([
   "TimeoutError",
   "ZodError",
   "PlaybookModelOutputError",
-  "AI_APICallError",
-  "AI_RetryError",
 ]);
 
-function defaultLevel(error: unknown): ReportLevel {
-  const name = error instanceof Error ? error.name : "";
-  return WARNING_ERROR_NAMES.has(name) ? "warning" : "error";
+function defaultLevel(error: unknown, stage: PlaybookReportStage): ReportLevel {
+  if (error instanceof Error && WARNING_ERROR_NAMES.has(error.name)) return "warning";
+  return stage === "review.model" || stage === "import.compile" || stage === "import.check"
+    ? providerFailureLevel(error)
+    : "error";
 }
 
 /**
@@ -104,7 +105,7 @@ export function reportPlaybookFailure(
   for (const [key, value] of Object.entries(context.ids))
     if (typeof value === "string" && value) extra[key] = value;
   reportError(reportable, {
-    level: context.level ?? defaultLevel(reportable),
+    level: context.level ?? defaultLevel(reportable, context.stage),
     tags: {
       component: "playbooks",
       stage: context.stage,

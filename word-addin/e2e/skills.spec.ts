@@ -539,3 +539,134 @@ test("can go back from one skill and open another", async ({
   );
   await expect(page.getByText("Summarize the document.")).toHaveCount(0);
 });
+
+test("preserves a hidden title, serializes edits and reopens the last draft after Back", async ({
+  addin,
+  page,
+}) => {
+  const title = "Summarize document\r\n==================\r\n\r\n";
+  const row = { ...SKILLS[0], skill_md: title + "Original." };
+  await openSkills(addin, [row]);
+  const writes: string[] = [];
+  let release!: () => void;
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/skills/wf-summary", async (route) => {
+    const { skill_md } = route.request().postDataJSON();
+    writes.push(skill_md);
+    if (writes.length === 1) await blocked;
+    await route.fulfill({ json: { ...row, skill_md } });
+  });
+  const select = page.getByRole("button", { name: /Summarize document.*Litigation/ });
+  const back = page.getByRole("button", { name: "Back to skills" });
+  const editor = page.locator(".skill-editor-content");
+  await select.click();
+  await expect(editor).toHaveText("Original.");
+  await editor.fill("First.");
+  await expect.poll(() => writes).toEqual([title + "First."]);
+  await editor.fill("Latest.");
+  await back.click();
+  await select.click();
+  await expect(editor).toHaveText("Latest.");
+  expect(writes).toHaveLength(1);
+  release();
+  await expect.poll(() => writes).toEqual([title + "First.", title + "Latest."]);
+  await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+  await back.click();
+  await select.click();
+  await expect(editor).toHaveText("Latest.");
+});
+
+test("keeps a distinct instructional heading and supports keyboard table insertion", async ({
+  addin,
+  page,
+}) => {
+  const instruction = "# Check the appendix";
+  const row = { ...SKILLS[0], skill_md: instruction + "\n\nReview here." };
+  await openSkills(addin, [row]);
+  await addin.mockApiJson("PATCH", "**/skills/wf-summary", row);
+  await page.getByRole("button", { name: /Summarize document.*Litigation/ }).click();
+  await expect(page.locator(".skill-editor-content h1")).toHaveText("Check the appendix");
+  await page.getByRole("button", { name: "Show raw Markdown" }).press("Enter");
+  const raw = page.getByLabel("Raw Markdown");
+  await expect(raw).toHaveValue(row.skill_md);
+  await raw.focus();
+  await raw.evaluate((input: HTMLTextAreaElement) =>
+    input.setSelectionRange(input.value.length, input.value.length));
+  await page.getByRole("button", { name: "Insert table" }).press("Space");
+  await expect(page.getByRole("button", { name: /Insert \d by \d table/ })).toHaveCount(25);
+  const saved = page.waitForRequest((req) =>
+    req.method() === "PATCH" && req.url().endsWith("/skills/wf-summary"));
+  await page.getByRole("button", { name: "Insert 2 by 3 table" }).press("Enter");
+  const markdown = await raw.inputValue();
+  expect(markdown).toContain(row.skill_md + "\n| Column 1");
+  expect(markdown.match(/Column 1 \| Column 2 \| Column 3/g)).toHaveLength(1);
+  expect((await saved).postDataJSON()).toEqual({ skill_md: markdown });
+});
+
+test("keeps a failed draft after Back and retries only on request", async ({ addin, page }) => {
+  await openSkills(addin, SKILLS);
+  const writes: string[] = [];
+  await page.route("**/skills/wf-summary", async (route) => {
+    const { skill_md } = route.request().postDataJSON();
+    writes.push(skill_md);
+    if (writes.length === 1) {
+      await route.fulfill({ status: 503, json: { code: "temporarily_unavailable" } });
+    } else {
+      await route.fulfill({ json: { ...SKILLS[0], skill_md } });
+    }
+  });
+  const select = page.getByRole("button", { name: /Summarize document.*Litigation/ });
+  const editor = page.locator(".skill-editor-content");
+  const retry = page.getByRole("button", { name: "Retry" });
+  await select.click();
+  await editor.fill("Unsaved.");
+  await expect(retry).toBeVisible();
+  await page.getByRole("button", { name: "Back to skills" }).click();
+  await select.click();
+  await expect(editor).toHaveText("Unsaved.");
+  expect(writes).toEqual(["# Summarize document\n\nUnsaved."]);
+  await retry.click();
+  await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+  expect(writes).toEqual([writes[0], writes[0]]);
+});
+
+test("protects a conflicted prompt through a section change and reloads only on request", async ({
+  addin,
+  page,
+}) => {
+  const row = { ...SKILLS[0], skill_md: "Original", prompt_revision: "before" };
+  const other = { ...row, skill_md: "Someone else's edit", prompt_revision: "after" };
+  const writes: unknown[] = [];
+  await openSkills(addin, [row]);
+  await page.route("**/skills/wf-summary", async (route) => {
+    const body = route.request().postDataJSON();
+    writes.push(body);
+    if (writes.length === 1) {
+      await route.fulfill({ status: 409, json: { code: "skill_prompt_conflict" } });
+    } else {
+      await route.fulfill({ json: { ...other, skill_md: body.skill_md, prompt_revision: "saved" } });
+    }
+  });
+  const select = page.getByRole("button", { name: /Summarize document.*Litigation/ });
+  const editor = page.locator(".skill-editor-content");
+  const discard = page.getByRole("button", { name: "Discard my draft and reload" });
+  await select.click();
+  await editor.fill("My local edit");
+  await expect(discard).toBeVisible();
+  await expect(page.getByRole("button", { name: "Retry" })).toHaveCount(0);
+  await editor.fill("Keep this draft");
+  await addin.mockApiJson("GET", "**/skills?*", [other]);
+  for (const name of ["Assistant", "Skills"]) {
+    await page.getByRole("button", { name: "Open menu" }).click();
+    await page.getByRole("menuitem", { name }).click();
+  }
+  await select.click();
+  await expect(editor).toHaveText("Keep this draft");
+  expect(writes).toEqual([{ skill_md: "My local edit", expected_prompt_revision: "before" }]);
+  await discard.click();
+  await select.click();
+  await expect(editor).toHaveText("Someone else's edit");
+  await editor.fill("Reconciled");
+  await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+  expect(writes[1]).toEqual({ skill_md: "Reconciled", expected_prompt_revision: "after" });
+});

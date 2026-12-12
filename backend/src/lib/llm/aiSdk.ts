@@ -1,9 +1,11 @@
+import { markErrorHandled } from "../observability/sentry";
 import { installProviderWarningLogger } from "./warnings";
 import type { LanguageModel, LanguageModelMiddleware, ToolSet } from "ai" with {
   "resolution-mode": "import",
 };
 import type * as AiSdk from "ai" with { "resolution-mode": "import" };
 import type {
+  CompleteProviderParams,
   LlmMessage,
   NormalizedToolCall,
   NormalizedToolResult,
@@ -15,6 +17,7 @@ import type {
   TokenUsage,
 } from "./types";
 import type { WebSource } from "@mike/contracts";
+import { providerScope } from "./providerFailureGate";
 import { providerDeadlines } from "./providerDeadlines";
 import {
   loadToolInputChecker,
@@ -133,6 +136,7 @@ export async function aiSdkFetch(
 }
 
 export type AiSdkAdapterConfig = {
+  stepCachePoint?: boolean;
   provider: Provider;
   label: string;
   model: Exclude<LanguageModel, string>;
@@ -168,6 +172,13 @@ export type AiSdkAdapterConfig = {
    */
   requestProviderOptions?: StreamTextProviderOptions;
 };
+
+function chatOutputBudget(
+  config: AiSdkAdapterConfig,
+  reasoning: StreamChatParams["reasoning"],
+) {
+  return maxOutputTokensFor(config.provider, config.defaultMaxOutputTokens?.(reasoning));
+}
 
 /** Per-namespace merge: a later set's fields win within a namespace. */
 function mergeProviderOptions(
@@ -381,6 +392,15 @@ function toModelMessage(
   };
 }
 
+type CacheBreakpoint = NonNullable<AiSdk.ToolModelMessage["providerOptions"]>;
+
+function cacheBreakpoint(bedrockCachePoint?: boolean): CacheBreakpoint {
+  return {
+    anthropic: { cacheControl: { type: "ephemeral" } },
+    ...(bedrockCachePoint ? { bedrock: { cachePoint: { type: "default" } } } : {}),
+  };
+}
+
 export function withPrefixCacheHints(
   params: StreamChatParams,
   options: { replayReasoning?: boolean; bedrockCachePoint?: boolean; sourceCachePoint?: boolean } = {},
@@ -398,12 +418,7 @@ export function withPrefixCacheHints(
     return { messages };
   }
   const last = messages.length - 1;
-  const breakpoint = {
-    anthropic: { cacheControl: { type: "ephemeral" } },
-    ...(options.bedrockCachePoint
-      ? { bedrock: { cachePoint: { type: "default" } } }
-      : {}),
-  };
+  const breakpoint = cacheBreakpoint(options.bedrockCachePoint);
   const source = messages[0];
   const end = params.sourcePrefixLength;
   if (options.sourceCachePoint && end && Number.isSafeInteger(end) &&
@@ -434,6 +449,75 @@ export function withPrefixCacheHints(
   };
 }
 
+/**
+ * The system prompt as a conversation request carries it. Every other
+ * breakpoint sits on a message, after the whole system prompt, so a change
+ * anywhere in it (a document added to the chat's list) or in the history (a
+ * summary taking the place of old messages) left nothing to read, not even
+ * the tools and instructions every turn shares. With a breakpoint and the
+ * length of the part that does not change, that part is sent first and
+ * marked, and what follows it is sent after. The text is the same. This is
+ * the fourth and last breakpoint a request may carry.
+ */
+export function withSystemCacheHint(
+  systemPrompt: string,
+  stableLength: number | undefined,
+  breakpoint: CacheBreakpoint | undefined,
+): string | AiSdk.SystemModelMessage[] {
+  if (
+    !breakpoint ||
+    stableLength === undefined ||
+    !Number.isSafeInteger(stableLength) ||
+    stableLength <= 0 ||
+    stableLength > systemPrompt.length
+  ) {
+    return systemPrompt;
+  }
+  const stable = systemPrompt.slice(0, stableLength);
+  const rest = systemPrompt.slice(stableLength);
+  // Anthropic refuses a request over one blank text block.
+  if (!stable.trim()) return systemPrompt;
+  if (!rest.trim()) {
+    return [{ role: "system", content: systemPrompt, providerOptions: breakpoint }];
+  }
+  return [
+    { role: "system", content: stable, providerOptions: breakpoint },
+    { role: "system", content: rest },
+  ];
+}
+
+/**
+ * Each step of a turn sends again every earlier step's tool calls and
+ * results, all after the turn's breakpoint on the incoming message, so
+ * without one of their own they are paid in full on every later step. The
+ * newest tool results get a breakpoint: this step writes them to the cache
+ * (1.25x the input price) and the next reads them back (0.1x, or less). The
+ * previous step's results keep theirs, so that read lands exactly on the
+ * entry the previous step wrote, however many blocks the answer between
+ * added (Anthropic looks back only 20 blocks from a breakpoint for one).
+ * With the incoming message's breakpoint that makes three, and the system
+ * prompt's (withSystemCacheHint) the four a request may carry. Nothing but
+ * the markers changes.
+ */
+export function withStepCacheHints(
+  responseMessages: AiSdk.ModelMessage[],
+  breakpoint: CacheBreakpoint,
+): AiSdk.ModelMessage[] {
+  const marked = new Set(
+    responseMessages
+      .flatMap((message, index) => (message.role === "tool" ? [index] : []))
+      .slice(-2),
+  );
+  return responseMessages.map((message, index) =>
+    marked.has(index) && message.role === "tool"
+      ? {
+          ...message,
+          providerOptions: mergeProviderOptions(message.providerOptions, breakpoint),
+        }
+      : message,
+  );
+}
+
 export async function streamAiSdk(
   params: StreamChatParams,
   config: AiSdkAdapterConfig,
@@ -457,6 +541,9 @@ export async function streamAiSdk(
     params.runTools,
     sdk,
     (error) => {
+      // The turn reports a typed failure or handles a pause. Claim it before
+      // rejection reaches the SDK and its diagnostics subscribers.
+      markErrorHandled(error);
       runToolsFailure.first ??= { error };
       internalAbort.abort();
     },
@@ -482,6 +569,10 @@ export async function streamAiSdk(
     bedrockCachePoint: config.bedrockCachePoint,
     sourceCachePoint: config.anthropicCachePoint || config.bedrockCachePoint,
   });
+  const stepBreakpoint =
+    config.stepCachePoint && params.conversationId
+      ? cacheBreakpoint(config.bedrockCachePoint)
+      : undefined;
   const providerOptions = mergeProviderOptions(
     cacheHints.providerOptions,
     config.provider === "openrouter"
@@ -528,18 +619,22 @@ export async function streamAiSdk(
         model: config.model,
         middleware: [
           usageAtModelCallEnd((usage) => unreportedUsage.push(usage)),
-          providerDeadlines(params.callbacks?.onActivity),
+          providerDeadlines(
+            providerScope(config.provider, config.keySource, params.usage),
+            params.callbacks?.onActivity,
+          ),
           quotaRefusalRetries(),
         ],
       }),
-      system: params.systemPrompt,
+      system: withSystemCacheHint(
+        params.systemPrompt,
+        params.systemStableLength,
+        stepBreakpoint,
+      ),
       ...(Object.keys(providerOptions).length
         ? { providerOptions }
         : {}),
-      maxOutputTokens: maxOutputTokensFor(
-        config.provider,
-        config.defaultMaxOutputTokens?.(params.reasoning),
-      ),
+      maxOutputTokens: chatOutputBudget(config, params.reasoning),
       abortSignal: internalAbort.signal,
       reasoning:
         config.supportsReasoning === false
@@ -875,7 +970,10 @@ export async function streamAiSdk(
       }
     }
     await rawStreamRecorder?.flush("completed");
-    return { fullText };
+    return {
+      fullText,
+      ...(lastFinishReason === undefined ? {} : { finishReason: lastFinishReason }),
+    };
   } catch (error) {
     internalAbort.abort();
     forwardUnfinishedStepUsage(INTERRUPTED_FINISH_REASON);
@@ -918,13 +1016,7 @@ function tokenUsageOf(
 }
 
 export async function completeAiSdkText(
-  params: {
-    systemPrompt?: string;
-    user: string;
-    maxTokens?: number;
-    abortSignal?: AbortSignal;
-    onUsage?: (usage: TokenUsage) => void;
-  },
+  params: Omit<CompleteProviderParams, "model">,
   config: AiSdkAdapterConfig,
 ): Promise<string> {
   const { generateText, wrapLanguageModel } = await import("ai");
@@ -935,9 +1027,12 @@ export async function completeAiSdkText(
       model: wrapLanguageModel({ model: config.model, middleware: quotaRefusalRetries() }),
       system: params.systemPrompt,
       prompt: params.user,
-      abortSignal: params.abortSignal,
+      // A single budget spans SDK retries, including the first response.
+      abortSignal: params.abortSignal ?? AbortSignal.timeout(120_000),
       // See completionMaxOutputTokens: thinking is output too.
-      maxOutputTokens: completionMaxOutputTokens(params.maxTokens, reasoning),
+      maxOutputTokens: params.maxTokens === "chat"
+        ? chatOutputBudget(config, reasoning)
+        : completionMaxOutputTokens(params.maxTokens, reasoning),
       reasoning: reasoning as
         | Exclude<NonNullable<StreamChatParams["reasoning"]>, "max">
         | undefined,
@@ -952,5 +1047,6 @@ export async function completeAiSdkText(
   }
   const usage = tokenUsageOf(result.totalUsage ?? result.usage);
   if (usage) params.onUsage?.(usage);
+  params.onFinishReason?.(result.finishReason);
   return result.text;
 }

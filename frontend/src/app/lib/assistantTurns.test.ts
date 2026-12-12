@@ -86,6 +86,28 @@ describe("assistant turn history loading", () => {
     expect(getChatMock).toHaveBeenCalledTimes(3);
     getChatMock.mockReset();
   });
+  it("waits while the server is still saving a stopped turn after five seconds", async () => {
+    vi.useFakeTimers();
+    const turn = begin("a");
+    turn.identify("a", "stopped-answer");
+    try {
+      const start = Date.now();
+      const saved = { ...history, messages: [{ ...history.messages[0], id: "stopped-answer" }] };
+      getChatMock.mockImplementation(async () => Date.now() - start > 6000 ? saved : {
+        ...history, messages: [],
+        active_turn: { id: "turn", seq: 1, assistant_message_id: "stopped-answer" },
+      });
+      const read = loadAssistantChat("a");
+      cancelAssistantTurn("a");
+      turn.finish();
+      const outcome = read.catch((error: Error) => error.message);
+      await vi.advanceTimersByTimeAsync(8000);
+      expect(await outcome).toEqual(saved);
+    } finally {
+      getChatMock.mockReset();
+      vi.useRealTimers();
+    }
+  });
   it("keeps Stop associated with the detached request", () => {
     const cancel = vi.fn();
     const turn = begin("a", cancel);

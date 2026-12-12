@@ -109,6 +109,28 @@ test("rejoins a dropped stream from the frame after the last one applied", async
   expect(resumed.searchParams.get("document_id")).toBeTruthy();
 });
 
+test("a cloud checkpoint replaces earlier text without dispatching commands", async ({ addin, page }) => {
+  await mockDroppedSend(page);
+  let commandResults = 0;
+  await page.route(TOOL_RESULT_GLOB, (route) => {
+    commandResults++;
+    return route.fulfill({ json: {} });
+  });
+  await page.route(TURN_STREAM_GLOB, (route) => route.fulfill(eventStream(sse([
+    { data: { type: "turn_checkpoint", events: [{ type: "content", text: "Half" }] } },
+    { data: { type: "turn_checkpoint", events: [
+      { type: "client_tool_call", toolCallId: TOOL_CALL_ID },
+      { type: "content", text: "Half an answer and the rest." },
+    ] } },
+  ]))));
+  await addin.gotoTaskpane();
+  await addin.expectAuthedShell();
+  await page.getByPlaceholder("How can I help?").fill("Summarise this");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Half an answer and the rest.", { exact: true })).toBeVisible();
+  expect(commandResults).toBe(0);
+});
+
 test("Stop posts to the stop endpoint instead of dropping the connection", async ({
   addin,
   page,
@@ -150,6 +172,64 @@ test("Stop posts to the stop endpoint instead of dropping the connection", async
   expect(stopped.searchParams.get("document_id")).toBeTruthy();
   // The partial answer stays on screen: the server stored it too.
   await expect(page.getByText("Half an answer")).toBeVisible();
+});
+
+test("Stop keeps the tool holder attached until the server answers", async ({ addin, page }) => {
+  // Aborting this reader while the stop request is in flight hands the
+  // pending tool to a second pane. Record the order on the actual reader.
+  await page.addInitScript(({ chatId, turnId, callId }) => {
+    const originalFetch = window.fetch.bind(window);
+    let stream: ReadableStreamDefaultController<Uint8Array>;
+    const emit = (frame: object) => stream.enqueue(
+      new TextEncoder().encode("data: " + JSON.stringify(frame) + "\n\n"),
+    );
+    window.fetch = async (input, init) => {
+      const path = new URL(input instanceof Request ? input.url : input, location.href).pathname;
+      if (init?.method === "POST" && path.endsWith("/word-chat")) {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            stream = controller;
+            emit({ type: "chat_id", chatId, turnId });
+            emit({ type: "content_delta", text: "Half an answer" });
+          },
+          cancel() {
+            document.body.dataset.reader = "closed";
+          },
+        });
+        return new Response(body, { headers: { "content-type": "text/event-stream" } });
+      }
+      if (path.endsWith("/stop") && stream.desiredSize !== 0) {
+        // No new Word work may start after Stop, even while attached.
+        emit({ type: "client_tool_call", tool_call_id: callId, name: "read_active_document", input: {} });
+      }
+      return originalFetch(input, init);
+    };
+  }, { chatId: CHAT_ID, turnId: TURN_ID, callId: TOOL_CALL_ID });
+  const tools: Request[] = [];
+  await page.route(TOOL_RESULT_GLOB, (route) => {
+    tools.push(route.request());
+    return route.fulfill({ status: 204 });
+  });
+  let finishStop!: () => void;
+  const response = new Promise<void>((resolve) => { finishStop = resolve; });
+  await page.route(TURN_STOP_GLOB, async (route) => {
+    await response;
+    return route.fulfill({ json: { stopped: true, finished: false } });
+  });
+  await addin.gotoTaskpane();
+  await addin.expectAuthedShell();
+  await page.getByPlaceholder("How can I help?").fill("Take your time");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Half an answer")).toBeVisible();
+  const stopping = page.waitForRequest(TURN_STOP_GLOB);
+  await page.getByRole("button", { name: "Stop" }).click();
+  await stopping;
+  const closedEarly = await page.locator("body").getAttribute("data-reader");
+  finishStop();
+  expect(closedEarly).toBeNull();
+  await expect(page.locator("body")).toHaveAttribute("data-reader", "closed");
+  await expect(page.getByText("Half an answer")).toBeVisible();
+  expect(tools).toHaveLength(0);
 });
 
 /** History list + detail for one cloud chat whose answer is still running. */
@@ -251,6 +331,12 @@ test("executes a client tool call replayed to a reattached pane exactly once", a
   page,
 }) => {
   await mockChatStillAnswering(page);
+  const call = {
+    type: "client_tool_call",
+    tool_call_id: TOOL_CALL_ID,
+    name: "read_active_document",
+    input: {},
+  };
   await addin.mockApiJson("POST", TOOL_RESULT_GLOB, null, { status: 204 });
   const toolResults: unknown[] = [];
   page.on("request", (request) => {
@@ -273,18 +359,13 @@ test("executes a client tool call replayed to a reattached pane exactly once", a
               filename: "Active Word document (live)",
             },
           },
+          { seq: 2, data: call },
+          // A pending call can arrive again with its original, older id.
+          { seq: 3, data: { type: "content_delta", text: "Read " } },
+          { seq: 2, data: call },
           {
-            seq: 2,
-            data: {
-              type: "client_tool_call",
-              tool_call_id: TOOL_CALL_ID,
-              name: "read_active_document",
-              input: {},
-            },
-          },
-          {
-            seq: 3,
-            data: { type: "content_delta", text: "Read it." },
+            seq: 4,
+            data: { type: "content_delta", text: "it." },
           },
         ]),
       ),

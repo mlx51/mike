@@ -1,6 +1,7 @@
 import { inspect } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 import { diagnosticErrorTags } from "../../../lib/observability/sentryPrivacy";
+import { tableDb } from "../../../__tests__/helpers/tableDb";
 import { scriptedDb } from "../../../__tests__/helpers/scriptedDb";
 import { NonRetryableJobError } from "../../../lib/dbq/runner";
 import { toProviderStreamError } from "../../../lib/llm/providerErrors";
@@ -22,6 +23,7 @@ import {
 import {
   MemoryRevisionConflictError,
   MemoryValidationError,
+  normalizeMemoryMarkdown,
   type MemoryFileRow,
 } from "../../../lib/memory/files";
 
@@ -137,6 +139,16 @@ describe("memory curator transcript isolation", () => {
     row("5", "user", "Legacy unattributed text", null),
     row("6", "assistant", [{ type: "content", text: "Legacy response" }], null),
   ];
+
+  it("keeps the speaker when only the tail of the last message fits", () => {
+    const transcript = buildMemoryCuratorTranscript([
+      row("1", "user", "x".repeat(60_000) + "end", "u"),
+      row("2", "assistant", [], "u", { inputId: "1", eligibleAt: "2026-09-05T00:00:01.000Z" }),
+    ], "u", "user");
+    expect(transcript).toHaveLength(48_000);
+    expect(transcript.slice(0, 6)).toBe("User: ");
+    expect(transcript.slice(-3)).toBe("end");
+  });
 
   it("keeps app evidence limited to the scheduling user's attributed turns", () => {
     const transcript = buildMemoryCuratorTranscript(
@@ -635,6 +647,142 @@ describe("scope-bound memory curator tool", () => {
     expect(result).toEqual({ outcome: "updated", revision: 2 });
   });
 
+  it("fails the scope when the SDK refused every write before dispatch", async () => {
+    // TOOL_INPUT_VALIDATION=enforce: a call that does not match the schema
+    // is answered by the SDK and never reaches runTools. Three refusals used to
+    // end as "no_change", and the turn was marked processed with nothing
+    // saved and no retry.
+    const svc = services();
+    svc.stream = vi.fn(async (params: StreamChatParams) => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        params.callbacks?.onToolCallStart?.({
+          id: `call-${attempt}`,
+          name: "write_memory_file",
+          input: {},
+          invalid: true,
+        });
+      }
+      return { fullText: "" };
+    }) as never;
+    await expect(runMemoryCuratorScope(args("project"), svc)).rejects.toThrow(
+      "Memory curator scope failed",
+    );
+    expect(svc.write).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a call to a tool that does not exist", (p: StreamChatParams) => p.callbacks?.onToolCallStart?.({ id: "c", name: "write_memory", input: {}, invalid: true })],
+    ["a run cut off before any call", (p: StreamChatParams) => p.callbacks?.onStopNotice?.("stopped early")],
+    // OpenRouter: arguments that end mid-string are never reported as a call.
+    ["a write that began and never arrived", (p: StreamChatParams) => p.callbacks?.onToolInputStart?.({ id: "c", name: "write_memory_file" })],
+    // Gemini's MALFORMED_FUNCTION_CALL and SAFETY: no call, no throw, no notice.
+  ])("fails the scope after %s", async (_what, incomplete) => {
+    const svc = services();
+    svc.stream = vi.fn(async (params: StreamChatParams) => {
+      incomplete(params);
+      return { fullText: "" };
+    }) as never;
+    await expect(runMemoryCuratorScope(args(), svc)).rejects.toThrow("Memory curator scope failed");
+  });
+
+  it.each(["stop", "unknown", undefined])("accepts a run that ended on %s without writing", async (finishReason) => {
+    const svc = services({ stream: vi.fn(async () => ({ fullText: "", finishReason })) as never });
+    await expect(runMemoryCuratorScope(args(), svc)).resolves.toMatchObject({ outcome: "no_change" });
+  });
+
+  // No call, no throw, no stop notice, and often no token counts either:
+  // Gemini's MALFORMED_FUNCTION_CALL and SAFETY, or a stream that broke off.
+  it.each(["error", "content-filter", "interrupted", "tool-calls"])("fails the scope when the last step ended on %s", async (finishReason) => {
+    const svc = services({ stream: vi.fn(async () => ({ fullText: "", finishReason })) as never });
+    await expect(runMemoryCuratorScope(args(), svc)).rejects.toThrow("Memory curator scope failed");
+  });
+
+  it("does not take the cause's name from beneath the dependency's own error", () => {
+    // A gateway stream error can wrap the provider's body as a plain object.
+    const failure = memoryJobFailure(memoryScopeFailure({ statusCode: 502, cause: { name: "tenant_acme_4411" } }));
+    expect(inspect(failure, { depth: 6 })).not.toContain("acme");
+  });
+
+  it("does not take a name from a payload that is not an Error", () => {
+    // A gateway error frame arrives as a plain object; its name is data.
+    const failure = memoryJobFailure(memoryScopeFailure(new Error("wrapper", { cause: { name: "ExampleWorkspaceLabel" } })));
+    expect(inspect(failure, { depth: 6 })).not.toContain("ExampleWorkspaceLabel");
+    expect(inspect(memoryJobFailure(memoryScopeFailure({ name: "ExampleWorkspaceLabel" })), { depth: 6 })).not.toContain("ExampleWorkspaceLabel");
+  });
+
+  it("offers a write tool whose size limit only the byte check enforces", () => {
+    // A schema maxLength counts characters and, when enforced, answers with
+    // the limit alone. The byte check answers with the attempted size too,
+    // which is what lets the model condense (MIKE-BACKEND-H0).
+    const markdown = (MEMORY_CURATOR_WRITE_TOOL.function.parameters as {
+      properties: { markdown: { maxLength?: number; description: string } };
+    }).properties.markdown;
+    expect(markdown.maxLength).toBeUndefined();
+    expect(markdown.description).toContain("16384 bytes");
+  });
+
+  it("still saves when the model corrects a write the SDK refused", async () => {
+    const svc = services();
+    svc.stream = vi.fn(async (params: StreamChatParams) => {
+      params.callbacks?.onToolCallStart?.({ id: "call-0", name: "write_memory_file", input: {}, invalid: true });
+      await params.runTools?.([
+        {
+          id: "call-1",
+          name: "write_memory_file",
+          input: { expectedRevision: 1, markdown: "# Updated", changeSummary: "Condensed" },
+        },
+      ]);
+      return { fullText: "" };
+    }) as never;
+    await expect(runMemoryCuratorScope(args(), svc)).resolves.toMatchObject({ outcome: "updated" });
+  });
+
+  it("tells the model how full memory is and how far over a refused body went", async () => {
+    // MIKE-BACKEND-H0: a project memory sat at 16,279 of 16,384 bytes. Every
+    // curation added to it, every write was refused as too large, and the
+    // job failed all five attempts. The model was told only "under 14 KiB"
+    // and "must be 16384 bytes or fewer", never how big either body was.
+    const existing = `# Matter\n\n${"- durable fact\n".repeat(1_085)}`;
+    expect(Buffer.byteLength(existing, "utf8")).toBeGreaterThan(16_000);
+    const svc = services({
+      write: vi.fn(async ({ content }: { content: string }) => {
+        normalizeMemoryMarkdown(content);
+        throw new Error("unreachable: every body here is too large");
+      }) as never,
+    });
+    const seen: string[] = [];
+    svc.stream = vi.fn(async (params: StreamChatParams) => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const results = await params.runTools?.([
+          {
+            id: `call-${attempt}`,
+            name: "write_memory_file",
+            input: {
+              expectedRevision: 1,
+              markdown: `${existing}- one more fact\n- and another\n`.padEnd(16_500, "x"),
+              changeSummary: "Added facts",
+            },
+          },
+        ]);
+        seen.push(results?.[0]?.content ?? "");
+      }
+      return { fullText: "" };
+    });
+    await expect(
+      runMemoryCuratorScope({ ...args("project"), current: { content: existing, revision: 1 } }, svc),
+    ).rejects.toThrow("Memory curator scope failed");
+    const prompt = svc.stream.mock.calls[0]![0] as StreamChatParams;
+    expect(prompt.systemPrompt).toContain(
+      `The existing memory is ${Buffer.byteLength(existing, "utf8")} bytes`,
+    );
+    expect(prompt.systemPrompt).toContain("condense it");
+    expect(JSON.parse(seen[0]!)).toEqual({
+      ok: false,
+      error: "invalid_memory_write",
+      detail: "content is 16500 bytes; it must be 16384 bytes or fewer",
+    });
+  });
+
   it("retries a concurrent edit so the next run rebases on latest memory", async () => {
     const svc = services({
       write: vi.fn(async () => {
@@ -696,9 +844,9 @@ describe("scope-bound memory curator tool", () => {
     expect(failure.cause).toBeInstanceOf(Error);
     expect(failure.cause).toMatchObject({
       name: "AI_APICallError",
-      statusCode: 401,
       message: "Memory curator scope dependency failed",
     });
+    expect(memoryScopeFailureCause(failure)).toEqual({ provider_error: "api_call", dependency_status: 401 });
     expect((failure.cause as Error).stack).toMatch(
       /^AI_APICallError: Memory curator scope dependency failed\n    at /,
     );
@@ -723,7 +871,7 @@ describe("memoryScopeFailure frames", () => {
 });
 
 describe("memoryScopeFailureCause", () => {
-  it("copies only allowlist-shaped name, code and HTTP status", () => {
+  it("keeps only what the privacy boundary reads: fixed codes and an HTTP status", () => {
     expect(
       memoryScopeFailureCause(
         Object.assign(new Error("raw postgrest text with a table name"), {
@@ -732,10 +880,10 @@ describe("memoryScopeFailureCause", () => {
           hint: "private",
         }),
       ),
-    ).toEqual({ code: "PGRST202" });
+    ).toEqual({ failure_code: "PGRST202" });
     expect(
       memoryScopeFailureCause({ name: "bad name with spaces", code: "x", status: 503 }),
-    ).toEqual({ statusCode: 503 });
+    ).toEqual({ dependency_status: 503 });
   });
 
   it("reuses the classification of an already-wrapped scope failure", () => {
@@ -745,7 +893,7 @@ describe("memoryScopeFailureCause", () => {
     const inner = memoryScopeFailure(
       Object.assign(new Error("secret"), { name: "InvalidApiKeyError" }),
     );
-    expect(memoryScopeFailureCause(inner)).toEqual({ name: "InvalidApiKeyError" });
+    expect(memoryScopeFailureCause(inner)).toEqual({ provider_error: "invalid_api_key" });
     expect(diagnosticErrorTags(memoryScopeFailure(inner))).toMatchObject({
       provider_error: "invalid_api_key",
     });
@@ -848,6 +996,132 @@ describe("memoryJobFailure", () => {
     expect(failure).toBeInstanceOf(NonRetryableJobError);
     expect((failure as NonRetryableJobError).reportLevel).toBe(level);
     expect(inspect(failure, { depth: 6 })).not.toContain("SECRET");
+  });
+
+  it("names why the provider refused a 400, never its text", async () => {
+    // MIKE-BACKEND-MH: every refused curator call read "api_call / 400". The
+    // flattened failure dropped the message the provider's reason is read
+    // from, so prompt_too_long, reasoning_required and the rest were lost.
+    const { APICallError } = await import("ai");
+    const apiError = new APICallError({
+      message: "[Provider] Reasoning is mandatory for this endpoint and cannot be disabled. SECRET",
+      url: "https://openrouter.example.test/api/v1/chat/completions",
+      requestBodyValues: {},
+      statusCode: 400,
+      responseBody: "{}",
+      data: { error: { type: "invalid_request_error", message: "SECRET" } },
+    });
+    const svc = services({
+      stream: vi.fn(async () => {
+        throw toProviderStreamError(apiError, { label: "OpenRouter", modelId: "or-test", keySource: "user" });
+      }) as never,
+    });
+    const scopeFailure = await runMemoryCuratorScope(args(), svc).then(
+      () => expect.unreachable("the scope should fail"),
+      (error: unknown) => error,
+    );
+    const failure = memoryJobFailure(scopeFailure);
+    expect(diagnosticErrorTags(failure)).toMatchObject({
+      error_kind: "memory.consolidation_failed",
+      provider_error: "api_call",
+      provider_error_type: "invalid_request_error",
+      provider_reason: "reasoning_required",
+      dependency_status: 400,
+    });
+    expect(inspect(failure, { depth: 6 })).not.toContain("SECRET");
+    expect(inspect(failure, { depth: 6 })).not.toContain("mandatory");
+  });
+
+  it("names an out-of-credit refusal that arrives wrapped in a user-facing error", async () => {
+    // Anthropic answers an empty prepaid balance with a 400. The stream
+    // layer wraps that in a UserFacingError, whose name used to end the
+    // walk: the status, type and reason one level down were never read.
+    const { APICallError } = await import("ai");
+    const apiError = new APICallError({
+      message: "Your credit balance is too low to access the Anthropic API. SECRET",
+      url: "https://api.anthropic.example.test/v1/messages",
+      requestBodyValues: {},
+      statusCode: 400,
+      responseBody: JSON.stringify({
+        type: "error",
+        error: { type: "invalid_request_error", message: "Your credit balance is too low to access the Anthropic API. SECRET" },
+      }),
+      data: { error: { type: "invalid_request_error", message: "SECRET" } },
+    });
+    const wrapped = toProviderStreamError(apiError, { label: "Anthropic", modelId: "claude-test", keySource: "user" });
+    expect(wrapped.name).toBe("UserFacingError");
+    const svc = services({
+      stream: vi.fn(async () => {
+        throw wrapped;
+      }) as never,
+    });
+    const scopeFailure = await runMemoryCuratorScope(args(), svc).then(
+      () => expect.unreachable("the scope should fail"),
+      (error: unknown) => error,
+    );
+    const failure = memoryJobFailure(scopeFailure);
+    expect(diagnosticErrorTags(failure)).toMatchObject({
+      error_kind: "memory.consolidation_failed",
+      provider_error: "api_call",
+      provider_error_type: "invalid_request_error",
+      provider_reason: "credit_balance",
+      dependency_status: 400,
+    });
+    expect(inspect(failure, { depth: 6 })).not.toContain("SECRET");
+    expect(inspect(failure, { depth: 6 })).not.toContain("balance is too low");
+  });
+
+  it("names a gateway refusal and an exhausted retry, which have their own shapes", () => {
+    // The gateway's error is recognised by a symbol and keeps the upstream
+    // body on its cause; a RetryError keeps the provider's last answer on
+    // lastError, not on cause. The boundary reads both, so the flattened
+    // failure does too.
+    const gateway = {
+      [Symbol.for("vercel.ai.gateway.error")]: true,
+      name: "GatewayInvalidRequestError",
+      type: "invalid_request_error",
+      statusCode: 400,
+      message: "prompt is too long: 250000 tokens > 200000 maximum SECRET",
+      cause: { name: "AI_APICallError", statusCode: 400, data: { error: { type: "invalid_request_error" } } },
+    };
+    expect(diagnosticErrorTags(memoryJobFailure(memoryScopeFailure(gateway)))).toMatchObject({
+      provider_error_type: "invalid_request_error",
+      provider_reason: "prompt_too_long",
+      dependency_status: 400,
+    });
+    const retry = Object.assign(new Error("Failed after 3 attempts. SECRET"), {
+      name: "AI_RetryError",
+      lastError: Object.assign(new Error("SECRET"), {
+        name: "AI_APICallError",
+        statusCode: 429,
+        data: { error: { type: "rate_limit_error" } },
+      }),
+    });
+    const retryFailure = memoryJobFailure(memoryScopeFailure(retry));
+    expect(diagnosticErrorTags(retryFailure)).toMatchObject({
+      provider_error: "retry_exhausted",
+      provider_error_type: "rate_limit_error",
+      dependency_status: 429,
+    });
+    expect(inspect(retryFailure, { depth: 6 })).not.toContain("SECRET");
+  });
+
+  it("keeps a provider's own type and reason words out of the job error", () => {
+    // The flattened cause is printed by the queue's retry log, which no
+    // Sentry rule filters. A type or reason is whatever the provider sent,
+    // so only the fixed vocabulary travels.
+    const failure = memoryScopeFailure(
+      Object.assign(new Error("refused"), {
+        name: "AI_APICallError",
+        statusCode: 400,
+        type: "tenant_acme_4411",
+        code: "tenant_acme_4411",
+        providerReason: "customer_acme_4411",
+        data: { error: { type: "tenant_acme_4411" } },
+      }),
+    );
+    expect(memoryScopeFailureCause(failure)).toEqual({ provider_error: "api_call", dependency_status: 400 });
+    expect(inspect(failure, { depth: 6 })).not.toContain("acme");
   });
 
   it.each([429, 503])("keeps a provider %i retryable", async (status) => {
@@ -1008,6 +1282,59 @@ describe("memory.consolidate deferral cost", () => {
   });
 });
 
+const withActor = (db: ReturnType<typeof scriptedDb>["db"]) =>
+  Object.assign(db, {
+    auth: {
+      admin: {
+        getUserById: async () => ({
+          data: { user: { email: "actor@example.com" } },
+          error: null,
+        }),
+      },
+    },
+  });
+
+describe("memory curator tabular conversations", () => {
+  it.each([
+    { earlier: ["local"], allowed: true },
+    { earlier: ["elsewhere"], allowed: false },
+    { earlier: ["standalone"], allowed: false },
+    { earlier: ["missing"], allowed: false },
+    { earlier: null, allowed: false },
+  ])("checks prior turns against the project's audience (%j)", async ({ earlier, allowed }) => {
+    const { db } = tableDb({
+      projects: [{ id: "matter", user_id: "actor", org_id: null }],
+      project_access_grants: [{ project_id: "matter", email: "viewer@example.com", role: "viewer" }],
+      tabular_reviews: [{ id: "review", project_id: "matter", user_id: "actor" }],
+      tabular_review_chats: [{ id: "thread", review_id: "review", user_id: "actor" }],
+      documents: [
+        { id: "local", project_id: "matter" },
+        { id: "elsewhere", project_id: "other" },
+        { id: "standalone", project_id: null },
+      ],
+      tabular_review_chat_messages: [
+        { id: "old", chat_id: "thread", role: "user", source_document_ids: earlier },
+        { ...row("input", "user", "Repeat that", "actor"), chat_id: "thread", source_document_ids: ["local"] },
+        { ...row("answer", "assistant", "Earlier quote", "actor", {
+          inputId: "input", eligibleAt: "2026-09-05T00:00:01.000Z",
+        }), chat_id: "thread" },
+      ],
+    }, { maxRows: 1 });
+    const conversation = await loadConversation(withActor(db), {
+      id: "state", surface: "tabular", conversation_id: "thread",
+      actor_user_id: "actor", project_id: "matter", generation: 1,
+      processed_generation: 0, latest_turn_id: "answer", status: "running",
+    });
+    if (!allowed) {
+      expect(conversation).toBeNull();
+    } else {
+      expect(conversation?.projectWritable).toBe(true);
+      expect(buildMemoryCuratorTranscript(conversation!.messages, "actor", "project"))
+        .toContain("Earlier quote");
+    }
+  });
+});
+
 describe("memory curator Word conversation", () => {
   const state = {
     id: "state",
@@ -1020,18 +1347,6 @@ describe("memory curator Word conversation", () => {
     latest_turn_id: "turn",
     status: "running",
   };
-  const withActor = (db: ReturnType<typeof scriptedDb>["db"]) =>
-    Object.assign(db, {
-      auth: {
-        admin: {
-          getUserById: async () => ({
-            data: { user: { email: "actor@example.com" } },
-            error: null,
-          }),
-        },
-      },
-    });
-
   it("learns an organization's Word chat into its author's memory for that workspace", async () => {
     const fake = scriptedDb([
       { table: "word_chats", data: { id: "word-chat", user_id: "actor", org_id: "firm", model: "m" } },

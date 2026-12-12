@@ -10,7 +10,7 @@
 
 import { parseFolderPath, validateFolderMove, walkFolderGraph } from "../../lib/folderTree";
 import { readFolderSubtree } from "../../lib/folderSubtree";
-import { ID_FILTER_BATCH_SIZE } from "../../lib/batchedQuery";
+import { ID_FILTER_BATCH_SIZE, queryFailureCause, selectAllPages } from "../../lib/batchedQuery";
 import { chunkArray } from "../../lib/arrays";
 import { renameDocument, deleteCollectionDocuments } from "../documents/documents.service";
 import type { Db } from "../../lib/supabase";
@@ -27,8 +27,6 @@ import {
 
 export type LibraryKind = "file" | "template";
 
-const LIBRARY_IDS_PAGE_SIZE = 1000;
-const LIBRARY_IDS_MAX_PAGES = 50;
 const LIBRARY_BULK_DELETE_BATCH_SIZE = 100;
 
 export function normalizeLibraryKind(value: unknown): LibraryKind | null {
@@ -392,25 +390,22 @@ export async function getLibraryDocumentIds(
   fileType: string | null,
   workspace: WorkspaceFilter = null,
 ): Promise<ServiceResult<string[]>> {
-  const ids: string[] = [];
-  let offset = 0;
-  for (let page = 0; page < LIBRARY_IDS_MAX_PAGES; page++) {
-    const { data, error } = await db.rpc("get_library_document_ids", {
-      p_user_id: userId,
-      p_library_kind: kind,
-      p_search_term: searchTerm,
-      p_file_type: fileType,
-      p_limit: LIBRARY_IDS_PAGE_SIZE,
-      p_offset: offset,
-      ...workspaceRpcArg(workspace),
-    });
-    if (error) return internalErr(error);
-    const rows = (data ?? []) as { id: string }[];
-    if (rows.length === 0) break;
-    ids.push(...rows.map((row) => row.id));
-    offset += rows.length;
+  try {
+    const rows = await selectAllPages<{ id: string }>("library document ids", (after, limit) =>
+      db.rpc("get_library_document_ids_after", {
+        p_user_id: userId,
+        p_library_kind: kind,
+        p_search_term: searchTerm,
+        p_file_type: fileType,
+        p_limit: limit,
+        p_after_id: after?.id ?? null,
+        ...workspaceRpcArg(workspace),
+      }),
+    );
+    return ok(rows.map(row => row.id));
+  } catch (error) {
+    return internalErr(queryFailureCause(error));
   }
-  return ok(ids);
 }
 
 export async function bulkDeleteLibraryDocuments(

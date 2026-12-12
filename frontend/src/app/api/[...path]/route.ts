@@ -4,6 +4,7 @@ import {
     GATEWAY_MISCONFIGURED_MESSAGE,
 } from "@mike/client";
 import { randomUUID } from "node:crypto";
+import { isIP } from "node:net";
 import { backendOrigin, backendOriginFailureCode } from "@/app/lib/backendOrigin";
 import { reportError } from "@/app/lib/errorReporting";
 import { diagnosticErrorTags, diagnosticRoute } from "@mike/client";
@@ -32,6 +33,21 @@ async function proxy(request: NextRequest, context: RouteContext) {
         upstreamUrl.search = request.nextUrl.search;
 
         const headers = forwardableHeaders(request.headers);
+        // Next preserves a caller's X-Forwarded-For and exposes no socket
+        // address. Only the Vercel edge supplies a trusted client IP for the
+        // Cloudflare gateway (backend-cloudflare/src/clientAddress.ts).
+        const edgeIp = headers.get("x-vercel-forwarded-for");
+        for (const name of ["forwarded", "x-forwarded-for", "x-real-ip", "x-vercel-forwarded-for"]) {
+            headers.delete(name);
+        }
+        if (
+            process.env.VERCEL === "1" &&
+            (process.env.VERCEL_ENV === "production" || process.env.VERCEL_ENV === "preview") &&
+            edgeIp && isIP(edgeIp)
+        ) {
+            headers.set("x-forwarded-for", edgeIp);
+        }
+
         // Mint correlation here rather than trusting a caller-supplied ID.
         // The backend logs the same ID even if its response never arrives.
         headers.set("x-request-id", requestId);

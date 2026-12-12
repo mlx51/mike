@@ -1,9 +1,11 @@
-export const normalizePdfQuoteText = (text: string) => text.replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
-export const pdfQuoteKeys = (quote: string) => quote.split(/\.{3}|…/).map(normalizePdfQuoteText).filter(Boolean).map(part => part.slice(0, 30));
+import { normalizeQuoteText } from "./quoteText";
 
-/** Match a batch of quote prefixes in one pass over each page (Aho–Corasick). */
+export const normalizePdfQuoteText = normalizeQuoteText;
+export const pdfQuoteKeys = (quote: string) => quote.split(/\.{3}|…/).map(normalizeQuoteText).filter(Boolean);
+
+/** Match a batch of whole quote segments in one pass over each page (Aho–Corasick). */
 export function createPdfQuoteMatcher(quotes: readonly string[]) {
-    type Node = { next: Map<string, number>; fail: number; results: number[] };
+    type Node = { next: Map<string, number>; fail: number; results: number[]; visited?: boolean };
     const nodes: Node[] = [{next:new Map(),fail:0,results:[]}];
     quotes.forEach((quote, index) => {
         for (const pattern of pdfQuoteKeys(quote)) {
@@ -38,10 +40,11 @@ export function createPdfQuoteMatcher(quotes: readonly string[]) {
             for (const char of text) {
                 while (state && !nodes[state].next.has(char)) state = nodes[state].fail;
                 state = nodes[state].next.get(char) ?? 0;
-                // Keys have at most 30 characters, bounding the suffix walk.
-                for (let suffix = state; suffix; suffix = nodes[suffix].fail) {
+                // A previous visit covered this entire suffix chain. We only
+                // need each pattern's first page, even for very long quotes.
+                for (let suffix = state; suffix && !nodes[suffix].visited; suffix = nodes[suffix].fail) {
+                    nodes[suffix].visited = true;
                     for (const index of nodes[suffix].results) if (!pages.has(index)) pages.set(index, page);
-                    nodes[suffix].results = []; // First page only; never revisit result fan-out.
                 }
             }
         },

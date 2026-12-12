@@ -6,7 +6,7 @@ import { log } from "../../lib/log";
 /**
  * Refresh an MCP OAuth access token that is about to expire.
  *
- * The lazy refresh in oauthBearerToken stays the last line of defense; this
+ * The lazy refresh in the MCP SDK stays the last line of defense; this
  * job just moves the cost (and the failure) off the request that would
  * otherwise discover the expiry mid-tool-call.
  */
@@ -37,9 +37,7 @@ export async function handleMcpRefreshToken(
     }
 
     try {
-        // refreshOAuthAccessToken owns its own persistence (it upserts the
-        // new token through storeOAuthToken), so there is nothing to write
-        // here — reusing it is what keeps the two refresh paths identical.
+        // Recheck ownership in PostgreSQL before spending a rotating token.
         await refreshOAuthAccessToken(token, db);
     } catch (err) {
         // A dead grant (invalid_grant and friends) cannot be retried into

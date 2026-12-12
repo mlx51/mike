@@ -197,6 +197,14 @@ function staged(userId: string): string {
 }
 
 describe("adding supplementary documents", () => {
+  it("rejects extracted text beyond the storage cap before saving a partial source", async () => {
+    const { db, tables } = database({ playbooks: [book()] });
+    extractPdfTextForModel.mockResolvedValueOnce("x".repeat(2_000_001));
+    await expect(addPlaybookSourceFromUpload("owner", "owner@example.com", "book",
+      { storageKey: staged("owner"), filename: "policy.pdf" }, db)).rejects.toThrow(/2,000,000/);
+    expect(uploadFile).not.toHaveBeenCalled();
+    expect(tables.playbook_sources).toHaveLength(0);
+  });
   it("copies a staged upload into the playbook with its text", async () => {
     const { db, tables } = database({ playbooks: [book()] });
     const added = await addPlaybookSourceFromUpload(
@@ -365,6 +373,16 @@ describe("removing supplementary documents", () => {
 });
 
 describe("reviews with supplementary documents", () => {
+  it("refuses a cut-off review even when the partial text parses", async () => {
+    const { db } = database({ playbooks: [book()], playbook_sources: [source()] });
+    streamChatWithTools.mockResolvedValueOnce({
+      fullText: '{"summary":"Partial","findings":[]}', finishReason: "length",
+    });
+    await expect(reviewWithPlaybook({
+      userId: "owner", playbookId: "book", model: "claude-opus-5", reviewMode: "strict",
+      documentText: "Contract", db,
+    })).rejects.toThrow(/output limit/);
+  });
   it("lists the documents and lets the model read one by id", async () => {
     const { db } = database({
       playbooks: [book(), book({ id: "other" })],

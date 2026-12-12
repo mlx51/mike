@@ -1,0 +1,37 @@
+[
+  {
+    "name": "a trailing comma",
+    "text": "<EDITS>\n[{\"type\":\"edit_data\",\"kind\":\"edit\",\"deleted_text\":\"alpha\",\"inserted_text\":\"updated\"},]\n</EDITS>More.<EDITS>[{\"type\":\"edit_data\",\"kind\":\"edit\",\"deleted_text\":\"beta\",\"inserted_text\":\"updated\"}]</EDITS>",
+    "edits": [
+      [0, "alpha"],
+      [1, "beta"]
+    ],
+    "warning": false
+  },
+  {
+    "name": "an invalid object wrapper",
+    "text": "<EDITS>\n{\"edits\":[{\"type\":\"edit_data\",\"kind\":\"edit\",\"deleted_text\":\"alpha\",\"inserted_text\":\"updated\"}]}\n</EDITS>More.<EDITS>[{\"type\":\"edit_data\",\"kind\":\"edit\",\"deleted_text\":\"beta\",\"inserted_text\":\"updated\"}]</EDITS>",
+    "edits": [
+      [1, "beta"]
+    ],
+    "warning": true
+  },
+  {
+    "name": "a JSON-encoded row",
+    "text": "<EDITS>\n[\"{\\\"type\\\":\\\"edit_data\\\",\\\"kind\\\":\\\"edit\\\",\\\"deleted_text\\\":\\\"alpha\\\",\\\"inserted_text\\\":\\\"updated\\\"}\"]\n</EDITS>More.<EDITS>[{\"type\":\"edit_data\",\"kind\":\"edit\",\"deleted_text\":\"beta\",\"inserted_text\":\"updated\"}]</EDITS>",
+    "edits": [
+      [0, "alpha"],
+      [1, "beta"]
+    ],
+    "warning": false
+  },
+  {
+    "name": "a JSON-encoded row after an invalid row",
+    "text": "<EDITS>\n[broken,\"{\\\"type\\\":\\\"edit_data\\\",\\\"kind\\\":\\\"edit\\\",\\\"deleted_text\\\":\\\"alpha\\\",\\\"inserted_text\\\":\\\"updated\\\"}\"]\n</EDITS>More.<EDITS>[{\"type\":\"edit_data\",\"kind\":\"edit\",\"deleted_text\":\"beta\",\"inserted_text\":\"updated\"}]</EDITS>",
+    "edits": [
+      [1, "alpha"],
+      [2, "beta"]
+    ],
+    "warning": true
+  }
+]

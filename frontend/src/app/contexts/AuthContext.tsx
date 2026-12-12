@@ -143,7 +143,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     const fetchAndApplySession = useCallback(async (report = true) => {
         if (!sessionRequestRef.current) {
-            sessionRequestRef.current = getAuthSession({ report }).finally(() => {
+            sessionRequestRef.current = getAuthSession({
+                suppressFailure: !report ? isTransientSessionFailure : undefined,
+            }).finally(() => {
                 sessionRequestRef.current = null;
             });
         }
@@ -176,8 +178,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // signed-in user, or "still loading" on a fresh page load, which keeps
     // the app's loader up instead of redirecting to the login page) and is
     // retried with backoff until the server answers. One chain of retries
-    // at a time, one report and one notice per failing streak: the retries
-    // are marked handled and update the notice silently.
+    // at a time. Only repeated transient failures stay quiet. A terminal
+    // answer ends the outage and replaces its notice with its own.
     //
     // `generation` counts checks: only the newest one may apply its outcome
     // and schedule the next retry, so a focus event during a pending retry
@@ -207,7 +209,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                 setAuthLoading(false);
             } catch (error) {
                 if (generation !== retry.generation || retry.disposed) return;
-                if (isTransientSessionFailure(error)) {
+                const transient = isTransientSessionFailure(error);
+                if (transient) {
                     const delay = Math.min(
                         SESSION_RETRY_MAX_MS,
                         SESSION_RETRY_BASE_MS * 2 ** retry.attempt,
@@ -221,7 +224,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                     retry.attempt = 0;
                     setAuthLoading(false);
                 }
-                if (notify || firstOfStreak) reportSessionFailure(error);
+                if (notify || firstOfStreak || !transient) reportSessionFailure(error);
                 else setAuthError(sessionErrorMessage(error));
             }
         },

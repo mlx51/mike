@@ -47,8 +47,8 @@ export function loadModelRegistry(): ModelRegistryConfig {
       : {};
   cached = {
     models: Array.isArray(record.models)
-      ? record.models.flatMap((value) => {
-          const model = parseConfiguredModel(value);
+      ? record.models.flatMap((value, index) => {
+          const model = parseConfiguredModel(value, index);
           return model ? [model] : [];
         })
       : [],
@@ -102,7 +102,10 @@ export function apiKeyForConfiguredModel(
   model: ConfiguredModel,
   apiKeys?: UserApiKeys,
 ): string | null {
-  if (model.apiKeyProvider && apiKeys?.disabledProviders?.includes(model.apiKeyProvider)) return null;
+  if (model.apiKeyProvider && (
+    apiKeys?.disabledProviders?.includes(model.apiKeyProvider) ||
+    apiKeys?.unusableProviders?.includes(model.apiKeyProvider)
+  )) return null;
   if (model.apiKey?.trim()) return model.apiKey.trim();
   if (model.apiKeyProvider) {
     const userKey = apiKeys?.[model.apiKeyProvider];
@@ -198,8 +201,17 @@ function validBaseUrl(value: string): boolean {
   }
 }
 
-function parseConfiguredModel(value: unknown): ConfiguredModel | null {
-  if (!value || typeof value !== "object") return null;
+// Entries can contain inline API keys. Only identify the rejected field.
+function rejectedEntry(kind: "models" | "committees", index: number, value: unknown, field: string) {
+  const id = (value as { id?: unknown } | null)?.id;
+  const label = typeof id === "string" ? " (" + JSON.stringify(id.slice(0, 200)) + ")" : "";
+  console.warn(`MIKE_MODEL_CONFIG_JSON: ignoring ${kind}[${index}]${label}, invalid ${field}`);
+  return null;
+}
+
+function parseConfiguredModel(value: unknown, index: number): ConfiguredModel | null {
+  const reject = (field: string) => rejectedEntry("models", index, value, field);
+  if (!value || typeof value !== "object") return reject("entry");
   const record = value as Record<string, unknown>;
   const id = optionalString(record, "id");
   const label = optionalString(record, "label");
@@ -210,31 +222,22 @@ function parseConfiguredModel(value: unknown): ConfiguredModel | null {
   const apiKeyProvider = record.apiKeyProvider;
   const maxTokensField = record.maxTokensField;
 
-  if (
-    !id ||
-    id.length > 200 ||
-    /\s/.test(id) ||
-    record.provider !== "openai-compatible" ||
-    (record.location !== "cloud" && record.location !== "local") ||
-    !baseUrl ||
-    !validBaseUrl(baseUrl) ||
-    label === null ||
-    apiModel === null ||
-    apiKeyEnv === null ||
-    apiKey === null ||
-    (apiKeyProvider !== undefined &&
+  if (!id || id.length > 200 || /\s/.test(id)) return reject("id");
+  if (record.provider !== "openai-compatible") return reject("provider");
+  if (record.location !== "cloud" && record.location !== "local") return reject("location");
+  if (!baseUrl || !validBaseUrl(baseUrl)) return reject("baseUrl");
+  if (label === null) return reject("label");
+  if (apiModel === null) return reject("apiModel");
+  if (apiKeyEnv === null) return reject("apiKeyEnv");
+  if (apiKey === null) return reject("apiKey");
+  if (apiKeyProvider !== undefined &&
       (typeof apiKeyProvider !== "string" ||
-        !USER_API_KEY_PROVIDERS.has(apiKeyProvider as ApiKeyName))) ||
-    (record.tolerateTextToolCalls !== undefined &&
-      typeof record.tolerateTextToolCalls !== "boolean") ||
-    (record.replayReasoning !== undefined &&
-      typeof record.replayReasoning !== "boolean") ||
-    (maxTokensField !== undefined &&
-      maxTokensField !== "max_tokens" &&
-      maxTokensField !== "max_completion_tokens")
-  ) {
-    return null;
+        !USER_API_KEY_PROVIDERS.has(apiKeyProvider as ApiKeyName))) return reject("apiKeyProvider");
+  for (const field of ["tolerateTextToolCalls", "replayReasoning"]) {
+    if (record[field] !== undefined && typeof record[field] !== "boolean") return reject(field);
   }
+  if (maxTokensField !== undefined && maxTokensField !== "max_tokens" &&
+      maxTokensField !== "max_completion_tokens") return reject("maxTokensField");
 
   return {
     id,
@@ -256,20 +259,21 @@ function parseConfiguredModel(value: unknown): ConfiguredModel | null {
   };
 }
 
-function isCommitteeModel(value: unknown): value is CommitteeModel {
-  if (!value || typeof value !== "object") return false;
+function isCommitteeModel(value: unknown, index: number): value is CommitteeModel {
+  const reject = (field: string) => {
+    rejectedEntry("committees", index, value, field);
+    return false;
+  };
+  if (!value || typeof value !== "object") return reject("entry");
   const record = value as Record<string, unknown>;
-  return (
-    typeof record.id === "string" &&
-    record.id.trim().length > 0 &&
-    typeof record.chair === "string" &&
-    Array.isArray(record.members) &&
+  if (typeof record.id !== "string" || !record.id.trim()) return reject("id");
+  if (typeof record.chair !== "string") return reject("chair");
+  return (Array.isArray(record.members) &&
     record.members.every(
       (member) =>
         typeof member === "string" ||
         (!!member &&
           typeof member === "object" &&
           typeof (member as Record<string, unknown>).model === "string"),
-    )
-  );
+    )) || reject("members");
 }

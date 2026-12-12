@@ -15,6 +15,12 @@ const prepare = (
   });
 
 describe("Word chat preparation workspace", () => {
+  it("refuses a missing file before recording a message", async () => {
+    const fake = scriptedDb([{ table: "documents", data: [] }, { table: "documents", data: [] }]);
+    expect(await prepare(fake.db, {})).toMatchObject({ ok: false, status: 403 });
+    fake.done();
+  });
+
   it.each([false, true])("keeps an organization's document out of a Personal chat, before model selection or persistence (cloud=%s)", async persistChat => {
     const fake = scriptedDb([
       { table: "documents", data: [{ id: "doc", org_id: "firm" }] },
@@ -42,7 +48,8 @@ describe("Word chat preparation workspace", () => {
     const fake = scriptedDb([
       { table: "word_documents", data: { id: "row" } },
       { table: "word_chats", data: { id: "chat", user_id: "u", org_id: null } },
-      { table: "word_chat_messages", data: [{ files: [{ document_id: "old" }] }] },
+      { table: "word_chat_messages", data: [{ id: "1", files: [{ document_id: "old" }] }] },
+      { table: "word_chat_messages", data: [] },
       { table: "documents", data: [{ id: "old", org_id: "firm" }] },
       { table: "organizations", data: [{ id: "firm", kind: "team" }] },
     ]);

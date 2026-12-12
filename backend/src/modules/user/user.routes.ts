@@ -1,3 +1,4 @@
+import { sendApiKeySaveFailure } from "../../lib/httpError";
 import { GoogleWorkspaceError, GoogleWorkspaceUnavailableError, assertWorkspaceProviderAvailable, startWorkspaceOAuth, completeWorkspaceOAuth, cancelWorkspaceOAuth, disconnectWorkspace, updateWorkspaceSettings, setWorkspaceToolEnabled } from "../../lib/integrations/googleWorkspaceAuth";
 import { workspaceConnectorStatus, workspaceToolList } from "../../lib/integrations/googleWorkspace";
 // HTTP layer for the user module. Handlers parse params/query/body, call the
@@ -550,7 +551,7 @@ userRouter.put(
         });
         if (!result.ok) {
             if (result.kind === "save_failed") {
-                return void sendInternalError(res, result.error);
+                return void sendApiKeySaveFailure(res, result.error);
             }
             return void res.status(400).json({ detail: result.detail });
         }
@@ -766,13 +767,39 @@ userRouter.post(
         }
         res.json({
             ...result.result,
-            callbackOrigin: new URL(redirectUri).origin,
+            callbackOrigin: new URL(frontendUrl()).origin,
         });
     }),
 );
 
-// GET /user/mcp-connectors/oauth/callback
-userRouter.get("/mcp-connectors/oauth/callback", asyncRoute(async (req, res) => {
+// Providers may return to a separate API origin that cannot receive the web
+// session cookie. Relay only OAuth parameters to our fixed frontend gateway;
+// completion there requires the same authenticated Mike user who started it.
+for (const path of [
+    "/mcp-connectors",
+    "/integrations/google-drive",
+    "/integrations/gmail",
+    "/integrations/google-calendar",
+]) {
+    userRouter.get(`${path}/oauth/callback`, (req, res) => {
+        const finish = new URL(frontendUrl(`/api/user${path}/oauth/finish`));
+        for (const key of ["state", "code", "error"]) {
+            if (typeof req.query[key] === "string")
+                finish.searchParams.set(key, req.query[key]);
+        }
+        res.set("Cache-Control", "no-store")
+            .set("Referrer-Policy", "no-referrer")
+            .redirect(303, finish.toString());
+    });
+    userRouter.use(`${path}/oauth/finish`, (_req, res, next) => {
+        res.set("Cache-Control", "no-store")
+            .set("Referrer-Policy", "no-referrer");
+        next();
+    });
+}
+
+// GET /user/mcp-connectors/oauth/finish
+userRouter.get("/mcp-connectors/oauth/finish", requireAuth, asyncRoute(async (req, res) => {
     setOperation("mcp.connect");
     const nonce = crypto.randomBytes(16).toString("base64");
     const state = typeof req.query.state === "string" ? req.query.state : "";
@@ -784,7 +811,9 @@ userRouter.get("/mcp-connectors/oauth/callback", asyncRoute(async (req, res) => 
         if (error) throw new Error(error);
         if (!state || !code)
             throw new Error("OAuth callback is missing state or code.");
-        const result = await completeUserMcpConnectorOAuth(state, code, db);
+        const result = await completeUserMcpConnectorOAuth(
+            res.locals.userId, state, code, db,
+        );
         res.set(mcpOAuthPopupHeaders(nonce))
             .type("html")
             .send(
@@ -816,12 +845,6 @@ userRouter.get("/mcp-connectors/oauth/callback", asyncRoute(async (req, res) => 
             stateHash: shortHash(state),
             hasCode: !!code,
             hasError: !!error,
-            issuer:
-                typeof req.query.iss === "string" ? req.query.iss : undefined,
-            scope:
-                typeof req.query.scope === "string"
-                    ? req.query.scope
-                    : undefined,
         });
         res.status(400)
             .set(mcpOAuthPopupHeaders(nonce))
@@ -910,29 +933,6 @@ userRouter.post(
         }
     },
 );
-
-// Google may return to a separate API origin that cannot receive the web
-// session cookie. Relay only OAuth parameters to our fixed frontend gateway;
-// completion there requires the same authenticated Mike user who started it.
-for (const provider of ["google-drive", "gmail", "google-calendar"]) {
-    userRouter.get(`/integrations/${provider}/oauth/callback`, (req, res) => {
-        const finish = new URL(
-            frontendUrl(`/api/user/integrations/${provider}/oauth/finish`),
-        );
-        for (const key of ["state", "code", "error"]) {
-            if (typeof req.query[key] === "string")
-                finish.searchParams.set(key, req.query[key]);
-        }
-        res.set("Cache-Control", "no-store")
-            .set("Referrer-Policy", "no-referrer")
-            .redirect(303, finish.toString());
-    });
-    userRouter.use(`/integrations/${provider}/oauth/finish`, (_req, res, next) => {
-        res.set("Cache-Control", "no-store")
-            .set("Referrer-Policy", "no-referrer");
-        next();
-    });
-}
 
 // GET /user/integrations/google-drive/oauth/finish
 userRouter.get(

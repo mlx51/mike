@@ -62,7 +62,7 @@ describe("parseQuery", () => {
         }
     });
 
-    it("rejects from/to that are not bare YYYY-MM-DD", () => {
+    it("rejects malformed dates and instants without fractional seconds", () => {
         expect(parseQuery({ to: "2026-07-30T12:00:00Z" }, 50)).toEqual({
             ok: false,
             error: expect.stringContaining("to"),

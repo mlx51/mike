@@ -40,6 +40,8 @@ export class DbJobDeferredError extends AppError {
 export type DbJobHandler = (
     db: Db,
     job: DbJob,
+    /** Start periodic lease renewal until the handler exits. Absent for inline work. */
+    heartbeat?: () => void,
 ) => Promise<Record<string, unknown> | void>;
 
 export type DbJobHandlers = Record<string, DbJobHandler>;

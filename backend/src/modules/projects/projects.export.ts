@@ -58,6 +58,27 @@ export async function buildProjectExportManifest(db: Db, projectId: string) {
             "id, document_id, version_id, change_id, status, created_at, resolved_at"),
     ]);
 
+    // A version id survives an autosave. Read the observed sequence in
+    // identity order, even when two writes share a wall-clock timestamp.
+    const hashes = await selectInBatches<Row>("project export hash history", idsFrom(versions), batch =>
+        selectAllByKey<Row>("project export hash history", () =>
+            db.from("document_version_hashes").select("id,version_id,content_sha256,observed_at,baseline")
+                .in("version_id", batch)));
+    const history = new Map<string, Row[]>();
+    for (const row of hashes) {
+        const id = row.version_id as string;
+        const list = history.get(id) ?? [];
+        list.push({ content_sha256: row.content_sha256, observed_at: row.observed_at, baseline: row.baseline });
+        history.set(id, list);
+    }
+    // A concurrent save can land between the two reads. Never sign a
+    // manifest that contradicts the last observed hash.
+    for (const version of versions) {
+        const last = history.get(version.id as string)?.at(-1);
+        if (last && last.content_sha256 !== version.content_sha256)
+            throw new Error("Document changed during export. Please retry.");
+    }
+
     const groupByDocument = (rows: Row[]) => {
         const byDoc = new Map<string, Row[]>();
         for (const row of rows) {
@@ -89,6 +110,7 @@ export async function buildProjectExportManifest(db: Db, projectId: string) {
                 file_type: v.file_type,
                 size_bytes: v.size_bytes,
                 content_sha256: v.content_sha256,
+                hash_history: history.get(v.id as string) ?? [],
                 deleted_at: v.deleted_at,
                 created_at: v.created_at,
             })),

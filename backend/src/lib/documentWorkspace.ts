@@ -16,6 +16,8 @@
 // attached by id is placed by the skill it belongs to, and so is a saved
 // skill or a playbook attached to a message.
 
+import { filterAccessibleDocumentIds } from "./access";
+import { selectAllByKey, selectInBatches } from "./batchedQuery";
 import { teamOrgIdsAmong } from "./personalOrgs";
 import type { Db } from "./supabase";
 import { isUuid } from "./uuid";
@@ -51,47 +53,20 @@ export async function findDocumentsOutsideWorkspace(
     orgId: string | null | undefined,
     options: { includeSkillAssets?: boolean } = {},
 ): Promise<string[]> {
-    const ids = [...new Set(documentIds)];
-    if (ids.length === 0) return [];
-    const { data, error } = await db
-        .from("documents")
-        .select("id, project_id, skill_id, org_id")
-        .in("id", ids);
-    if (error) throw new Error("Failed to read the documents' workspaces");
-    const documents = ((data ?? []) as DocumentPlacement[]).filter(
+    const data = await selectInBatches<DocumentPlacement>("document workspace lookup", documentIds, (batch) =>
+        db.from("documents").select("id, project_id, skill_id, org_id").in("id", batch),
+    );
+    const documents = data.filter(
         (document) => options.includeSkillAssets || !document.skill_id,
     );
     if (documents.length === 0) return [];
 
     // A project document follows its project, whatever its own column says.
-    const projectIds = [
-        ...new Set(
-            documents.flatMap((document) =>
-                document.project_id ? [document.project_id] : [],
-            ),
-        ),
-    ];
-    const projectOrg = new Map<string, string | null>();
-    if (projectIds.length > 0) {
-        const { data: projects, error: projectsError } = await db
-            .from("projects")
-            .select("id, org_id")
-            .in("id", projectIds);
-        if (projectsError)
-            throw new Error("Failed to read the documents' projects");
-        for (const project of (projects ?? []) as {
-            id: string;
-            org_id?: string | null;
-        }[]) {
-            projectOrg.set(project.id, project.org_id ?? null);
-        }
-    }
+    const projectOrg = await readFiledOrgs(db, "projects", documents.map((document) => document.project_id));
     const skillOrg = await readFiledOrgs(
         db,
         "skills",
-        documents.flatMap((document) =>
-            document.skill_id ? [document.skill_id] : [],
-        ),
+        documents.map((document) => document.skill_id),
     );
     const storedOrg = (document: DocumentPlacement) =>
         document.skill_id
@@ -110,23 +85,17 @@ export async function findDocumentsOutsideWorkspace(
     );
 }
 
-/** The organization each named skill or playbook is filed under. */
+/** The organization each named project, skill or playbook is filed under. */
 async function readFiledOrgs(
     db: Db,
-    table: "skills" | "playbooks",
-    rowIds: Iterable<string>,
+    table: "projects" | "skills" | "playbooks",
+    rowIds: Iterable<string | null | undefined>,
 ): Promise<Map<string, string | null>> {
-    const filedOrg = new Map<string, string | null>();
-    const ids = [...new Set(rowIds)];
-    if (ids.length === 0) return filedOrg;
-    const { data, error } = await db
-        .from(table)
-        .select("id, org_id")
-        .in("id", ids);
-    if (error) throw new Error(`Failed to read the ${table}' workspaces`);
-    for (const row of (data ?? []) as { id: string; org_id?: string | null }[])
-        filedOrg.set(row.id, row.org_id ?? null);
-    return filedOrg;
+    const rows = await selectInBatches<{ id: string; org_id?: string | null }>(
+        `${table} workspace lookup`, rowIds,
+        (batch) => db.from(table).select("id, org_id").in("id", batch),
+    );
+    return new Map(rows.map((row) => [row.id, row.org_id ?? null]));
 }
 
 /**
@@ -196,6 +165,16 @@ function attachmentIds(messages: MessageAttachments[]): AttachmentIds {
 /** Where a chat's turns are stored. */
 export type StoredChatMessagesTable = "chat_messages" | "word_chat_messages";
 
+type ChatAttachments<T extends MessageAttachments = MessageAttachments> = {
+    messages: T[];
+    /** The stored chat, when the turn continues one. */
+    chatId: string | null;
+    /** The organization the chat belongs to, or null. */
+    orgId: string | null | undefined;
+    messagesTable?: StoredChatMessagesTable;
+    storedHistory?: "exempt" | "checked";
+};
+
 /**
  * The attachments — documents, saved skills and playbooks — a chat turn would bring
  * in from another workspace. Web, project and Word chats all ask here.
@@ -217,28 +196,26 @@ export type StoredChatMessagesTable = "chat_messages" | "word_chat_messages";
  */
 export async function findNewAttachmentsOutsideWorkspace(
     db: Db,
-    params: {
-        messages: MessageAttachments[];
-        /** The stored chat, when the turn continues one. */
-        chatId: string | null;
-        /** The organization the chat belongs to, or null. */
-        orgId: string | null | undefined;
-        messagesTable?: StoredChatMessagesTable;
-        storedHistory?: "exempt" | "checked";
-    },
+    params: ChatAttachments,
 ): Promise<string[]> {
+    return (await checkAttachmentWorkspaces(db, params)).outside;
+}
+
+async function checkAttachmentWorkspaces(db: Db, params: ChatAttachments) {
+    let history: (MessageAttachments & { author_user_id: string | null })[] = [];
     const requested = attachmentIds(params.messages);
     const checkHistory = params.storedHistory === "checked";
     const isEmpty = () =>
         ATTACHMENT_KINDS.every((kind) => requested[kind].size === 0);
     if (params.chatId && (checkHistory || !isEmpty())) {
-        const { data, error } = await db
-            .from(params.messagesTable ?? "chat_messages")
-            .select("files, skill, playbook")
-            .eq("chat_id", params.chatId)
-            .eq("role", "user");
-        if (error) throw new Error("Failed to read the chat's attachments");
-        const stored = attachmentIds((data ?? []) as MessageAttachments[]);
+        // A page cap must not hide the caller's own earlier attachments.
+        history = await selectAllByKey("chat attachment history", () =>
+            db.from(params.messagesTable ?? "chat_messages")
+                .select("id, files, skill, playbook, author_user_id")
+                .eq("chat_id", params.chatId)
+                .eq("role", "user"),
+        );
+        const stored = attachmentIds(history);
         for (const kind of ATTACHMENT_KINDS) {
             for (const id of stored[kind]) {
                 if (checkHistory) requested[kind].add(id);
@@ -246,7 +223,7 @@ export async function findNewAttachmentsOutsideWorkspace(
             }
         }
     }
-    if (isEmpty()) return [];
+    if (isEmpty()) return { outside: [], history };
     const documents = await findDocumentsOutsideWorkspace(
         db,
         [...requested.documents],
@@ -262,5 +239,54 @@ export async function findNewAttachmentsOutsideWorkspace(
         params.orgId,
         filed.map(([id, orgId]) => ({ id, orgId })),
     );
-    return [...documents, ...skillsAndPlaybooks];
+    return { outside: [...documents, ...skillsAndPlaybooks], history };
+}
+
+/** Check the files being saved, including answers to document prompts, even
+ * when the same ID already occurs in this chat's history. */
+export async function validateChatAttachments<T extends MessageAttachments & { role: string }>(
+    db: Db,
+    params: ChatAttachments<T> & { userId: string; userEmail?: string },
+) {
+    const { messages, userId, userEmail } = params;
+    const { outside, history } = await checkAttachmentWorkspaces(db, params);
+    if (outside.length) {
+        return {
+            ok: false as const,
+            status: 400,
+            code: DOCUMENT_WORKSPACE_MISMATCH_CODE,
+            detail: CHAT_ATTACHMENT_WORKSPACE_MISMATCH_DETAIL,
+        };
+    }
+
+    const lastUser = [...messages].reverse().find((message) => message.role === "user");
+    if (lastUser?.files?.length) {
+        const ids = [...attachmentIds([lastUser]).documents];
+        const allowed = new Set(await filterAccessibleDocumentIds(ids, userId, userEmail, db));
+        if (ids.some((id) => !allowed.has(id.toLowerCase()))) {
+            return {
+                ok: false as const,
+                status: 403,
+                detail: "You do not have access to one or more attached documents.",
+            };
+        }
+    }
+
+    // Only replay files the caller attached themselves. Older messages may
+    // contain unchecked IDs, and the client resends the entire conversation.
+    // Word chats have just one author, including device-only history.
+    if (params.messagesTable === "word_chat_messages") {
+        return { ok: true as const, documentMessages: messages, lastUser };
+    }
+    const own = attachmentIds(
+        history.filter((row) => row.author_user_id === userId),
+    ).documents;
+    const documentMessages = messages.map((message) => {
+        if (message === lastUser || !message.files?.length) return message;
+        return {
+            ...message,
+            files: message.files.filter((file) => file.document_id && own.has(file.document_id)),
+        };
+    });
+    return { ok: true as const, documentMessages, lastUser };
 }

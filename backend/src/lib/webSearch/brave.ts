@@ -35,9 +35,8 @@ const snippetOf = (result: BraveResult) =>
 
 export const brave: SearchService = {
     maxQueryChars: 400,
-    // Brave answers 422 for an invalid subscription token. A 429 is only the
-    // per-second limit, so it is not counted as a refused key.
-    rejectedStatuses: [401, 403, 422],
+    maxQueryWords: 50,
+    rejectedStatuses: [401, 403],
     // A free Brave Search key allows one request a second.
     requestSpacingMs: 1_100,
 

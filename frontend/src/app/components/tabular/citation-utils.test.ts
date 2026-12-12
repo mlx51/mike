@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { preprocessCitations } from "./citation-utils";
+import { preprocessCitations, resolveCitedCell } from "./citation-utils";
 
 describe("preprocessCitations", () => {
     it("parses a source-aware page citation", () => {
@@ -44,5 +44,24 @@ describe("preprocessCitations", () => {
                 quote: "Legacy language",
             },
         ]);
+    });
+});
+
+describe("resolveCitedCell", () => {
+    const rows = [{ id: "b", label: "B" }, { id: "c", label: "C" }];
+    const columns = [{ index: 7, name: "Rent" }, { index: 8, name: "Terms" }];
+    const old = { type: "tabular_citation" as const, ref: 1, quote: "rent",
+        row_index: 1, col_index: 1, doc_name: "B", col_name: "Rent" };
+
+    it("follows stable keys after removals and refuses a deleted target", () => {
+        const citation = { ...old, row_id: "b", column_index: 7 };
+        expect(resolveCitedCell(citation, rows, columns)).toEqual({ rowIdx: 0, colIdx: 0 });
+        expect(resolveCitedCell(citation, rows.slice(1), columns)).toBeNull();
+        expect(resolveCitedCell(citation, rows, columns.slice(1))).toBeNull();
+    });
+
+    it("requires unique names on older annotations", () => {
+        expect(resolveCitedCell(old, rows, columns)).toEqual({ rowIdx: 0, colIdx: 0 });
+        expect(resolveCitedCell(old, [...rows, { id: "a", label: "B" }], columns)).toBeNull();
     });
 });

@@ -76,9 +76,9 @@ export function reasoningLevelsForModel(
         )
         // Vertex pins Claude versions as "claude-opus-5-5@20260101".
         .replace(/^(vertex\/[^@]+)@/, "$1-");
-  // Astra, Sol 6.1, and current Fable/Opus cannot disable thinking.
+  // Astra, Sol 6.1 and 6.2, and current Fable/Opus cannot disable thinking.
   if (
-    /(?:^|\/)(?:gpt-6-astra|gpt-6\.1-sol|claude-fable-5-1|claude-opus-5-5)(?:$|-)/.test(
+    /(?:^|\/)(?:gpt-6-astra|gpt-6\.[12]-sol|claude-fable-5[-.]1|claude-opus-5[-.]5)(?:$|-)/.test(
       catalogId,
     )
   ) {
@@ -86,11 +86,15 @@ export function reasoningLevelsForModel(
       ? STANDARD_REASONING_LEVELS.filter((level) => level !== "none")
       : ALWAYS_REASONING_LEVELS;
   }
-  if (/(?:^|\/)gpt-(?:5\.6|6(?:\.1)?)(?:-|$)/.test(catalogId)) {
+  if (/(?:^|\/)gpt-(?:5\.6|6(?:\.[12])?)(?:-|$)/.test(catalogId)) {
     return REASONING_LEVELS;
   }
   if (/(?:^|\/)mistral-(?:large-4|medium-3-5|small-2603)$/.test(catalogId)) {
     return ["none", "high"];
+  }
+  // Gemini 3 thinks at "none" all the same and has no level above "high".
+  if (/(?:^|\/)gemini-3[.-]/.test(catalogId)) {
+    return ["low", "medium", "high"];
   }
   return STANDARD_REASONING_LEVELS;
 }
@@ -156,10 +160,13 @@ export interface ModelToggleUIProps {
   /** Extra classes for the compact trigger button, for a host row's sizing. */
   triggerClassName?: string;
   emptyLabel?: string;
+  emptyActionLabel?: string;
   onEmptyClick?: () => void;
   reasoningLevel?: ReasoningLevel;
   onReasoningChange?: (level: ReasoningLevel) => void;
   reasoningLevels?: readonly ReasoningLevel[];
+  /** Opens the picker each time this changes to a new number. */
+  openRequest?: number;
 }
 
 // The grey filled field of ModalSelect's flat variant, so the two can sit
@@ -189,10 +196,12 @@ export function ModelToggleUI({
   toolbar = false,
   triggerClassName,
   emptyLabel = "No Models",
+  emptyActionLabel,
   onEmptyClick,
   reasoningLevel,
   onReasoningChange,
   reasoningLevels = REASONING_LEVELS,
+  openRequest,
 }: ModelToggleUIProps) {
   const TriggerButton = toolbar ? TabPillButtonUI : "button";
   const [open, setOpen] = React.useState(false);
@@ -226,12 +235,20 @@ export function ModelToggleUI({
     }
   };
 
+  const openPicker = React.useEffectEvent(() => handleOpenChange(true));
+  const handledOpenRequest = React.useRef(openRequest);
+  React.useEffect(() => {
+    if (openRequest === handledOpenRequest.current) return;
+    handledOpenRequest.current = openRequest;
+    openPicker();
+  }, [openRequest]);
+
   if (!loading && models.length === 0) {
     return (
       <TriggerButton
         type="button"
-        aria-label="No models available"
-        title="Configure models"
+        aria-label={emptyActionLabel ?? "No models available"}
+        title={emptyActionLabel ?? "Configure models"}
         onClick={onEmptyClick}
         disabled={!onEmptyClick}
         className={

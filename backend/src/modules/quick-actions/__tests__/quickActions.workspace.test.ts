@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { scriptedDb } from "../../../__tests__/helpers/scriptedDb";
 vi.mock("../../../lib/skillCatalog", () => ({ ensureDefaultSkills: vi.fn(async () => {}) }));
 vi.mock("../../../lib/access", () => ({ checkSkillAccess: vi.fn(async () => ({ ok: true })) }));
-import { listQuickActions } from "../quickActions.service";
+import { listQuickActions, updateQuickAction } from "../quickActions.service";
 
 describe("quick action workspace", () => {
   it.each(["app", "word"])("filters %s prompts through their skill's workspace", async surface => {
@@ -27,4 +27,10 @@ describe("quick action workspace", () => {
     expect(await listQuickActions(fake.db, { userId: "u", userEmail: undefined, surface: "word", workspace: "org" })).toMatchObject({ ok: true, data: [{ id: "firm-action" }] });
     fake.done();
   });
+});
+
+it("distinguishes a failed update from a missing quick action", async () => {
+  const { db } = scriptedDb([{ table: "quick_actions", op: "update", error: { message: "timeout" } }]);
+  const result = await updateQuickAction(db, { userId: "u", userEmail: undefined, quickActionId: "q", body: { name: "Test" } });
+  expect(result).toMatchObject({ ok: false, kind: "error" });
 });

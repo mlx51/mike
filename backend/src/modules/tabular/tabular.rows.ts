@@ -8,15 +8,11 @@ import { createTextExtractionCache, type TextExtractionCache } from "../../lib/t
 // text a row's extraction runs over. The synchronous SSE route and the async
 // extraction worker share this one copy.
 
-import { ExtractionParseError } from "../../lib/extraction/failure";
-import { ExtractionBusyError, ExtractionLimitError } from "../../lib/extraction/isolated";
 import { downloadFile } from "../../lib/storage";
 import { attachActiveVersionPaths } from "../../lib/documentVersions";
 import { selectAllByKey, selectAllPages, selectInBatches } from "../../lib/batchedQuery";
 import { filterAccessibleDocumentIds } from "../../lib/access";
 import { extractDocumentMarkdown } from "./tabular.extract";
-import { AppError } from "../../lib/appError";
-import { reportError } from "../../lib/observability/sentry";
 import { type Db } from "./tabular.shared";
 
 export type ReviewRow = {
@@ -101,10 +97,11 @@ export async function filterReadableReviewRows(
         await filterAccessibleDocumentIds(ids, userId, userEmail, db),
     );
     return {
+        // Deleting the final source removes its link, but a folder row
+        // retains its extracted cells. No sources means no proof of access.
         rows: rows.filter((row) =>
-            (row.source_document_ids ?? []).every((id) =>
-                readableDocumentIds.has(id),
-            ),
+            row.source_document_ids?.length &&
+            row.source_document_ids.every((id) => readableDocumentIds.has(id)),
         ),
         readableDocumentIds,
     };
@@ -159,8 +156,7 @@ export async function loadReviewRows(
     }
     return rows.map((row) => ({
         ...row,
-        source_document_ids:
-            byRow.get(row.id) ?? (row.document_id ? [row.document_id] : []),
+        source_document_ids: byRow.get(row.id) ?? [],
     }));
 }
 
@@ -200,11 +196,10 @@ export async function loadReviewRow(
         .eq("row_id", rowId)
         .order("sort_index", { ascending: true });
     if (sourceError) throw new Error(sourceError.message);
+    if (row.document_id && !sources?.length) return null;
     return {
         ...row,
-        source_document_ids: sources?.length
-            ? sources.map((source) => source.document_id)
-            : row.document_id ? [row.document_id] : [],
+        source_document_ids: (sources ?? []).map((source) => source.document_id),
     };
 }
 
@@ -213,47 +208,27 @@ export async function loadRowDocumentText(
     row: ReviewRow,
     textCache: TextExtractionCache = createTextExtractionCache(),
 ): Promise<string> {
-    const sourceIds =
-        row.source_document_ids ?? (row.document_id ? [row.document_id] : []);
+    const sourceIds = row.source_document_ids ?? [];
     const docs = await fetchSourceDocuments(db, sourceIds, true);
+    if (!docs.length || docs.length !== new Set(sourceIds).size)
+        throw new Error("A source document is missing.");
     const sections: string[] = [];
     for (const doc of docs) {
         const storagePath = doc.storage_path;
-        let markdown = "";
-        if (storagePath) {
-            try {
-                const readSource = async () => {
-                    const stored = doc.current_version_id
-                        ? await loadVersionTextState(db, doc.id, doc.current_version_id, storagePath) : null;
-                    if (stored?.text != null) return cachedTextForModel(stored);
-                    const extract = () => extractDocumentMarkdown(() => downloadFile(storagePath), doc.file_type);
-                    // Older callers without batched revision metadata still coalesce cold parses.
-                    return !doc.text_revision && stored
-                        ? textCache(JSON.stringify([doc.id, doc.current_version_id, stored.revision, storagePath]), extract)
-                        : extract();
-                };
-                markdown = doc.text_revision
-                    ? await textCache(JSON.stringify([1, doc.id, doc.current_version_id, doc.text_revision, storagePath]), readSource)
-                    : await readSource();
-            } catch (error) {
-                // Do not ask the model to fill cells from a source we refused.
-                if (error instanceof ExtractionBusyError || error instanceof ExtractionLimitError || error instanceof ExtractionParseError) throw error;
-                // The row goes on with an empty source section; the
-                // parser's or converter's error is the cause, so its
-                // class and code say what failed. Logging the reported
-                // object keeps the console bridge from filing it twice.
-                const failure = new AppError(
-                    "extraction.failed",
-                    "Tabular source document text extraction failed",
-                    { cause: error },
-                );
-                reportError(failure, { extra: { document_id: doc.id } });
-                console.error(
-                    `[tabular] extraction error doc=${doc.id}`,
-                    failure,
-                );
-            }
-        }
+        if (!storagePath) throw new Error("A source document has no storage path.");
+        const readSource = async () => {
+            const stored = doc.current_version_id
+                ? await loadVersionTextState(db, doc.id, doc.current_version_id, storagePath) : null;
+            if (stored?.text != null) return cachedTextForModel(stored);
+            const extract = () => extractDocumentMarkdown(() => downloadFile(storagePath), doc.file_type);
+            // Older callers without batched revision metadata still coalesce cold parses.
+            return !doc.text_revision && stored
+                ? textCache(JSON.stringify([doc.id, doc.current_version_id, stored.revision, storagePath]), extract)
+                : extract();
+        };
+        const markdown = doc.text_revision
+            ? await textCache(JSON.stringify([1, doc.id, doc.current_version_id, doc.text_revision, storagePath]), readSource)
+            : await readSource();
         sections.push(
             `## Source document: ${doc.filename}\nSource document ID: ${doc.id}\n\n${markdown}`,
         );

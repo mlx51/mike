@@ -498,14 +498,14 @@ describe("highlight bubble", () => {
     });
 
     it("does not pull the reader back from something they opened meanwhile", async () => {
-        let finish = (_: unknown) => {};
-        resolveEdit.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+        const pending = Promise.withResolvers<unknown>();
+        resolveEdit.mockReturnValue(pending.promise);
         const actions = controls();
         const { rerender } = render(show(editMode, actions));
         fireEvent.click(button("Accept"));
         const other = controls();
         rerender(show({ kind: "edit", edit: { ...edit, edit_id: "other" } }, other));
-        finish({ status: "accepted", version_id: "v1", download_url: null });
+        pending.resolve({ status: "accepted", version_id: "v1", download_url: null });
         await waitFor(() => expect(actions.edit.onResolved).toHaveBeenCalledOnce());
         expect(actions.edit.onAdvance).not.toHaveBeenCalled();
         expect(other.edit.onAdvance).not.toHaveBeenCalled();

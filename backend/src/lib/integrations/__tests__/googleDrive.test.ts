@@ -435,3 +435,29 @@ describe("executeGoogleDriveToolCall", () => {
         expect(deletes).toContain("user_google_drive_tokens");
     });
 });
+
+it.each(["google_drive_search", "google_drive_list_recent"])("paginates %s when Drive returns a token", async (name) => {
+    const fetchMock = vi.fn(async (_url: RequestInfo | URL) =>
+        Response.json({ files: [{ id: "f1" }], nextPageToken: "next-42" }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { content } = await executeGoogleDriveToolCall(
+        personalConnectorOwner("user-1"), name,
+        { query: "NDA", page_token: "page-1" }, makeDb({ tokenRow: encryptedTokenRow() }),
+    );
+    const params = new URL(String(fetchMock.mock.calls[0][0])).searchParams;
+    expect.soft(params.get("fields")).toContain("nextPageToken");
+    expect.soft(params.get("pageToken")).toBe("page-1");
+    expect(JSON.parse(content).nextPageToken).toBe("next-42");
+});
+
+it("reports Google's export size limit on a 403 download", async () => {
+    const fetchMock = vi.fn()
+        .mockResolvedValueOnce(Response.json({ id: "doc1", name: "Long document", mimeType: "application/vnd.google-apps.document" }))
+        .mockResolvedValueOnce(Response.json({ error: { errors: [{ reason: "exportSizeLimitExceeded" }] } }, { status: 403 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { content } = await executeGoogleDriveToolCall(
+        personalConnectorOwner("user-1"), "google_drive_read_file",
+        { file_id: "doc1" }, makeDb({ tokenRow: encryptedTokenRow() }),
+    );
+    expect(content).toMatch(/export size limit/i);
+});

@@ -84,3 +84,12 @@ describe("FileDirectory search", () => {
         });
     });
 });
+
+it("offers a retry for a failed search instead of saying there are no matches", async () => {
+    searchProjectDirectory.mockRejectedValueOnce(new Error("offline")).mockResolvedValue([]);
+    picker("projects");
+    fireEvent.change(screen.getByPlaceholderText("Search..."), { target: { value: "lease" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(searchProjectDirectory).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText("No matches found")).toBeVisible();
+});

@@ -89,7 +89,13 @@ export const STOPPED_RUN_GRACE_MS = 30_000;
  */
 type ReplayPredicate = () => boolean;
 
-type Frame = { seq: number; line: string; replay: ReplayPredicate };
+type Frame = {
+    seq: number;
+    line: string;
+    replay: ReplayPredicate;
+    // Undefined for broadcasts, null for a pending exclusive call.
+    holder?: StreamRunSubscriber | null;
+};
 
 export type StreamRunSubscriber = {
     write: (chunk: string) => void;
@@ -99,12 +105,14 @@ export type StreamRunSubscriber = {
 export type StreamRunWriteOptions = {
     /**
      * Replay this frame to a late subscriber only while the predicate holds.
-     * The frame still fans out LIVE to everyone attached when it is written —
+     * A broadcast still fans out LIVE to everyone attached when it is written —
      * this only governs the replay a later `subscribe` performs. Transient
      * state (a spinner, a "generating" cell that has since gone terminal) is
      * worth announcing as it happens and misleading to replay afterwards.
      */
     replay?: ReplayPredicate;
+    /** Deliver to one reader at a time while the call is pending. */
+    exclusive?: boolean;
 };
 
 export type StreamRun<Meta = Record<string, unknown>> = {
@@ -211,6 +219,40 @@ export function startStreamRun<Meta = Record<string, unknown>>(args: {
         run.idle = setTimeout(() => run.stop("idle"), deadlines.idleMs);
         run.idle.unref?.();
     };
+    function detach(reader: StreamRunSubscriber) {
+        if (!run.subscribers.delete(reader)) return;
+        for (const frame of run.frames) {
+            if (frame.holder !== reader) continue;
+            frame.holder = null;
+            dispatchExclusive(frame);
+        }
+    }
+
+    function send(reader: StreamRunSubscriber, chunk: string): boolean {
+        try {
+            reader.write(chunk);
+            return run.subscribers.has(reader);
+        } catch {
+            // A failed write detaches just like a closed socket.
+        }
+        detach(reader);
+        return false;
+    }
+
+    function broadcast(chunk: string) {
+        for (const reader of [...run.subscribers]) send(reader, chunk);
+    }
+
+    function dispatchExclusive(frame: Frame) {
+        if (finished || stopped || !frame.replay()) return;
+        for (const reader of run.subscribers) {
+            if (send(reader, frameChunk(frame))) {
+                frame.holder = reader;
+                return;
+            }
+        }
+    }
+
     const run: RunRecord<Meta> = {
         id: args.id,
         key: args.key,
@@ -252,25 +294,17 @@ export function startStreamRun<Meta = Record<string, unknown>>(args: {
             // replay hundreds of comments to a reattaching pane and push
             // every real frame's sequence number along with them.
             if (line.startsWith(":")) {
-                for (const subscriber of [...run.subscribers]) {
-                    try {
-                        subscriber.write(line);
-                    } catch {
-                        run.subscribers.delete(subscriber);
-                    }
-                }
+                broadcast(line);
                 return true;
             }
             seq += 1;
-            const frame = { seq, line, replay: opts?.replay ?? alwaysReplay };
+            const frame: Frame = { seq, line, replay: opts?.replay ?? alwaysReplay };
             run.frames.push(frame);
-            const chunk = frameChunk(frame);
-            for (const subscriber of [...run.subscribers]) {
-                try {
-                    subscriber.write(chunk);
-                } catch {
-                    run.subscribers.delete(subscriber);
-                }
+            if (opts?.exclusive) {
+                frame.holder = null;
+                dispatchExclusive(frame);
+            } else {
+                broadcast(frameChunk(frame));
             }
             return true;
         },
@@ -285,6 +319,7 @@ export function startStreamRun<Meta = Record<string, unknown>>(args: {
                 }
             }
             run.subscribers.clear();
+            for (const frame of run.frames) if (frame.holder) frame.holder = null;
             if (run.lifetime) clearTimeout(run.lifetime);
             run.lifetime = null;
             if (run.idle) clearTimeout(run.idle);
@@ -318,18 +353,22 @@ export function startStreamRun<Meta = Record<string, unknown>>(args: {
             run.grace.unref?.();
         },
         subscribe(from: number, subscriber: StreamRunSubscriber) {
+            run.subscribers.add(subscriber);
             for (const frame of run.frames) {
-                if (frame.seq >= from && frame.replay())
-                    subscriber.write(frameChunk(frame));
+                if (frame.holder === null) {
+                    // A standby pane may already have advanced past the call.
+                    dispatchExclusive(frame);
+                } else if (frame.holder === undefined && frame.seq >= from && frame.replay()) {
+                    send(subscriber, frameChunk(frame));
+                }
+                if (!run.subscribers.has(subscriber)) break;
             }
-            if (finished) {
+            if (finished || !run.subscribers.has(subscriber)) {
+                detach(subscriber);
                 subscriber.end();
                 return () => {};
             }
-            run.subscribers.add(subscriber);
-            return () => {
-                run.subscribers.delete(subscriber);
-            };
+            return () => detach(subscriber);
         },
     };
     run.lifetime = setTimeout(() => run.stop("max_lifetime"), deadlines.maxMs);

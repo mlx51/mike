@@ -82,6 +82,34 @@ describe("same-origin API gateway", () => {
         );
     });
 
+    it.each([
+        [undefined, "203.0.113.2", null],
+        ["development", "203.0.113.2", null],
+        ["production", "203.0.113.2, 203.0.113.3", null],
+        ["production", "203.0.113.2", "203.0.113.2"],
+        ["preview", "2001:db8::1", "2001:db8::1"],
+    ])("uses only a trusted client IP (%s, %s)", async (deployment, edgeIp, expected) => {
+        vi.stubEnv("VERCEL", deployment ? "1" : undefined);
+        vi.stubEnv("VERCEL_ENV", deployment);
+        fetchMock.mockResolvedValue(new Response(null, { status: 204 }));
+        const request = new NextRequest("https://app.example.test/api/auth/login", {
+            method: "POST",
+            headers: {
+                "x-forwarded-for": "203.0.113.1",
+                "x-real-ip": "203.0.113.1",
+                "forwarded": "for=203.0.113.1",
+                "x-vercel-forwarded-for": edgeIp,
+            },
+        });
+        await POST(request, context(["auth", "login"]));
+
+        const sent = new Headers((fetchMock.mock.calls[0][1] as RequestInit).headers);
+        expect(sent.get("x-forwarded-for")).toBe(expected);
+        for (const name of ["forwarded", "x-real-ip", "x-vercel-forwarded-for"]) {
+            expect(sent.has(name)).toBe(false);
+        }
+    });
+
     it("removes response hop-by-hop headers, including connection-nominated fields", async () => {
         fetchMock.mockResolvedValue(new Response("body", { headers: {
             connection: "keep-alive, x-internal-socket", "keep-alive": "timeout=5",

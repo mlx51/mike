@@ -1,3 +1,4 @@
+import { TEST_USAGE } from "../../../__tests__/helpers/modelUsage";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import * as Sentry from "@sentry/node";
 const { streamChatWithTools } = vi.hoisted(() => ({ streamChatWithTools: vi.fn() }));
@@ -35,14 +36,16 @@ afterEach(async () => { await Sentry.close(); resetSentryForTests(); vi.restoreA
 async function generateTwoRows() {
     await Sentry.withScope(async scope => {
         scope.setTag("operation", "tabular.run");
-        await streamTabularGenerateSync({
-            write: () => true, db: tableDb({ tabular_cells: [] }).db,
+        await streamTabularGenerateSync({ usage: TEST_USAGE,
+            write: () => true, db: Object.assign(tableDb({ tabular_cells: [] }).db, {
+                rpc: async (_: string, args: { p_cells: unknown[] }) => ({ data: args.p_cells, error: null }),
+            }),
             reviewId: "rev-1", columns: [{ index: 0, name: "A", prompt: "a" }],
             rows: ["row-1", "row-2"].map((id, sort_index) => ({
                 id, review_id: "rev-1", label: id, row_type: "document", folder_id: null,
                 library_folder_id: null, document_id: `doc-${id}`, sort_index, source_document_ids: [`doc-${id}`],
             })),
-            cellMap: new Map(), model: "m", apiKeys: {}, usage: { userId: "user-1", orgId: null, surface: "tabular_extract" }, generationId: "gen-1", abortSignal: new AbortController().signal,
+            cellMap: new Map(), model: "m", apiKeys: {}, generationId: "gen-1", abortSignal: new AbortController().signal,
         });
     });
     await Sentry.flush(2000);

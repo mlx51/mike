@@ -134,15 +134,21 @@ export function decryptString(
     }
 }
 
-export function decryptAuthConfig(row: ConnectorRow): McpConnectorAuthConfig {
+export function decryptAuthConfig(
+    row: ConnectorRow,
+    mode: "read" | "update" = "read",
+): McpConnectorAuthConfig {
     if (
-        !row.encrypted_auth_config ||
-        !row.auth_config_iv ||
-        !row.auth_config_tag
+        row.encrypted_auth_config == null &&
+        row.auth_config_iv == null &&
+        row.auth_config_tag == null
     ) {
         return {};
     }
     try {
+        if (!row.encrypted_auth_config || !row.auth_config_iv || !row.auth_config_tag) {
+            throw new Error("Incomplete encrypted connector configuration");
+        }
         const decipher = crypto.createDecipheriv(
             "aes-256-gcm",
             encryptionKey(),
@@ -154,15 +160,18 @@ export function decryptAuthConfig(row: ConnectorRow): McpConnectorAuthConfig {
             decipher.final(),
         ]);
         const parsed = JSON.parse(decrypted.toString("utf8"));
-        return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-            ? (parsed as McpConnectorAuthConfig)
-            : {};
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error("Invalid connector configuration");
+        }
+        return parsed as McpConnectorAuthConfig;
     } catch (err) {
         const failure = new AppError(
             "mcp.decrypt_failed",
             "Failed to decrypt a connector's auth config",
             { cause: err },
         );
+        // An empty fallback would overwrite credentials a partial edit must keep.
+        if (mode === "update") throw failure;
         reportError(failure);
         console.error("[mcp-connectors] failed to decrypt auth config", {
             connectorId: row.id,
@@ -173,9 +182,7 @@ export function decryptAuthConfig(row: ConnectorRow): McpConnectorAuthConfig {
 }
 
 const CONNECTOR_SLUG_MAX_LENGTH = 18;
-const TOOL_SLUG_MAX_LENGTH = 30;
-const TOOL_SLUG_HASH_LENGTH = 6;
-const TOOL_SLUG_HASH_SEPARATOR = "__";
+const MODEL_TOOL_NAME_LIMIT = 64;
 
 function sanitizeToolPart(value: string, fallback: string) {
     const sanitized = value
@@ -186,29 +193,20 @@ function sanitizeToolPart(value: string, fallback: string) {
     return sanitized || fallback;
 }
 
-function toolSlug(toolName: string) {
-    const sanitized = sanitizeToolPart(toolName, "tool");
-    if (sanitized.length <= TOOL_SLUG_MAX_LENGTH) return sanitized;
-
-    const prefixLength =
-        TOOL_SLUG_MAX_LENGTH -
-        TOOL_SLUG_HASH_LENGTH -
-        TOOL_SLUG_HASH_SEPARATOR.length;
-    const hash = crypto
-        .createHash("sha256")
-        .update(toolName)
-        .digest("hex")
-        .slice(0, TOOL_SLUG_HASH_LENGTH);
-    return `${sanitized.slice(0, prefixLength)}${TOOL_SLUG_HASH_SEPARATOR}${hash}`;
-}
-
+// Slugs are for readability only. Identity comes from the full connector
+// id and raw tool name, independently of which other tools the server lists.
 export function openaiToolName(connector: ConnectorRow, toolName: string) {
     const connectorSlug = sanitizeToolPart(connector.name, "connector").slice(
         0,
         CONNECTOR_SLUG_MAX_LENGTH,
     );
-    const idSlug = connector.id.replace(/-/g, "").slice(0, 8);
-    return `mcp_${connectorSlug}_${toolSlug(toolName)}_${idSlug}`;
+    const prefix = `mcp_${connectorSlug}_${sanitizeToolPart(toolName, "tool")}`;
+    const hash = crypto
+        .createHash("sha256")
+        .update(`${connector.id}\n${toolName}`)
+        .digest("hex")
+        .slice(0, 16);
+    return `${prefix.slice(0, MODEL_TOOL_NAME_LIMIT - hash.length - 1)}_${hash}`;
 }
 
 export function normalizeJsonSchema(schema: unknown): Record<string, unknown> {

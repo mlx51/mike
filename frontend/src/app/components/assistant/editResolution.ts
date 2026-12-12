@@ -1,3 +1,4 @@
+import { reportFault } from "@/app/lib/userFacingError";
 import { resolveDocumentEdit } from "@/app/lib/mikeApi";
 import type { EditAnnotation } from "../shared/types";
 import { docxEditElements } from "../shared/views/docxRevisionElements";
@@ -50,7 +51,7 @@ export async function resolveEdit(
     try {
         revert = applyOptimisticResolution(annotation, verb);
     } catch (e) {
-        console.error("[resolveEdit] optimistic update threw", e);
+        reportFault(e, { operation: "documents.edit" });
     }
     try {
         const data = await resolveDocumentEdit(documentId, editId, verb);
@@ -65,11 +66,11 @@ export async function resolveEdit(
         });
         return status;
     } catch (e) {
-        console.error("[resolveEdit] resolve failed", e);
+        reportFault(e, { operation: "documents.edit" });
         try {
             revert?.();
         } catch (revertErr) {
-            console.error("[resolveEdit] revert threw", revertErr);
+            reportFault(revertErr, { operation: "documents.edit" });
         }
         onError?.({
             editId,

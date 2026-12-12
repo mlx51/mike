@@ -51,11 +51,15 @@ export const DIAGNOSTIC_VOCABULARY: Record<string, ReadonlySet<string>> = Object
   install: 'community official',
   http_method: 'GET POST PUT PATCH DELETE HEAD OPTIONS',
   // Every code a server emits (packages/client/src/userError.ts CODE_KINDS) plus the client's own two.
-  error_code: 'internal_error network_error upstream_unavailable gateway_misconfigured schema_out_of_date rate_limited upload_session_control_rate_limit upload_session_poll_rate_limit upload_session_rate_limit_exceeded request_too_large upload_file_too_large upload_batch_too_large validation_failed invalid_request invalid_json password_too_short password_too_long email_address_invalid upload_incomplete missing_api_key provider_account_refused model_unavailable model_required authentication_failed session_expired cookie_session_required mfa_verification_required untrusted_origin review_running review_stale memory_revision_conflict upload_target_busy access_inherited ask_inputs_stale',
+  response_kind: 'non_json',
+  request_elapsed: 'lt_100ms lt_1s lt_5s lt_30s gte_30s',
+  visible_for: 'lt_100ms lt_1s lt_5s lt_30s gte_30s hidden',
+  error_code: 'internal_error api_keys_unavailable provider_catalog_unavailable network_error upstream_unavailable gateway_misconfigured schema_out_of_date rate_limited upload_session_control_rate_limit upload_session_poll_rate_limit upload_session_rate_limit_exceeded request_too_large upload_file_too_large upload_batch_too_large validation_failed invalid_request invalid_json password_too_short password_too_long email_address_invalid upload_incomplete missing_api_key provider_account_refused model_unavailable model_required authentication_failed session_expired cookie_session_required mfa_verification_required untrusted_origin review_running review_stale memory_revision_conflict upload_target_busy access_inherited ask_inputs_stale',
   capture_source: 'exception console unhandled message',
+  script_origin: 'app extension cross-origin unknown mixed',
   diagnostics_version: '2',
   build_mode: 'development production test',
-  failure_code: 'ECONNREFUSED ECONNRESET EADDRINUSE ETIMEDOUT ENOTFOUND EHOSTUNREACH ENETUNREACH EAI_AGAIN ENOENT EACCES EPERM ENOSPC EPIPE ERR_SERVER_NOT_RUNNING UND_ERR_CONNECT_TIMEOUT UND_ERR_HEADERS_TIMEOUT UND_ERR_BODY_TIMEOUT UND_ERR_SOCKET CERT_HAS_EXPIRED DEPTH_ZERO_SELF_SIGNED_CERT AccessDenied InvalidAccessKeyId SignatureDoesNotMatch NoSuchBucket NoSuchKey SlowDown ServiceUnavailable RequestTimeout 23505 23503 23514 22003 22P02 28P01 28000 42P10 42883 42501 42P01 42703 53300 57014 40001 40P01 55P03 53100 53200 57P01 57P02 57P03 08001 08003 08006 08P01 PGRST000 PGRST001 PGRST002 PGRST003 PGRST100 PGRST116 PGRST200 PGRST201 PGRST202 PGRST203 PGRST204 PGRST205 configuration_invalid api_base_url_missing api_base_url_invalid signing_key_invalid conversion_unavailable conversion_timeout conversion_failed fetch_failed SIGKILL SIGSEGV SIGBUS SIGILL SIGTRAP',
+  failure_code: 'ECONNREFUSED ECONNRESET EADDRINUSE ETIMEDOUT ENOTFOUND EHOSTUNREACH ENETUNREACH EAI_AGAIN ENOENT EACCES EPERM ENOSPC EPIPE ERR_SERVER_NOT_RUNNING UND_ERR_CONNECT_TIMEOUT UND_ERR_HEADERS_TIMEOUT UND_ERR_BODY_TIMEOUT UND_ERR_SOCKET CERT_HAS_EXPIRED DEPTH_ZERO_SELF_SIGNED_CERT AccessDenied InvalidAccessKeyId SignatureDoesNotMatch NoSuchBucket NoSuchKey SlowDown ServiceUnavailable RequestTimeout 23505 23503 23514 22003 22P02 28P01 28000 42P10 42883 42501 42P01 42703 53300 57014 40001 40P01 55P03 53100 53200 57P01 57P02 57P03 08001 08003 08006 08P01 PGRST000 PGRST001 PGRST002 PGRST003 PGRST100 PGRST116 PGRST200 PGRST201 PGRST202 PGRST203 PGRST204 PGRST205 configuration_invalid api_base_url_missing api_base_url_invalid signing_key_invalid conversion_unavailable conversion_timeout conversion_failed fetch_failed ChunkLoadError undefined_identifier undefined_window undefined_document undefined_navigator undefined_localStorage undefined_sessionStorage undefined_fetch undefined_crypto undefined_React undefined_Office undefined_OfficeRuntime undefined_Word SIGKILL SIGSEGV SIGBUS SIGILL SIGTRAP',
   // The adapter id a model call went through (backend/src/lib/llm/types.ts Provider), never an endpoint's host.
   provider: 'claude gemini openai mistral openai-compatible openrouter vercel opencode-go bedrock azure azure-foundry vertex xai custom ollama',
   provider_error: 'invalid_api_key api_call retry_exhausted stream_provider',
@@ -140,7 +144,7 @@ const LEVELS = new Set('fatal error warning info debug'.split(' '));
 /** Fixed runtime messages of a failed fetch (Node, Chrome, Firefox, Safari). */
 const FETCH_FAILURE_MESSAGES = new Set(['Failed to fetch', 'fetch failed', 'Load failed', 'NetworkError when attempting to fetch resource.']);
 /** Caller fingerprints that replace code-location grouping: one condition, one issue. */
-const PINNED_FINGERPRINTS = new Set(['upstream-unavailable', 'api-unreachable', 'runtime-warning', 'upload-storage-put']);
+const PINNED_FINGERPRINTS = new Set(['upstream-unavailable', 'api-unreachable', 'runtime-warning', 'upload-storage-put', 'dbq-claim-failed']);
 
 /**
  * Fixed reasons for a provider's refusal, matched against its error message
@@ -186,6 +190,8 @@ function codePath(value: unknown): string | undefined {
   // code, not the installation: the only frames a process warning ever has.
   // Their specifiers are lowercase segments; a dot or a traversal is not one.
   if (/^node:[a-z_]+(?:\/[a-z_]+)*$/.test(clean)) return clean;
+  // A bare numeric chunk gives no trusted source location.
+  if (/^\d+\.js$/.test(clean)) return undefined;
   const bundle = clean.match(/(?:^|\/)((?:taskpane|commands|oauth-dialog|\d+)(?:\.[0-9a-f]{8})?\.js)$/);
   if (bundle) return bundle[1];
   const start = clean.search(/(?:^|\/)(?:backend|frontend|word-addin|packages|src|dist|node_modules|_next)\//);
@@ -236,6 +242,7 @@ function tagsFor(value: unknown): RecordValue {
   for (const [key, entry] of Object.entries(record(value))) {
     if (APPLICATION_TAGS.has(key) && isDiagnosticLabel(entry)) out[key] = entry;
     else if (typeof entry === 'string' && Object.hasOwn(ENUMS, key) && ENUMS[key]!.has(entry)) out[key] = entry;
+    else if (key === 'failure_code' && typeof entry === 'string' && /^react_[1-9]\d{0,2}$/.test(entry)) out[key] = entry;
     else if (ID_KEYS.has(key) && typeof entry === 'string' && UUID.test(entry)) out[key] = entry;
     else if (key === 'configuration_fields' && typeof entry === 'string' && entry.length < 250 && entry.split(',').every(field => CONFIGURATION_FIELDS.has(field))) out[key] = entry;
     else if (key === 'configuration_reasons' && typeof entry === 'string' && entry.length <= 200 && entry.split(',').every(isConfigurationReason)) out[key] = entry;
@@ -250,6 +257,28 @@ function tagsFor(value: unknown): RecordValue {
     else if ((key === 'network' || key === 'project') && (entry === true || entry === false || entry === 'true' || entry === 'false')) out[key] = entry;
   }
   return out;
+}
+
+/**
+ * A classification read earlier, by classificationOf, from an error whose text and shape could not be kept.
+ * Our own symbol, like APPLICATION_KIND: a dependency's property of the same name is not read.
+ */
+const CLASSIFICATION = Symbol.for('mike.diagnostic.classification');
+const CLASSIFICATION_TAGS = ['failure_code', 'storage_operation', 'provider_error', 'provider', 'provider_error_type', 'provider_reason'] as const;
+
+/**
+ * What diagnosticErrorTags says about `error`, apart from its application kind, to carry on an error that
+ * replaces it (see carryClassification). Every value is already fixed vocabulary or an HTTP status.
+ */
+export function classificationOf(error: unknown): Record<string, string | number> | undefined {
+  const tags = diagnosticErrorTags(error);
+  const kept = Object.fromEntries(Object.entries(tags).filter(([key]) => key === 'dependency_status' || (CLASSIFICATION_TAGS as readonly string[]).includes(key)));
+  return Object.keys(kept).length > 0 ? kept : undefined;
+}
+
+/** Put a classificationOf result on the error that stands in for the original; diagnosticErrorTags reads it back. */
+export function carryClassification<T extends object>(target: T, classification: Record<string, string | number>): T {
+  return Object.assign(target, { [CLASSIFICATION]: { ...classification } });
 }
 
 /** Extract application kinds and fixed technical codes from wrapped/AggregateError causes.
@@ -321,8 +350,29 @@ export function diagnosticErrorTags(error: unknown): Record<string, string | num
       // Compare entire fixed runtime messages, with or without supabase-js's
       // "TypeError: " prefix; never retain any of their text.
       if (typeof item.message === 'string' && FETCH_FAILURE_MESSAGES.has(item.message.replace(/^(?:TypeError|FetchError): /, ''))) fetchFailed = true;
+      if (tags.failure_code === undefined && typeof item.message === 'string') {
+        const react = /^Minified React error #([1-9]\d{0,2})(?:;|$)/.exec(item.message);
+        if (react) tags.failure_code = `react_${react[1]}`;
+        else if (/^ChunkLoadError(?::|$)/.test(item.message)) tags.failure_code = 'ChunkLoadError';
+        else if (item.name === 'ReferenceError') {
+          const name = /^([A-Za-z_$][\w$]{0,63}) is not defined$/.exec(item.message)?.[1];
+          // Identifier-shaped text is not necessarily code. Only known
+          // globals get a specific code at the privacy boundary.
+          if (name) {
+            const code = `undefined_${name}`;
+            tags.failure_code = ENUMS.failure_code!.has(code) ? code : 'undefined_identifier';
+          }
+        }
+      }
       const status = item.status ?? item.statusCode ?? record(item.$metadata).httpStatusCode;
       if (Number.isInteger(status) && Number(status) >= 400 && Number(status) <= 599 && tags.dependency_status === undefined) tags.dependency_status = Number(status);
+      // Checked again on the way out: the carrier is ours, but nothing here trusts a value it did not vet.
+      const carried = record((candidate as Record<symbol, unknown>)[CLASSIFICATION]);
+      for (const key of CLASSIFICATION_TAGS) {
+        const value = carried[key];
+        if (tags[key] === undefined && typeof value === 'string' && ENUMS[key]!.has(value)) tags[key] = value;
+      }
+      if (tags.dependency_status === undefined && Number.isInteger(carried.dependency_status) && Number(carried.dependency_status) >= 400 && Number(carried.dependency_status) <= 599) tags.dependency_status = Number(carried.dependency_status);
       if (item.cause) pending.push(item.cause);
       if (item.lastError) pending.push(item.lastError);
       if (Array.isArray(item.errors)) pending.push(...item.errors.slice(0, 5));
@@ -399,6 +449,7 @@ export function diagnosticEvent(value: unknown): RecordValue {
   // instead of turning every reportApiFailure into an "Error".
   const syntheticMessage = typeof event.message === 'string' && exceptionValues.length > 0
     && exceptionValues.every(raw => record(record(raw).mechanism).synthetic === true);
+  let hasFrames = false;
   if (exceptionValues.length && !syntheticMessage) {
     const nestedFrames = consoleFrames(record(event.extra).error_stack);
     out.exception = { values: exceptionValues.slice(0, 10).map((raw, index) => {
@@ -409,7 +460,10 @@ export function diagnosticEvent(value: unknown): RecordValue {
       // the nested Error's actual throw site over that console call site.
       const frames = tags.capture_source === 'console' && nestedFrames.length && index === Math.min(exceptionValues.length, 10) - 1
         ? nestedFrames : framesFor(record(exception.stacktrace).frames);
-      if (frames.length) safe.stacktrace = { frames };
+      if (frames.length) {
+        hasFrames = true;
+        safe.stacktrace = { frames };
+      }
       const handled = record(exception.mechanism).handled;
       if (typeof handled === 'boolean') safe.mechanism = { type: 'generic', handled };
       return safe;
@@ -419,7 +473,10 @@ export function diagnosticEvent(value: unknown): RecordValue {
     const frames = framesFor(record(event.stacktrace).frames);
     if (syntheticMessage) for (const raw of exceptionValues.slice(0, 10)) frames.push(...framesFor(record(record(raw).stacktrace).frames));
     frames.push(...consoleFrames(record(event.extra).error_stack));
-    if (frames.length) out.stacktrace = { frames };
+    if (frames.length) {
+      hasFrames = true;
+      out.stacktrace = { frames };
+    }
   }
   // Group by code location and controlled operation, never arbitrary text.
   // A pinned condition (the backend is unreachable) is one issue whatever the
@@ -434,6 +491,10 @@ export function diagnosticEvent(value: unknown): RecordValue {
       // These optional diagnostics add grouping detail when present. Other fields above
       // can still change grouping as the privacy schema evolves.
       ...[tags.provider_error_type, tags.provider_reason].filter(v => v !== undefined).map(String)];
+  // Split stackless captures only when there is no retained code location.
+  if (!pinned && !hasFrames && tags.runtime) {
+    (out.fingerprint as string[]).push(String(tags.capture_source ?? ''), String(tags.runtime));
+  }
   // The path the request took before it failed: stage names only (our
   // labels, pushed by markStage), newest last, never a message or data.
   const crumbs = Array.isArray(event.breadcrumbs) ? event.breadcrumbs : [];

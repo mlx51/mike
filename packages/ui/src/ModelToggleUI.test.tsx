@@ -46,3 +46,26 @@ describe("ModelToggleUI as a form field", () => {
         );
     });
 });
+
+describe("ModelToggleUI opened by its host", () => {
+    const picker = (openRequest?: number) => (
+        <ModelToggleUI
+            value="claude-opus-5-5"
+            onChange={vi.fn()}
+            models={models}
+            openRequest={openRequest}
+        />
+    );
+
+    it("opens when the host asks, and not before", () => {
+        const view = render(picker());
+        expect(screen.queryByRole("menu")).toBeNull();
+        view.rerender(picker(1));
+        expect(screen.getByRole("menu")).toBeInTheDocument();
+    });
+
+    it("does not reopen for a request it was mounted with", () => {
+        render(picker(3));
+        expect(screen.queryByRole("menu")).toBeNull();
+    });
+});

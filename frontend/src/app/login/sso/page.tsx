@@ -1,5 +1,6 @@
 "use client";
 
+import { loginNext } from "@/app/lib/authRedirects";
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -32,7 +33,7 @@ export default function SsoLoginPage() {
 
     useEffect(() => {
         if (!authLoading && isAuthenticated) {
-            router.replace("/onboarding/profile");
+            router.replace(loginNext());
         }
     }, [authLoading, isAuthenticated, router]);
 
@@ -42,7 +43,7 @@ export default function SsoLoginPage() {
 
         try {
             const { url } = await startSso(
-                "/onboarding/profile",
+                loginNext(),
                 email.trim(),
             );
             window.location.assign(url);

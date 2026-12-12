@@ -28,6 +28,7 @@ type Update = {
 function makeDb(opts?: {
     rpc?: () => Promise<{ data: unknown; error: { message: string } | null }>;
     selectData?: unknown[];
+    unmatched?: boolean;
     /** Rows served by id-keyset pages (`gt id`, `limit`), like PostgREST. */
     keysetRows?: { id: string }[];
 }) {
@@ -103,7 +104,7 @@ function makeDb(opts?: {
                 const value =
                     state.op === "select"
                         ? { data: page ?? opts?.selectData ?? [], error: null }
-                        : { data: null, error: null };
+                        : { data: opts?.unmatched ? [] : [{ id: state.filters.id }], error: null };
                 return Promise.resolve(value).then(onF);
             },
         };
@@ -568,5 +569,101 @@ describe("explicit failure hooks", () => {
         );
         expect(receiptPurge).toBeDefined();
         expect(receiptPurge?.["lt:created_at"]).toEqual(expect.any(String));
+    });
+});
+
+describe("renewable job leases", () => {
+    it.each(["done", "pending", "failed"])("renews past ten minutes and fences %s with the exact latest token", async (outcome) => {
+        vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+        try {
+            const db = makeDb();
+            const tokens: (string | null)[] = [JOB().claimed_at];
+            const rpc = vi.fn((name: string, args: Record<string, unknown>) => {
+                expect(name).toBe("renew_db_job");
+                expect(args).toEqual({ p_id: "job-1", p_attempts: 1, p_claimed_at: tokens.at(-1) });
+                const next = "2026-12-12T10:00:00." + String(tokens.length).padStart(6, "0") + "+00:00";
+                tokens.push(next);
+                return { abortSignal: () => Promise.resolve({ data: next, error: null }) };
+            });
+            await processClaimedJob({ ...db, rpc } as never, {
+                "test.kind": async (_db, _job, heartbeat) => {
+                    heartbeat!();
+                    heartbeat!(); // Idempotent registration.
+                    await vi.advanceTimersByTimeAsync(11 * 60_000);
+                    if (outcome === "failed") throw new NonRetryableJobError("refused");
+                    if (outcome === "pending") throw new Error("transient");
+                },
+            }, JOB());
+            await vi.advanceTimersByTimeAsync(2 * 60_000);
+            expect(rpc).toHaveBeenCalledTimes(11);
+            expect(tokens).toHaveLength(12);
+            expect(db.updates).toHaveLength(1);
+            expect(db.updates[0].filters.claimed_at).toBe(tokens.at(-1));
+            expect(db.updates[0].payload.status).toBe(outcome);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("drains a single slow heartbeat before attempting completion", async () => {
+        vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+        try {
+            const db = makeDb();
+            let resolve!: (result: { data: string; error: null }) => void;
+            const rpc = vi.fn(() => ({
+                abortSignal: () => new Promise(r => { resolve = r; }),
+            }));
+            let finish!: () => void;
+            const started = new Promise<void>(ready => {
+                finish = ready;
+            });
+            const running = processClaimedJob({ ...db, rpc } as never, {
+                "test.kind": async (_db, _job, heartbeat) => {
+                    heartbeat!();
+                    await vi.advanceTimersByTimeAsync(3 * 60_000);
+                    finish();
+                },
+            }, JOB());
+            await started;
+            await new Promise<void>(next => setImmediate(next));
+            expect(rpc).toHaveBeenCalledOnce();
+            expect(db.updates).toEqual([]);
+            resolve({ data: "new-token", error: null });
+            await running;
+            expect(db.updates[0].filters.claimed_at).toBe("new-token");
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it.each([null, { message: "connection lost" }])("does not finalize or fail another owner's job after a refused or uncertain renewal (%j)", async error => {
+        vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+        try {
+            const db = makeDb();
+            const rpc = vi.fn(() => ({ abortSignal: async () => ({ data: null, error }) }));
+            const hook = vi.fn();
+            await processClaimedJob({ ...db, rpc } as never, {
+                "test.kind": async (_db, _job, heartbeat) => {
+                    heartbeat!();
+                    await vi.advanceTimersByTimeAsync(3 * 60_000);
+                    throw new NonRetryableJobError("refused");
+                },
+            }, JOB(), { "test.kind": hook });
+            expect(rpc).toHaveBeenCalledOnce();
+            expect(db.updates).toEqual([]);
+            expect(hook).not.toHaveBeenCalled();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("suppresses a terminal hook when the final write loses the race", async () => {
+        const db = makeDb({ unmatched: true });
+        const hook = vi.fn();
+        await processClaimedJob(db as never, {
+            "test.kind": async () => { throw new NonRetryableJobError("refused"); },
+        }, JOB(), { "test.kind": hook });
+        expect(db.updates).toHaveLength(1);
+        expect(hook).not.toHaveBeenCalled();
     });
 });

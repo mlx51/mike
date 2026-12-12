@@ -351,8 +351,8 @@ maybeDescribe("get_chats_overview — role-aware grants", () => {
         expect(access.ok).toBe(true);
         const messages = await getChatMessages(admin, chats.mine);
         expect(messages.find((message) => message.id === messageId)?.content).toEqual([
-            search,
-            { type: "content", text: "Found three matching documents." },
+            { ...search, schema_version: 1 },
+            { type: "content", text: "Found three matching documents.", schema_version: 1 },
         ]);
     });
 

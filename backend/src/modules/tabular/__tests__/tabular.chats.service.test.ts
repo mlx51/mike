@@ -1,3 +1,4 @@
+import { tableDb } from "../../../__tests__/helpers/tableDb";
 // Unit tests for the review-chat services: the CRUD endpoints' branching, and
 // the prepare step that runs before POST /:reviewId/chat writes its first SSE
 // byte. The prepare step is where the interesting invariants live — a chat id
@@ -86,7 +87,7 @@ beforeEach(() => {
     checkProjectAccess.mockResolvedValue({ ok: false });
     filterAccessibleDocumentIds.mockImplementation(async (ids: string[]) => ids);
     loadReviewRows.mockResolvedValue([
-        { id: "row-1", label: "Contract.pdf" },
+        { id: "row-1", label: "Contract.pdf", source_document_ids: ["doc-1"] },
     ]);
     getUserModelSettings.mockResolvedValue({
         api_keys: {},
@@ -100,6 +101,55 @@ beforeEach(() => {
     });
     persistLastSelectedChatModel.mockResolvedValue(null);
     persistLastSelectedReasoningLevel.mockResolvedValue(null);
+});
+
+describe("review chat reads", () => {
+    const args = { ...WHO, reviewId: REVIEW.id, chatId: "0000" };
+
+    it("keeps every thread and message in stable order across capped pages", async () => {
+        const ids = Array.from({ length: 1003 }, (_, i) => String(i).padStart(4, "0"));
+        const { db } = tableDb({
+            tabular_reviews: [REVIEW],
+            tabular_review_chats: ids.map((id, i) => ({
+                id, review_id: REVIEW.id, user_id: WHO.userId, updated_at: new Date(i).toISOString(),
+            })),
+            tabular_review_chat_messages: [...ids].reverse().map(id => ({
+                id, chat_id: args.chatId, created_at: "2026-12-12T12:00:00Z",
+            })),
+        }, { maxRows: 250 });
+
+        const chats = await listTabularReviewChats(db, args);
+        expect(chats.ok && chats.data.map(chat => chat.id)).toEqual([...ids].reverse());
+        const messages = await listTabularReviewChatMessages(db, args);
+        expect(messages.ok && messages.data.map(message => message.id)).toEqual(ids);
+    });
+
+    it("keeps outages during access checks distinct from missing resources", async () => {
+        const failed = { data: null, error: { message: "timeout" } };
+        const { db } = makeFakeDb({ tables: { tabular_reviews: failed } });
+        const outage = { ok: false, kind: "error", error: failed.error };
+        expect(await listTabularReviewChats(db, args)).toMatchObject(outage);
+        expect(await listTabularReviewChatMessages(db, args)).toMatchObject(outage);
+
+        const chatOutage = makeFakeDb({ tables: {
+            tabular_reviews: { data: REVIEW, error: null },
+            tabular_review_chats: failed,
+        } });
+        expect(await listTabularReviewChatMessages(chatOutage.db, args)).toMatchObject(outage);
+    });
+
+    it("does not return a partial transcript if a later page fails", async () => {
+        const error = { message: "read timed out" };
+        const { db } = makeFakeDb({ tables: {
+            tabular_reviews: { data: REVIEW, error: null },
+            tabular_review_chats: { data: { id: args.chatId, review_id: REVIEW.id }, error: null },
+            tabular_review_chat_messages: [
+                { data: [{ id: "m1", role: "user" }], error: null },
+                { data: null, error },
+            ],
+        } });
+        expect(await listTabularReviewChatMessages(db, args)).toMatchObject({ ok: false, kind: "error", error });
+    });
 });
 
 describe("listTabularReviewChats", () => {
@@ -119,12 +169,50 @@ describe("listTabularReviewChats", () => {
         });
     });
 
-    it("returns every member's chats once review access is granted", async () => {
+    it("lists all readable titles newest first, even when inaccessible chats fill the first page", async () => {
+        const { db } = tableDb({
+            tabular_reviews: [{ ...REVIEW, document_ids: ["visible"] }],
+            tabular_review_chats: ["mine", "added", "visible", "legacy", "private"].map((id, i) => ({
+                id, title: id, review_id: REVIEW.id, updated_at: `2026-01-0${i + 1}`,
+                user_id: id === "mine" ? WHO.userId : "someone-else",
+            })),
+            tabular_review_chat_messages: [
+                { id: "1", chat_id: "private", source_document_ids: ["removed"] },
+                { id: "2", chat_id: "private", source_document_ids: ["visible"] },
+                { id: "3", chat_id: "visible", source_document_ids: ["visible"] },
+                { id: "4", chat_id: "legacy", source_document_ids: null },
+                { id: "5", chat_id: "mine", source_document_ids: null },
+                { id: "6", chat_id: "added", source_document_ids: ["visible"] },
+            ].map(turn => ({ ...turn, role: "user" })),
+        }, { maxRows: 2 });
+        filterAccessibleDocumentIds.mockResolvedValue(["visible"]);
+        const result = await listTabularReviewChats(db, { reviewId: REVIEW.id, ...WHO });
+        expect(result.ok && result.data.map(chat => chat.id)).toEqual(["visible", "added", "mine"]);
+        expect(filterAccessibleDocumentIds).toHaveBeenCalledTimes(1);
+    });
+
+    it("fails closed when a source page is unavailable", async () => {
+        const { db } = makeFakeDb({
+            tables: {
+                tabular_reviews: { data: REVIEW, error: null },
+                tabular_review_chats: { data: [{ id: "chat-1", user_id: WHO.userId }], error: null },
+                tabular_review_chat_messages: { data: null, error: { message: "timeout" } },
+            },
+        });
+        expect(await listTabularReviewChats(db, { reviewId: REVIEW.id, ...WHO }))
+            .toMatchObject({ ok: false, kind: "error" });
+    });
+
+    it("shares a thread when the reader can open all its sources", async () => {
         const { db, calls } = makeFakeDb({
             tables: {
                 tabular_reviews: { data: REVIEW, error: null },
                 tabular_review_chats: {
                     data: [{ id: "chat-1", user_id: "someone-else" }],
+                    error: null,
+                },
+                tabular_review_chat_messages: {
+                    data: [{ id: "turn-1", chat_id: "chat-1", source_document_ids: ["d1"] }],
                     error: null,
                 },
             },
@@ -326,6 +414,19 @@ describe("updateTabularReviewChat", () => {
         });
     });
 
+    it("does not echo the title to a caller who lost access to its sources", async () => {
+        filterAccessibleDocumentIds.mockResolvedValue([]);
+        const result = await patch({ model: "claude-sonnet-5" }, {
+            tables: chatIn({
+                tabular_review_chat_messages: {
+                    data: [{ id: "m1", chat_id: "chat-1", source_document_ids: ["private"] }],
+                    error: null,
+                },
+            }),
+        });
+        expect(result).toMatchObject({ ok: false, kind: "not_found" });
+    });
+
     it("truncates a long title and stamps updated_at", async () => {
         const fake = makeFakeDb({
             tables: {
@@ -421,7 +522,7 @@ describe("listTabularReviewChatMessages", () => {
         });
     });
 
-    it("returns the chat's messages in insertion order", async () => {
+    it.each([{ source: null }, { source: ["private"] }])("requires current document access even for the author (%j)", async ({ source }) => {
         const { db } = makeFakeDb({
             tables: {
                 tabular_reviews: { data: REVIEW, error: null },
@@ -429,18 +530,39 @@ describe("listTabularReviewChatMessages", () => {
                     data: { id: "chat-1", review_id: "rev-1" },
                     error: null,
                 },
-                tabular_review_chat_messages: {
-                    data: [{ id: "m1", role: "user" }],
-                    error: null,
-                },
+                tabular_review_chat_messages: [
+                    { data: [{ id: "m1", role: "user" }], error: null },
+                    { data: [], error: null },
+                ],
             },
         });
+        filterAccessibleDocumentIds.mockResolvedValue([]);
         const result = await listTabularReviewChatMessages(db, {
-            reviewId: "rev-1",
-            chatId: "chat-1",
-            ...WHO,
+            reviewId: REVIEW.id, chatId: "chat-1", ...WHO,
         });
-        expect(result).toMatchObject({ ok: true, data: [{ id: "m1" }] });
+        expect(result).toEqual({ ok: false, kind: "not_found", detail: "Chat not found" });
+    });
+
+    it("returns every page in chronological order and checks the last turn's sources", async () => {
+        const args = { reviewId: REVIEW.id, chatId: "chat-1", ...WHO };
+        const { db } = tableDb({
+            tabular_reviews: [REVIEW],
+            tabular_review_chats: [{ id: args.chatId, review_id: REVIEW.id, user_id: WHO.userId }],
+            tabular_review_chat_messages: [
+                { id: "m2", created_at: "2026-01-01", role: "user", source_document_ids: ["visible"] },
+                { id: "m3", created_at: "2026-01-01", role: "assistant" },
+                { id: "m4", created_at: "2026-01-02", role: "user", source_document_ids: ["visible"] },
+                { id: "m1", created_at: "2026-01-03", role: "assistant" },
+                { id: "m5", created_at: "2026-01-04", role: "user", source_document_ids: ["removed"] },
+            ].map(turn => ({ ...turn, chat_id: args.chatId })),
+        }, { maxRows: 2 });
+        const result = await listTabularReviewChatMessages(db, args);
+        expect(result.ok && result.data.map(message => message.id))
+            .toEqual(["m2", "m3", "m4", "m1", "m5"]);
+
+        filterAccessibleDocumentIds.mockResolvedValue(["visible"]);
+        expect(await listTabularReviewChatMessages(db, args))
+            .toMatchObject({ ok: false, kind: "not_found" });
     });
 });
 
@@ -541,6 +663,7 @@ describe("prepareTabularChat", () => {
         // documents the caller could not open themselves.
         loadReviewRows.mockResolvedValue([
             { id: "row-1", label: "Contract.pdf", source_document_ids: ["d-ok"] },
+            { id: "orphan", label: "Deleted source folder", row_type: "folder", source_document_ids: [] },
             {
                 id: "row-2",
                 label: "Their secret.pdf",
@@ -570,6 +693,9 @@ describe("prepareTabularChat", () => {
         expect(result.data.tabularStore.documents).toEqual([
             { id: "row-1", filename: "Contract.pdf" },
         ]);
+        expect(callTo(fake.calls, "tabular_review_chat_messages")?.payload)
+            .toMatchObject({ source_document_ids: ["d-ok"] });
+        await expect(result.data.tabularStore.loadCells!(["orphan"], [0])).rejects.toThrow("accessible");
         await result.data.tabularStore.loadCells!(["row-1"], [0]);
         filterAccessibleDocumentIds.mockResolvedValue([]);
         await expect(result.data.tabularStore.loadCells!(["row-1"], [0])).rejects.toThrow("accessible");
@@ -579,7 +705,7 @@ describe("prepareTabularChat", () => {
         );
     });
 
-    it("review regression: reauthorizes the intermediate source behind cached cells", async () => {
+    it("refuses even readable source substitutions outside the turn snapshot", async () => {
         const row = (source: string) => [{ id: "row-1", label: "Contract.pdf", source_document_ids: [source] }];
         loadReviewRows.mockResolvedValue(row("A"));
         filterAccessibleDocumentIds.mockResolvedValue(["A", "B", "C"]);
@@ -592,10 +718,8 @@ describe("prepareTabularChat", () => {
         expect(result.ok).toBe(true);
         if (!result.ok) return;
         loadReviewRows.mockResolvedValue(row("B"));
-        await result.data.tabularStore.loadCells!(["row-1"], [0]);
-        loadReviewRows.mockResolvedValue(row("C"));
-        filterAccessibleDocumentIds.mockResolvedValue(["A", "C"]);
         await expect(result.data.tabularStore.loadCells!(["row-1"], [0])).rejects.toThrow("accessible");
+        expect(callTo(fake.calls, "tabular_cells")).toBeUndefined();
     });
 
     it("follow-up regression: rejects a source change during the cell fetch before caching", async () => {
@@ -612,6 +736,30 @@ describe("prepareTabularChat", () => {
         if (!result.ok) return;
         await expect(result.data.tabularStore.loadCells!(["row-1"], [0])).rejects.toThrow("accessible");
         expect(result.data.tabularStore.cells.size).toBe(0);
+    });
+
+    it.each([false, true])("carries source permissions into a reply to a colleague (access %s)", async allowed => {
+        const fake = makeFakeDb({ tables: {
+            tabular_reviews: { data: REVIEW, error: null },
+            tabular_review_chats: [
+                { data: { id: "old", review_id: REVIEW.id, user_id: "colleague" }, error: null },
+                { data: { id: "new" }, error: null },
+            ],
+            tabular_review_chat_messages: {
+                data: [{ id: "m1", chat_id: "old", source_document_ids: ["old-doc"] }], error: null,
+            },
+        } });
+        loadReviewRows.mockResolvedValue([{ id: "r", label: "File", source_document_ids: ["current-doc"] }]);
+        if (!allowed) filterAccessibleDocumentIds.mockResolvedValue(["current-doc"]);
+        const result = await prepareTabularChat(fake.db, { ...base, chatId: "old" });
+        if (!allowed) {
+            expect(result).toMatchObject({ ok: false, kind: "not_found" });
+            expect(fake.calls.some(call => call.op === "insert")).toBe(false);
+        } else {
+            expect(result.ok && result.data.chatId).toBe("new");
+            expect(fake.calls.find(call => call.op === "insert" && call.table === "tabular_review_chat_messages")
+                ?.payload).toMatchObject({ source_document_ids: ["current-doc", "old-doc"] });
+        }
     });
 
     it("refuses to adopt a chat id belonging to another review", async () => {
@@ -686,4 +834,18 @@ describe("titleTabularChat", () => {
         expect(await titleTabularChat(fake.db, args)).toBeNull();
         expect(fake.calls).toEqual([]);
     });
+});
+
+it("reports failed chat and message reads instead of returning empty lists", async () => {
+    const failed = { data: null, error: { message: "timeout" } };
+    const review = { data: REVIEW, error: null };
+    const args = { ...WHO, reviewId: "rev-1", chatId: "chat" };
+    const chats = makeFakeDb({ tables: { tabular_reviews: review, tabular_review_chats: failed } });
+    expect.soft(await listTabularReviewChats(chats.db, args)).toMatchObject({ ok: false, kind: "error" });
+    const messages = makeFakeDb({ tables: {
+        tabular_reviews: review,
+        tabular_review_chats: { data: { id: "chat", review_id: args.reviewId }, error: null },
+        tabular_review_chat_messages: failed,
+    } });
+    expect(await listTabularReviewChatMessages(messages.db, args)).toMatchObject({ ok: false, kind: "error" });
 });

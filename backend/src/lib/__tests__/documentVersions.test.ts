@@ -91,6 +91,7 @@ describe("loadActiveVersion", () => {
         await expect(loadActiveVersion("doc-1", db)).resolves.toEqual({
             id: "ver-1",
             storage_path: "documents/u/doc-1/source.pdf",
+            content_sha256: FULL_VERSION.content_sha256,
             pdf_storage_path: "documents/u/doc-1/converted.pdf",
             version_number: 3,
             filename: "contract.pdf",
@@ -171,6 +172,7 @@ describe("loadActiveVersion", () => {
             id: "ver-1",
             storage_path: "documents/u/doc-1/source.docx",
             pdf_storage_path: null,
+            content_sha256: null,
             version_number: null,
             filename: null,
             source: null,

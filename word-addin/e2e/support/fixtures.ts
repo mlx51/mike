@@ -70,6 +70,8 @@ interface ChatStreamOpts {
   turnId?: string;
   /** Stable assistant-message UUID used to persist Word edit anchors. */
   assistantMessageId?: string;
+  /** The turn uses client tools, even when another pane holds the call. */
+  clientTools?: boolean;
   /** Emit model-triggered read start/completion frames before answer content. */
   docReads?: string[];
   /**
@@ -501,10 +503,10 @@ export const test = base.extend<{ addin: Addin }>({
         seed = { ...seed, ...(opts ?? {}) };
         await page.addInitScript(installOfficeMock, seed);
         await page.goto(TASKPANE_PATH);
-        // Resolve once React has mounted past the loading spinner into either
-        // the login gate or the authenticated floating shell.
+        // Resolve when React has mounted past the loading spinner into
+        // the login gate, document identity prompt or authenticated shell.
         await expect(
-          page.getByRole("button", { name: /^(Log in|Open menu)$/ }).first(),
+          page.getByRole("button", { name: /^(Log in|Open menu|I moved or renamed it)$/ }).first(),
         ).toBeVisible({
           timeout: 15_000,
         });
@@ -537,7 +539,7 @@ export const test = base.extend<{ addin: Addin }>({
       async reloadTaskpane() {
         await page.reload();
         await expect(
-          page.getByRole("button", { name: /^(Log in|Open menu)$/ }).first(),
+          page.getByRole("button", { name: /^(Log in|Open menu|I moved or renamed it)$/ }).first(),
         ).toBeVisible({ timeout: 15_000 });
       },
 
@@ -684,6 +686,7 @@ export const test = base.extend<{ addin: Addin }>({
               type: "chat_id",
               ...(opts.chatId ? { chatId: opts.chatId } : {}),
               ...(opts.turnId ? { turnId: opts.turnId } : {}),
+              ...(opts.clientTools ? { clientTools: true } : {}),
               ...(opts.assistantMessageId
                 ? { assistantMessageId: opts.assistantMessageId }
                 : {}),

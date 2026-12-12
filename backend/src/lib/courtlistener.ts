@@ -1,3 +1,5 @@
+import { compile } from "html-to-text";
+import { selectAllByKey } from "./batchedQuery";
 import { downloadFileIfAvailable, listFiles } from "./storage";
 import { devLog } from "./log";
 import { guardedFetch } from "./mcp/client";
@@ -35,6 +37,14 @@ function courtlistenerHeaders(apiToken?: string | null): HeadersInit {
     };
 }
 
+export class CourtlistenerRateLimitError extends Error {
+    constructor(readonly retryAfter: number | null) {
+        super(retryAfter === null
+            ? "CourtListener rate limit exceeded."
+            : `CourtListener rate limit exceeded. Try again in ${retryAfter} seconds.`);
+    }
+}
+
 function parseCourtlistenerError(status: number, detail: string): string {
     const trimmed = detail.trim();
     if (!trimmed) return `CourtListener error (${status})`;
@@ -54,12 +64,6 @@ function parseCourtlistenerError(status: number, detail: string): string {
         // Non-JSON response bodies are displayed as-is.
     }
 
-    if (status === 429) {
-        const wait = message.match(/available in\s+(\d+)\s+seconds?/i)?.[1];
-        return wait
-            ? `CourtListener rate limit exceeded. Try again in ${wait} seconds.`
-            : `CourtListener rate limit exceeded. ${message}`;
-    }
     return `CourtListener error (${status}): ${message}`;
 }
 
@@ -114,6 +118,12 @@ async function courtlistenerFetch<T>(
     });
     if (!response.ok) {
         const detail = await response.text().catch(() => "");
+        if (response.status === 429) {
+            const seconds = response.headers.get("retry-after")?.match(/^\d+$/)?.[0]
+                ?? detail.match(/available in\s+(\d+)\s+seconds?/i)?.[1];
+            const wait = Number(seconds);
+            throw new CourtlistenerRateLimitError(Number.isSafeInteger(wait) ? wait : null);
+        }
         throw new Error(parseCourtlistenerError(response.status, detail));
     }
     return response.json() as Promise<T>;
@@ -189,43 +199,48 @@ function compactCluster(raw: unknown) {
     };
 }
 
-function compactOpinion(opinion: JsonRecord, maxChars: number) {
+// The bulk files use camelCase and the live endpoint uses snake_case.
+// Both feed the same case viewer and the turn's quote-verification cache.
+function compactOpinion(opinion: JsonRecord) {
     const rawHtml =
+        asString(opinion.htmlWithCitations) ??
         asString(opinion.html_with_citations) ??
         asString(opinion.html) ??
+        asString(opinion.htmlLawbox) ??
+        asString(opinion.html_lawbox) ??
+        asString(opinion.htmlColumbia) ??
+        asString(opinion.html_columbia) ??
+        asString(opinion.htmlWithCitationsLawbox) ??
+        asString(opinion.html_with_citations_lawbox) ??
+        asString(opinion.xmlHarvard) ??
         asString(opinion.xml_harvard) ??
-        null;
-    const rawText = asString(opinion.plain_text) ?? rawHtml ?? null;
-    const text = stripOpinionMarkup(rawText);
-    const html = sanitizeOpinionHtml(rawHtml);
+        asString(opinion.xmlLawbox) ??
+        asString(opinion.xml_lawbox);
     return {
-        opinionId: asNumber(opinion.id),
+        opinionId: asNumber(opinion.opinionId) ?? asNumber(opinion.id) ?? asNumber(opinion.opinion_id),
         type: asString(opinion.type),
         author:
             asString(opinion.author_str) ??
-            asString((opinion.author as JsonRecord | undefined)?.name),
+            asString((opinion.author as JsonRecord | undefined)?.name) ??
+            asString(opinion.author),
         per_curiam: asString(opinion.per_curiam),
         joined_by_str: asString(opinion.joined_by_str),
-        url: absoluteWebUrl(opinion.absolute_url),
-        text: truncate(text, maxChars),
-        html: truncate(html, maxChars),
+        url: absoluteWebUrl(opinion.absolute_url) ?? absoluteWebUrl(opinion.url),
+        text: asString(opinion.plainText) ?? asString(opinion.plain_text) ?? stripOpinionMarkup(rawHtml),
+        html: sanitizeOpinionHtml(rawHtml),
     };
 }
 
 async function fetchCaseOpinionsFromCourtlistenerOpinionsEndpoint(args: {
     clusterId: number;
-    maxChars: number;
-    includeFullText?: boolean;
     apiToken?: string | null;
 }) {
     const MAX_OPINION_PAGES = 10;
     const opinions: ReturnType<typeof compactOpinion>[] = [];
-    const rawOpinions: JsonRecord[] = [];
     let nextUrl: string | null = `/opinions/?cluster=${args.clusterId}`;
     let pages = 0;
-    let remainingChars = args.maxChars;
 
-    while (nextUrl && pages < MAX_OPINION_PAGES && remainingChars > 0) {
+    while (nextUrl && pages < MAX_OPINION_PAGES) {
         pages += 1;
         devLog("[courtlistener/opinions-endpoint] fetching page", {
             clusterId: args.clusterId,
@@ -238,46 +253,26 @@ async function fetchCaseOpinionsFromCourtlistenerOpinionsEndpoint(args: {
             args.apiToken,
         );
         const results = Array.isArray(data.results) ? data.results : [];
-        const opinionMaxChars = args.includeFullText
-            ? Math.max(
-                  500,
-                  Math.floor(remainingChars / Math.max(1, results.length)),
-              )
-            : Math.min(3000, remainingChars);
         const pageOpinions = results.filter(
             (opinion): opinion is JsonRecord =>
                 !!opinion &&
                 typeof opinion === "object" &&
                 !Array.isArray(opinion),
         );
-        for (const opinion of pageOpinions) {
-            if (remainingChars <= 0) break;
-            const compacted = compactOpinion(
-                opinion,
-                Math.max(1, Math.min(opinionMaxChars, remainingChars)),
-            );
-            rawOpinions.push(opinion);
-            opinions.push(compacted);
-            remainingChars -=
-                (compacted.text?.length ?? 0) + (compacted.html?.length ?? 0);
-        }
+        opinions.push(...pageOpinions.map(compactOpinion));
         nextUrl = asString(data.next);
     }
+
+    if (nextUrl) throw new Error("CourtListener returned too many pages to load the complete case.");
 
     return {
         id: args.clusterId,
         url:
-            absoluteWebUrl(rawOpinions[0]?.absolute_url) ??
+            opinions[0]?.url ??
             `${COURTLISTENER_WEB_BASE}/opinion/${args.clusterId}/`,
         opinions,
         source: "api",
     };
-}
-
-function truncate(value: string | null, maxChars: number): string | null {
-    if (!value) return null;
-    if (value.length <= maxChars) return value;
-    return `${value.slice(0, Math.max(0, maxChars - 1))}…`;
 }
 
 function escapeHtml(value: string): string {
@@ -289,20 +284,16 @@ function escapeHtml(value: string): string {
         .replace(/'/g, "&#39;");
 }
 
+const decodePreformatted = compile({
+    wordwrap: false,
+    limits: { maxInputLength: Infinity },
+});
+
 function decodeHtmlEntities(value: string): string {
-    return value
-        .replace(/&nbsp;/g, " ")
-        .replace(/&amp;/g, "&")
-        .replace(/&lt;/g, "<")
-        .replace(/&gt;/g, ">")
-        .replace(/&quot;/g, '"')
-        .replace(/&#39;/g, "'")
-        .replace(/&#(\d+);/g, (_match, code) =>
-            String.fromCharCode(Number.parseInt(code, 10)),
-        )
-        .replace(/&#x([0-9a-f]+);/gi, (_match, code) =>
-            String.fromCharCode(Number.parseInt(code, 16)),
-        );
+    if (!value.includes("&")) return value;
+    // Decode entities exactly once as text, without interpreting literal
+    // angle brackets as tags (this is also used for HTML attribute values).
+    return decodePreformatted(`<pre>${value.replaceAll("<", "&lt;")}</pre>`).replaceAll("\u00a0", " ");
 }
 
 function stripOpinionMarkup(value: string | null): string | null {
@@ -562,7 +553,11 @@ function buildCitationLinks(results: CitationLookupRow[]) {
 // /citation-lookup/ echoes back the citation as it appeared in the text we
 // posted, which can differ from our label in punctuation/spacing only. Key on a
 // punctuation-insensitive form so rows can be matched to the slot they answer.
+const reporterKey = (reporter: string) => reporter.toLowerCase().replace(/[.\s]/g, "");
+
 function citationMatchKey(value: string | null | undefined): string | null {
+    const parts = value && parseCitationParts(value);
+    if (parts) return `${parts.volume} ${reporterKey(parts.reporter)} ${parts.page}`;
     const normalized = (value ?? "")
         .toLowerCase()
         .replace(/[.,]/g, "")
@@ -669,17 +664,22 @@ async function getBulkCitationLookup(args: {
             });
             continue;
         }
-        const clusterIds = [
-            ...new Set(
-                (citationRows ?? [])
-                    .map((citationRow) =>
-                        typeof citationRow.cluster_id === "number"
-                            ? citationRow.cluster_id
-                            : Number(citationRow.cluster_id),
-                    )
-                    .filter((id) => Number.isFinite(id)),
-            ),
-        ];
+        // Preserve the indexed exact lookup for the common path. On a
+        // miss, compare canonical reporter keys only within this volume/page.
+        const db = args.db;
+        const key = reporterKey(parts.reporter);
+        const candidates = citationRows?.length ? citationRows : (
+            await selectAllByKey<{ id: number; reporter: string; cluster_id: number }>(
+                "CourtListener reporter lookup",
+                () => db.from("courtlistener_citation_index")
+                    .select("id, cluster_id, reporter")
+                    .eq("volume", parts.volume)
+                    .eq("page", parts.page),
+            )
+        ).filter((candidate) => reporterKey(candidate.reporter) === key);
+        const clusterIds = [...new Set(
+            candidates.map((row) => Number(row.cluster_id)).filter(Number.isFinite),
+        )];
         if (!clusterIds.length) {
             if (!args.allowPartial) return null;
             results.push({
@@ -772,28 +772,37 @@ async function getBulkCitationLookup(args: {
 }
 
 async function fetchCourtlistenerCitationLookup(args: {
-    text: string;
-    citationsSubmitted?: number;
+    citations: string[];
     apiToken?: string | null;
 }): Promise<CitationLookupPayload> {
-    const body = new URLSearchParams();
-    body.set("text", args.text.slice(0, 64000));
-    const results = await courtlistenerFetch<unknown[]>(
-        "/citation-lookup/",
-        {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/x-www-form-urlencoded",
+    // Stay within both endpoint limits without bisecting an authority.
+    const results: unknown[] = [];
+    let batch: string[] = [];
+    let length = 0;
+    const flush = async () => {
+        const rows = await courtlistenerFetch<unknown[]>(
+            "/citation-lookup/",
+            {
+                method: "POST",
+                headers: { "Content-Type": "application/x-www-form-urlencoded" },
+                body: new URLSearchParams({ text: batch.join("\n") }),
             },
-            body,
-        },
-        args.apiToken,
-    );
+            args.apiToken,
+        );
+        if (!Array.isArray(rows)) throw new Error("Invalid CourtListener citation response.");
+        results.push(...rows);
+        batch = [];
+        length = 0;
+    };
+    for (const citation of args.citations) {
+        if (citation.length > 64_000) throw new Error("A citation exceeds CourtListener's 64,000 character limit.");
+        if (batch.length === 250 || length + citation.length > 64_000) await flush();
+        batch.push(citation);
+        length += citation.length + 1;
+    }
+    if (batch.length) await flush();
 
-    const compactResults: CitationLookupRow[] = (Array.isArray(results)
-        ? results
-        : []
-    )
+    const compactResults: CitationLookupRow[] = results
         .map((item) => {
             if (!item || typeof item !== "object") return null;
             const row = item as JsonRecord;
@@ -812,7 +821,7 @@ async function fetchCourtlistenerCitationLookup(args: {
         .filter((row): row is CitationLookupRow => !!row);
 
     return {
-        citationsSubmitted: args.citationsSubmitted,
+        citationsSubmitted: args.citations.length,
         citationLinks: buildCitationLinks(compactResults),
         results: compactResults,
     };
@@ -821,7 +830,6 @@ async function fetchCourtlistenerCitationLookup(args: {
 async function getBulkCourtlistenerCaseOpinions(args: {
     db?: ServerSupabase;
     clusterId: number;
-    maxChars: number;
 }) {
     if (!courtlistenerBulkDataEnabled()) {
         devLog("[courtlistener/r2-opinions] bulk data disabled", {
@@ -837,7 +845,7 @@ async function getBulkCourtlistenerCaseOpinions(args: {
     });
     const opinionKeys = (await listFiles(prefix))
         .filter((key) => key.endsWith(".json"))
-        .sort();
+        .sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
     devLog("[courtlistener/r2-opinions] listed", {
         clusterId: args.clusterId,
         count: opinionKeys.length,
@@ -864,6 +872,7 @@ async function getBulkCourtlistenerCaseOpinions(args: {
                     const parsed = JSON.parse(
                         Buffer.from(bytes).toString("utf8"),
                     ) as JsonRecord;
+                    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
                     devLog("[courtlistener/r2-opinions] downloaded", {
                         clusterId: args.clusterId,
                         key,
@@ -939,50 +948,7 @@ async function getBulkCourtlistenerCaseOpinions(args: {
 
     return {
         ...compactCluster,
-        opinions: rawOpinions
-            .filter(
-                (opinion): opinion is JsonRecord =>
-                    !!opinion &&
-                    typeof opinion === "object" &&
-                    !Array.isArray(opinion),
-            )
-            .map((opinion) => {
-                const rawHtml =
-                    asString(opinion.htmlWithCitations) ??
-                    asString(opinion.html_with_citations) ??
-                    asString(opinion.html) ??
-                    asString(opinion.htmlLawbox) ??
-                    asString(opinion.html_lawbox) ??
-                    asString(opinion.htmlColumbia) ??
-                    asString(opinion.html_columbia) ??
-                    asString(opinion.htmlWithCitationsLawbox) ??
-                    asString(opinion.html_with_citations_lawbox) ??
-                    asString(opinion.xmlHarvard) ??
-                    asString(opinion.xml_harvard) ??
-                    asString(opinion.xmlLawbox) ??
-                    asString(opinion.xml_lawbox) ??
-                    null;
-                const rawText =
-                    asString(opinion.plainText) ??
-                    asString(opinion.plain_text) ??
-                    rawHtml ??
-                    null;
-                return {
-                    opinionId:
-                        asNumber(opinion.opinionId) ??
-                        asNumber(opinion.id) ??
-                        asNumber(opinion.opinion_id),
-                    type: asString(opinion.type),
-                    author:
-                        asString(opinion.author) ??
-                        asString(opinion.author_str),
-                    per_curiam: asString(opinion.per_curiam),
-                    joined_by_str: asString(opinion.joined_by_str),
-                    url: absoluteWebUrl(opinion.url),
-                    text: truncate(stripOpinionMarkup(rawText), args.maxChars),
-                    html: truncate(sanitizeOpinionHtml(rawHtml), args.maxChars),
-                };
-            }),
+        opinions: rawOpinions.map(compactOpinion),
         source: "bulk",
     };
 }
@@ -996,7 +962,6 @@ export async function verifyCourtlistenerCitations(args: {
         ? args.citations
               .map((c) => (typeof c === "string" ? c.trim() : ""))
               .filter(Boolean)
-              .slice(0, 250)
         : [];
     if (!citations.length) {
         return { error: "Provide at least one citation or case name." };
@@ -1041,8 +1006,7 @@ export async function verifyCourtlistenerCitations(args: {
         });
         try {
             const apiFallback = await fetchCourtlistenerCitationLookup({
-                text: apiFallbackInputs.join("\n"),
-                citationsSubmitted: apiFallbackInputs.length,
+                citations: apiFallbackInputs,
                 apiToken: args.apiToken,
             });
             // The API returns one row per citation it DETECTS in the text, so
@@ -1091,8 +1055,7 @@ export async function verifyCourtlistenerCitations(args: {
     }
 
     return fetchCourtlistenerCitationLookup({
-        text: citations.join("\n"),
-        citationsSubmitted: citations.length || undefined,
+        citations,
         apiToken: args.apiToken,
     });
 }
@@ -1158,8 +1121,6 @@ export async function searchCourtlistenerCaseLaw(args: {
 
 export async function getCourtlistenerCaseOpinions(args: {
     clusterId?: number;
-    includeFullText?: boolean;
-    maxChars?: number;
     db?: ServerSupabase;
     apiToken?: string | null;
 }) {
@@ -1167,26 +1128,20 @@ export async function getCourtlistenerCaseOpinions(args: {
         return { error: "clusterId is required." };
     }
     const clusterId = Math.floor(args.clusterId);
-    const maxChars = Math.max(1000, Math.min(50000, args.maxChars ?? 12000));
     const bulk = await getBulkCourtlistenerCaseOpinions({
         db: args.db,
         clusterId,
-        maxChars,
     });
     if (bulk) return bulk;
 
     return fetchCaseOpinionsFromCourtlistenerOpinionsEndpoint({
         clusterId,
-        maxChars,
-        includeFullText: args.includeFullText,
         apiToken: args.apiToken,
     });
 }
 
 export async function getCourtlistenerCases(args: {
     clusterIds?: number[];
-    includeFullText?: boolean;
-    maxChars?: number;
     db?: ServerSupabase;
     apiToken?: string | null;
 }) {
@@ -1206,8 +1161,6 @@ export async function getCourtlistenerCases(args: {
             try {
                 const result = await getCourtlistenerCaseOpinions({
                     clusterId,
-                    includeFullText: args.includeFullText,
-                    maxChars: args.maxChars,
                     db: args.db,
                     apiToken: args.apiToken,
                 });

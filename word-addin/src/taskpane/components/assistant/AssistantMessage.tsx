@@ -10,7 +10,7 @@ import type {
   WordTextCardEvent,
 } from "../../types";
 import { PillButtonUI as PillButton } from "@mike/ui";
-import { TextCardUI } from "@mike/ui";
+import { InterruptedAnswerUI, TextCardUI } from "@mike/ui";
 import { EditCard } from "./EditCard";
 import { PreResponseWrapper } from "./PreResponseWrapper";
 import { EditCardsSection } from "./message/EditCardsSection";
@@ -46,6 +46,7 @@ import type {
 interface AssistantMessageProps {
   message: WordAssistantTurn;
   isStreaming: boolean;
+  onRetryInterrupted?: () => void;
   minHeight?: React.CSSProperties["minHeight"];
   editStateByKey: Readonly<Record<string, EditRuntimeState>>;
   onApplyEdit: (key: string) => void;
@@ -113,6 +114,7 @@ function persistedEditStatus(
 function AssistantMessageImpl({
   message,
   isStreaming,
+  onRetryInterrupted,
   minHeight,
   editStateByKey,
   onApplyEdit,
@@ -474,6 +476,7 @@ function AssistantMessageImpl({
                         key={event.key ?? group.indices[eventIndex]}
                         filename={event.filename}
                         isStreaming={event.status === "reading"}
+                        interrupted={event.status === "interrupted"}
                         showConnector={showConnector}
                       />
                     );
@@ -484,6 +487,7 @@ function AssistantMessageImpl({
             </React.Fragment>
           );
         })}
+        {message.interrupted && <InterruptedAnswerUI onRetry={onRetryInterrupted} />}
         {error && (
           <p
             role="alert"

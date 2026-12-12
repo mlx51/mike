@@ -9,6 +9,7 @@ import {
     notifyError,
     notifyPartialFailure,
     reportFault,
+    reportUploadFault,
     reportFlowFailure,
     uploadBatchFault,
     userFacingApiError,
@@ -193,6 +194,15 @@ describe("uploadBatchFault", () => {
         status,
         result: null,
         errorCode,
+    });
+
+    it("reports inline upload failures once and leaves user and previously reported outcomes quiet", () => {
+        reportUploadFault(new UploadBatchError("refused", [outcome("invalid_pdf_file")]));
+        reportUploadFault(new UploadBatchError("storage", [outcome("direct_upload_failed")]));
+        expect(reporting.reportError).not.toHaveBeenCalled();
+        reportUploadFault(new Error("unexpected"));
+        expect(reporting.reportError).toHaveBeenCalledOnce();
+        expect(tagsOfLastReport()).toMatchObject({ operation: "documents.upload" });
     });
 
     it("is null when every failure is user-side or already reported per part", () => {

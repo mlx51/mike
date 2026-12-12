@@ -3,6 +3,7 @@
 // imports); this is the single definition they all use.
 
 import { inspect } from "node:util";
+import { withKind } from "./appError";
 import { diagnosticErrorTags } from "./observability/sentryPrivacy";
 
 // Registry markers also match errors from another copy of the SDK.
@@ -54,6 +55,7 @@ export type LogAttributes = Record<string, string | number | boolean | undefined
  * everything below only prints.
  */
 export type LogForwarder = {
+  error?(failure: Error, original: unknown): void;
   log(level: LogLevel, body: string, attributes: LogAttributes): void;
   metric(name: string, value: number, attributes: LogAttributes): void;
 };
@@ -216,6 +218,19 @@ export function logError(
   ctx?: Record<string, unknown>,
 ) {
   const tag = `[${scope}]`;
-  if (ctx) console.error(tag, err, ctx);
-  else console.error(tag, err);
+  // Send and print the same object so the console bridge sees its owner.
+  // Skip our helper frames when giving a string or database result a stack.
+  let printed = err;
+  if (forwarder?.error) {
+    try {
+      const failure = withKind(err, "log.unclassified_failure", scope);
+      if (failure !== err) Error.captureStackTrace(failure, logError);
+      forwarder.error(failure, err);
+      printed = failure;
+    } catch {
+      // Keep the original log line even if the SDK fails.
+    }
+  }
+  if (ctx) console.error(tag, printed, ctx);
+  else console.error(tag, printed);
 }

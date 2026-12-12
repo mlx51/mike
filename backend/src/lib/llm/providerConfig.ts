@@ -1,6 +1,7 @@
 // Credentials, endpoints and access checks shared by both model layers
 // (providers.ts builds AI SDK adapters from them, pi/models.ts Pi requests).
 // Nothing here may import a model SDK.
+import { validateHeaderValue } from "node:http";
 import { isBlockedDestinationError } from "../blockedDestination";
 import { log, tpl } from "../log";
 import { guardedFetch } from "../mcp/client";
@@ -39,6 +40,20 @@ export function keyNotConfigured(label: string, operatorHint: string): UserFacin
   );
 }
 
+// A pasted line break or a non-byte character makes the SDK's Headers
+// constructor throw before either a completion or a stream can start.
+function headerKey(label: string, key: string): string {
+  try {
+    validateHeaderValue("api-key", key);
+  } catch {
+    // Header errors can include the credential. Never attach the original.
+    throw new ProviderConfigurationError(
+      `The ${label} API key contains invalid characters. Check the key in Settings → API Keys or contact your administrator.`,
+    );
+  }
+  return key;
+}
+
 export function requiredKey(
   label: string,
   environmentVariable: string,
@@ -54,7 +69,7 @@ export function requiredKey(
   if (!key) {
     throw keyNotConfigured(label, `Set ${environmentVariable}.`);
   }
-  return key;
+  return headerKey(label, key);
 }
 
 /**
@@ -90,6 +105,11 @@ export function usableProviderFor(model: string, apiKeys?: UserApiKeys): Provide
   const provider = providerForModel(model);
   if (apiKeys?.disabledProviders?.includes(provider)) {
     throw new ProviderConfigurationError(PROVIDER_TURNED_OFF);
+  }
+  if (apiKeys?.unusableProviders?.includes(provider)) {
+    throw new ProviderConfigurationError(
+      "The saved API key or its settings cannot be used. Re-enter them in Settings → API Keys or contact your administrator.",
+    );
   }
   const accountPrefix = accountModelPrefix(model);
   if (accountPrefix === provider && !isSafeAccountModel(model)) {
@@ -237,7 +257,7 @@ export function routerKey(provider: RouterProvider, apiKeys?: UserApiKeys): stri
   if (!key) {
     throw keyNotConfigured(ROUTER_LABELS[provider], `Set ${ROUTER_KEY_ENV_HINTS[provider]}.`);
   }
-  return key;
+  return headerKey(ROUTER_LABELS[provider], key);
 }
 
 export function unsupportedOpenCodeGoModel(model: string): Error {

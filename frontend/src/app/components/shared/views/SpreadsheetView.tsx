@@ -552,12 +552,15 @@ function SpreadsheetSourceView({
         if (!active || !sheets) return;
         const target = highlightCells?.[0];
 
-        const sheetIndex = target?.sheet
-            ? Math.max(
-                  0,
-                  sheets.findIndex((s) => s.name === target.sheet),
-              )
+        const sheetName = target?.sheet?.toLowerCase();
+        const sheetIndex = sheetName
+            ? sheets.findIndex((s) => s.name?.toLowerCase() === sheetName)
             : 0;
+        if (sheetIndex < 0) {
+            highlightRef.current = null;
+            window.dispatchEvent(new Event("resize"));
+            return;
+        }
 
         const parsed = target?.cell ? parseRange(target.cell) : null;
         const range = parsed

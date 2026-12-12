@@ -15,7 +15,6 @@ import { reportError, setOperation } from "../../lib/observability/sentry";
 import { enqueueDbJob } from "../../lib/dbq/enqueue";
 import { dbJobsEnabled } from "../../lib/dbq/runner";
 import {
-  DbJobDeferredError,
   type Db,
   type DbJob,
   type DbJobHandler,
@@ -33,7 +32,6 @@ import {
     PlaybookRequestError,
     playbookReviewJobKey,
     playbookReviewWork,
-    playbookWorkAttended,
     runPlaybookReview,
 } from "./playbooks.operations";
 import {
@@ -63,8 +61,6 @@ export const PLAYBOOK_IMPORT_JOB = "playbook.import";
  * the model again on the same input costs the user money to fail again.
  */
 const PLAYBOOK_JOB_ATTEMPTS = 3;
-/** How long a re-claimed job waits for a still-heartbeating earlier claim. */
-const DEFER_WHILE_ATTENDED_MS = 60_000;
 
 /** Where an import's file is read from when its job runs. */
 export type PlaybookImportSource =
@@ -89,29 +85,11 @@ async function loadRow(
   return (data as Record<string, unknown> | null) ?? null;
 }
 
-/**
- * Whether this claim should run the work, or leave the row alone.
- *
- * A row that is gone or no longer running is finished: nothing to do. A
- * re-claimed job (attempts > 1) whose row is still being heartbeated is a job
- * the runner took back from a worker that is in fact alive — the db_jobs
- * lease is shorter than a long review — so it defers rather than run the
- * model a second time beside it.
- */
-async function claimRow(
-  db: Db,
-  table: Table,
-  id: string,
-  job: DbJob,
-): Promise<Record<string, unknown> | null> {
+// Postgres has already granted the job lease. Comparing an earlier
+// process's clock with this one could defer a legitimate recovery.
+async function runningRow(db: Db, table: Table, id: string) {
   const row = await loadRow(db, table, id);
-  if (!row || row.status !== "running") return null;
-  if (job.attempts > 1 && playbookWorkAttended(row))
-    throw new DbJobDeferredError(
-      new Date(Date.now() + DEFER_WHILE_ATTENDED_MS).toISOString(),
-      "playbook_work_attended",
-    );
-  return row;
+  return row?.status === "running" ? row : null;
 }
 
 /**
@@ -167,15 +145,16 @@ async function markFailed(
   return ((data as Record<string, unknown>[] | null) ?? [])[0] ?? null;
 }
 
-export async function handlePlaybookReview(db: Db, job: DbJob): Promise<void> {
+export async function handlePlaybookReview(db: Db, job: DbJob, heartbeat?: () => void): Promise<void> {
+  heartbeat?.();
   setOperation("playbooks.review");
   const input = job.payload as unknown as PlaybookReviewInput;
-  const row = await claimRow(db, "playbook_runs", input.runId, job);
+  const row = await runningRow(db, "playbook_runs", input.runId);
   if (!row) return;
   // Re-run from the row: the rules snapshot (content_json), model, mode, and
   // scope were fixed when the review was requested.
   await untilRecorded(db, "playbook_runs", input.runId, () =>
-    runPlaybookReview(db, playbookReviewWork(row, input)),
+    runPlaybookReview(db, playbookReviewWork(row, input), undefined, undefined, !!heartbeat),
   );
 }
 
@@ -245,13 +224,14 @@ async function readImportFile(
   return Buffer.from(bytes);
 }
 
-export async function handlePlaybookImport(db: Db, job: DbJob): Promise<void> {
+export async function handlePlaybookImport(db: Db, job: DbJob, heartbeat?: () => void): Promise<void> {
+  heartbeat?.();
   setOperation("playbooks.import");
   const payload = job.payload as unknown as PlaybookImportJobPayload;
-  const row = await claimRow(db, "playbook_imports", payload.attemptId, job);
+  const row = await runningRow(db, "playbook_imports", payload.attemptId);
   if (row)
     await untilRecorded(db, "playbook_imports", payload.attemptId, () =>
-      compilePlaybookImport(db, payload, () => readImportFile(db, payload)),
+      compilePlaybookImport(db, payload, () => readImportFile(db, payload), {}, !!heartbeat),
     );
   // Reached only once the attempt has an outcome; a retry still needs the file.
   await clearStagedImport(payload);

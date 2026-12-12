@@ -64,6 +64,7 @@ import {
   flushSentry,
   initSentry,
   markStage,
+  markErrorHandled,
   setOperation,
   redactText,
   redactUrl,
@@ -75,6 +76,7 @@ import {
   stampedBuildIdentity,
   type BuildIdentity,
   reportError,
+  reportProcessWarning,
   reportMessage,
   reportsToMikeAsCommunity,
   resetSentryForTests,
@@ -440,6 +442,7 @@ describe("scrubEvent", () => {
     const error = new Error("boom");
     reportError(error); // disabled → still marks the error as reported
     const consoleEvent = {
+      logger: "console",
       exception: {
         values: [{ mechanism: { type: "auto.core.capture_console" } }],
       },
@@ -451,34 +454,36 @@ describe("scrubEvent", () => {
     ).not.toBeNull();
   });
 
-  it("drops the Vercel AI integration's copy of a tool error (MIK-96)", () => {
-    // What captureToolError in @sentry/server-utils files when the ask_inputs
-    // pause ends a tool step: handled:false, so it read as an unhandled
-    // rejection.
-    const pause = Object.assign(new Error("ask_inputs pause"), {
-      name: "AssistantStreamAskInputsPause",
-    });
-    const eventWith = (type: string) =>
-      ({
-        exception: {
-          values: [
-            {
-              type: "AssistantStreamAskInputsPause",
-              mechanism: { type, handled: false },
-            },
-          ],
-        },
-      }) as Parameters<typeof scrubEvent>[0];
+  it("uses the outer capture for linked and aggregate errors", () => {
+    const event = (type: string, handled: boolean) => ({
+      exception: {
+        values: [
+          { mechanism: { type: "chained", handled: true } },
+          { mechanism: { type: "chained", handled: true, is_exception_group: true } },
+          { mechanism: { type, handled } },
+        ],
+      },
+    }) as Parameters<typeof scrubEvent>[0];
+    const inner = new Error("query");
+    const originalException = new Error("tool", { cause: new AggregateError([], "group", { cause: inner }) });
+    const unhandled = () => event("auto.node.onunhandledrejection", false);
+    expect(scrubEvent(unhandled(), { originalException })?.tags?.capture_source).toBe("unhandled");
+    reportError(inner);
+    expect(scrubEvent(unhandled(), { originalException })).toBeNull();
+    expect(scrubEvent(event("auto.ai.vercelai", false), { originalException })).toBeNull();
+    expect(scrubEvent(event("generic", true), { originalException })?.tags?.capture_source).toBe("exception");
+  });
 
-    expect(
-      scrubEvent(eventWith("auto.vercelai.channel"), { originalException: pause }),
-    ).toBeNull();
-    // A genuine unhandled rejection of the same error is still filed.
-    expect(
-      scrubEvent(eventWith("auto.node.onunhandledrejection"), {
-        originalException: pause,
-      }),
-    ).not.toBeNull();
+  it("drops automatic copies of a marked pause, preserving explicit reports and unrelated failures", () => {
+    const pause = new Error("pause");
+    markErrorHandled(pause);
+    const wrapper = new Error("wrapped", { cause: pause });
+    const event = (handled: boolean) => ({
+      exception: { values: [{ mechanism: { type: "generic", handled } }] },
+    }) as Parameters<typeof scrubEvent>[0];
+    expect(scrubEvent(event(false), { originalException: wrapper })).toBeNull();
+    expect(scrubEvent(event(true), { originalException: wrapper })).not.toBeNull();
+    expect(scrubEvent(event(false), { originalException: new Error("pause") })).not.toBeNull();
   });
 
   it("drops the console bridge's copy of a wrapper whose cause chain holds a reported error (MIKE-BACKEND-B)", () => {
@@ -490,6 +495,7 @@ describe("scrubEvent", () => {
     const classified = new Error("key rejected", { cause: providerError });
     const wrapper = new Error("stream failed", { cause: classified });
     const consoleEvent = {
+      logger: "console",
       exception: {
         values: [{ mechanism: { type: "auto.core.capture_console" } }],
       },
@@ -523,6 +529,7 @@ describe("scrubEvent", () => {
       },
     });
     const consoleEvent = {
+      logger: "console",
       exception: {
         values: [{ mechanism: { type: "auto.core.capture_console" } }],
       },
@@ -937,7 +944,21 @@ describe("operation and stage trail", () => {
     expect(sentryMock.addBreadcrumb).not.toHaveBeenCalled();
   });
 
-  it("announces the release at boot and warns when a production build is unversioned", () => {
+  it.each([undefined, "development", "production"] as const)("warns for an unversioned install with NODE_ENV=%s", (mode) => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    initSentry("api", { ...dsnEnv, NODE_ENV: mode } as NodeJS.ProcessEnv, false);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("release mike@0.0.0"));
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("unversioned release"));
+  });
+
+  it("keeps the unversioned warning out of tests even with reporting enabled", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    initSentry("api", dsnEnv);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("announces a stamped release without warning", () => {
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     initSentry("api", {
@@ -948,10 +969,6 @@ describe("operation and stage trail", () => {
     } as NodeJS.ProcessEnv);
     expect(log).toHaveBeenCalledWith(expect.stringContaining("release mike@2.1.0+0123456789ab"));
     expect(warn).not.toHaveBeenCalled();
-    resetSentryForTests();
-    initSentry("api", { ...dsnEnv, SENTRY_DSN: undefined, NODE_ENV: "production" } as NodeJS.ProcessEnv);
-    expect(log).toHaveBeenCalledWith(expect.stringContaining("release mike@0.0.0"));
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining("unversioned release"));
   });
 });
 
@@ -960,13 +977,19 @@ describe("Node process warnings", () => {
     ...quietEnv,
     SENTRY_DSN: "https://key@o1.ingest.sentry.io/1",
   } as NodeJS.ProcessEnv;
-  const warning = Object.assign(new Error("The `punycode` module is deprecated"), {
+  const warning = Object.assign(new Error("Deprecated API"), {
     name: "DeprecationWarning",
-    code: "DEP0040",
+    code: "DEP0005",
   });
-  // What node:internal/process/warning then hands to console.error.
+  // What node:internal/process/warning hands to console.error for punycode.
   const printed =
     "(node:4242) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.\n(Use `node --trace-deprecation ...` to show where the warning was created)";
+
+  it("leaves the known punycode deprecation in the local log", () => {
+    initSentry("job", dsnEnv);
+    reportProcessWarning(Object.assign(new Error(), { name: "DeprecationWarning", code: "DEP0040" }));
+    expect(Sentry.captureException).not.toHaveBeenCalled();
+  });
 
   it("reports the warning object with its name and code at warning level", () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
@@ -981,11 +1004,11 @@ describe("Node process warnings", () => {
     expect(scope.setLevel).toHaveBeenCalledWith("warning");
     expect(scope.setTag).toHaveBeenCalledWith("component", "runtime-warning");
     expect(scope.setTag).toHaveBeenCalledWith("warning_name", "DeprecationWarning");
-    expect(scope.setTag).toHaveBeenCalledWith("warning_code", "DEP0040");
+    expect(scope.setTag).toHaveBeenCalledWith("warning_code", "DEP0005");
     expect(scope.setFingerprint).toHaveBeenCalledWith([
       "runtime-warning",
       "DeprecationWarning",
-      "DEP0040",
+      "DEP0005",
     ]);
   });
 

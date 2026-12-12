@@ -504,3 +504,8 @@ describe("personal activity workspaces", () => {
         ]);
     });
 });
+
+it("keeps New York's local day boundaries even on a 23-hour day", () => {
+    const bounds = { from: "2026-03-08T05:00:00.000Z", to: "2026-03-09T03:59:59.999999Z" };
+    expect(parseQuery(bounds, 50)).toMatchObject({ ok: true, query: bounds });
+});

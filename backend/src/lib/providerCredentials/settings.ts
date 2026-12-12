@@ -18,7 +18,7 @@ import {
     updateApiKeySettings,
 } from "./store";
 import type { Db } from "../supabase";
-import { AppError } from "../appError";
+import { withKind } from "../appError";
 export type SaveApiKeyResult =
     | { ok: true; status: ApiKeyStatus }
     | { ok: false; kind: "invalid_settings"; detail: string }
@@ -143,9 +143,7 @@ export async function saveApiKeyForOwner(
         return {
             ok: false,
             kind: "save_failed",
-            error: new AppError("user.api_key_failed", "API key save failed", {
-                cause: err,
-            }),
+            error: withKind(err, "user.api_key_failed", "API key save failed"),
         };
     }
 }

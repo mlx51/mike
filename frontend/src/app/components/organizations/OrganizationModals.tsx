@@ -22,7 +22,7 @@ import {
   canManageOrgRole,
   type InvitableOrgRole,
 } from "@/app/lib/permissions";
-import { userFacingApiError } from "@/app/lib/userFacingError";
+import { reportFault, userFacingApiError } from "@/app/lib/userFacingError";
 import { settleBulkRequests } from "@/app/lib/bulkRequests";
 
 function friendlyError(error: unknown, fallback: string) {
@@ -49,7 +49,7 @@ async function refreshQuietly(
     await onChanged();
     return true;
   } catch (error) {
-    console.error("Failed to refresh organization data", error);
+    reportFault(error, { operation: "organizations.refresh" });
     return false;
   }
 }

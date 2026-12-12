@@ -32,7 +32,6 @@ vi.mock("../../../lib/observability/sentry", async (importOriginal) => ({
     reportError,
 }));
 
-import { AppError } from "../../../lib/appError";
 import { draftColumnPrompt } from "../tabular.prompt";
 
 // The service takes the request's Supabase client; these tests stub
@@ -145,52 +144,34 @@ describe("draftColumnPrompt", () => {
         expect(sent).toContain("Document type/name: NDA");
     });
 
-    it("502s an empty prompt in an otherwise valid reply", async () => {
-        completeText.mockResolvedValue('{"prompt":"   "}');
+    it.each([
+        ['{"prompt":"   "}', Error],
+        ["not json at all", SyntaxError],
+    ] as const)("keeps the cause of an unusable response for the route (%s)", async (raw, cause) => {
+        completeText.mockResolvedValue(raw);
         const result = await draftColumnPrompt(DB, ARGS);
         expect(result).toMatchObject({
-            ok: false,
-            kind: "status",
-            status: 502,
-            body: { detail: "LLM returned an empty prompt" },
+            ok: false, kind: "error",
+            error: { kind: "tabular.prompt_failed", cause: expect.any(cause) },
         });
+        expect(reportError).not.toHaveBeenCalled();
     });
 
-    it("502s an unparseable reply, reporting the parse failure as a warning", async () => {
-        completeText.mockResolvedValue("not json at all");
-        const result = await draftColumnPrompt(DB, ARGS);
-        expect(result).toMatchObject({
-            ok: false,
-            kind: "status",
-            status: 502,
-            body: { detail: "Failed to generate prompt from LLM" },
-        });
-        const [reported, context] = reportError.mock.calls[0];
-        expect(reported).toBeInstanceOf(AppError);
-        expect(reported.kind).toBe("tabular.prompt_failed");
-        expect(reported.cause).toBeInstanceOf(SyntaxError);
-        expect(context).toEqual({ level: "warning" });
-    });
-
-    it("502s a provider failure without leaking its message, reporting it with the cause", async () => {
-        const cause = new Error("upstream 401 sk-abc");
+    it("hands the provider failure to the route for a single report", async () => {
+        const cause = new Error("private provider error");
         completeText.mockRejectedValue(cause);
         const result = await draftColumnPrompt(DB, ARGS);
         expect(result).toMatchObject({
-            ok: false,
-            kind: "status",
-            status: 502,
-            body: { detail: "Failed to generate prompt from LLM" },
+            ok: false, kind: "error",
+            error: { kind: "tabular.prompt_failed", cause },
         });
-        // The provider's error is the cause (its class and status become
-        // tags); the fixed message is the only text of ours on the event.
-        expect(reportError).toHaveBeenCalledTimes(1);
-        const [reported, context] = reportError.mock.calls[0];
-        expect(reported).toBeInstanceOf(AppError);
-        expect(reported.kind).toBe("tabular.prompt_failed");
-        expect(reported.message).toBe("Column prompt could not be generated");
-        expect(reported.cause).toBe(cause);
-        expect(context).toEqual({ level: "warning" });
+        expect(reportError).not.toHaveBeenCalled();
+    });
+
+    it("does not classify a settings failure as a provider outage", async () => {
+        const cause = new Error("settings unavailable");
+        getUserModelSettings.mockRejectedValueOnce(cause);
+        await expect(draftColumnPrompt(DB, ARGS)).rejects.toBe(cause);
     });
 
     it("reports nothing for a usable reply or a missing model", async () => {

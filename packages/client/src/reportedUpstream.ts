@@ -31,7 +31,17 @@ export const GATEWAY_MISCONFIGURED_CODE = "gateway_misconfigured";
 export const GATEWAY_MISCONFIGURED_MESSAGE =
     "This server isn't set up to reach the Mike API yet. Please contact your administrator.";
 
+export const API_KEYS_UNAVAILABLE_CODE = "api_keys_unavailable";
+export const API_KEYS_UNAVAILABLE_MESSAGE =
+    "This server cannot save API keys yet. Ask your administrator to configure key encryption.";
+
+export const PROVIDER_CATALOG_UNAVAILABLE_CODE = "provider_catalog_unavailable";
+export const PROVIDER_CATALOG_UNAVAILABLE_MESSAGE =
+    "Could not load models from your provider. Check your connection and API key, then try again.";
+
 const REPORTED_UPSTREAM_MESSAGES: Readonly<Record<string, string>> = {
+    [API_KEYS_UNAVAILABLE_CODE]: API_KEYS_UNAVAILABLE_MESSAGE,
+    [PROVIDER_CATALOG_UNAVAILABLE_CODE]: PROVIDER_CATALOG_UNAVAILABLE_MESSAGE,
     [SCHEMA_OUT_OF_DATE_CODE]: SCHEMA_OUT_OF_DATE_MESSAGE,
     [UPSTREAM_UNAVAILABLE_CODE]: UPSTREAM_UNAVAILABLE_MESSAGE,
     [GATEWAY_MISCONFIGURED_CODE]: GATEWAY_MISCONFIGURED_MESSAGE,

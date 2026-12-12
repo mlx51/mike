@@ -6,6 +6,7 @@ import {
     MAX_SEARCH_RESULTS,
     WebPageUnreadableError,
     WebSearchUnavailableError,
+    WebSearchQueryError,
     readWebPage,
     searchWeb,
     type WebPage,
@@ -24,7 +25,7 @@ const ALL_SUBAGENTS_WEB_LIMITS: WebLimits = { searches: 150, reads: 250 };
 const READ_CHUNK_CHARS = 20_000;
 const MAX_URL_LENGTH = 2_000;
 const URL_PATTERN = new RegExp(
-    String.raw`https?://[^\s<>"'\`)\]]{1,${MAX_URL_LENGTH}}`,
+    String.raw`https?://[^\s<>"'\`\]]{1,${MAX_URL_LENGTH}}`,
     "g",
 );
 
@@ -189,6 +190,17 @@ export function allowWebPage(state: WebTurnState, url: string) {
     if (key) state.readable.add(key);
 }
 
+// A closing Markdown delimiter may be followed immediately by another link.
+// Keep parentheses inside the path until the first unmatched closer.
+function linkTarget(match: string): string {
+    let depth = 0;
+    for (let i = 0; i < match.length; i++) {
+        if (match[i] === "(") depth++;
+        if (match[i] === ")" && --depth < 0) return match.slice(0, i);
+    }
+    return match;
+}
+
 function withoutTrailingPunctuation(url: string): string {
     let end = url.length;
     while (end > 0 && ".,;:!?".includes(url[end - 1])) end -= 1;
@@ -198,8 +210,9 @@ function withoutTrailingPunctuation(url: string): string {
 function allowLinksIn(state: WebTurnState, text: string, sameHostAs?: string) {
     const host = sameHostAs ? hostOf(sameHostAs) : null;
     for (const match of text.match(URL_PATTERN) ?? []) {
+        const url = linkTarget(match);
         // A link at the end of a sentence carries its full stop.
-        for (const candidate of [match, withoutTrailingPunctuation(match)]) {
+        for (const candidate of [url, withoutTrailingPunctuation(url)]) {
             if (host && hostOf(candidate) !== host) continue;
             allowWebPage(state, candidate);
         }
@@ -281,6 +294,9 @@ async function runSearch(
         });
     } catch (error) {
         if (ctx.signal?.aborted) throw error;
+        if (error instanceof WebSearchQueryError) {
+            return failure(search, "failed", { error: error.message, retryable: true });
+        }
         // The model is told to stop or retry; the failure itself is reported
         // under its kind (not configured, rejected key, API status as
         // dependency_status, or a plain failure) so a dead search provider

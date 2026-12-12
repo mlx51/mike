@@ -7,6 +7,7 @@
 import { Router } from "express";
 import type { ParamsFlatDictionary } from "express-serve-static-core";
 import type { Readable } from "node:stream";
+import { isUuid } from "../../lib/uuid";
 import { requireAuth } from "../../middleware/auth";
 import { asyncRoute, routerErrorHandler } from "../../middleware/asyncRoute";
 import { createServerSupabase } from "../../lib/supabase";
@@ -34,9 +35,21 @@ import {
 } from "./documents.service";
 
 export const documentsRouter = Router();
+documentsRouter.use(requireAuth);
+
+// Reject impossible row ids before Postgres tries to parse them as UUIDs.
+for (const [param, detail] of [
+    ["documentId", "Document not found"],
+    ["versionId", "Version not found"],
+] as const) {
+    documentsRouter.param(param, (_req, res, next, value: string) => {
+        if (!isUuid(value)) return void res.status(404).json({ detail });
+        next();
+    });
+}
 
 // One bounded poll replaces a request per converting document.
-documentsRouter.post("/status", requireAuth, asyncRoute(async (req, res) => {
+documentsRouter.post("/status", asyncRoute(async (req, res) => {
     const result = await getDocumentStatuses(createServerSupabase(), {
         documentIds: req.body?.document_ids,
         userId: res.locals.userId as string,
@@ -49,7 +62,7 @@ documentsRouter.post("/status", requireAuth, asyncRoute(async (req, res) => {
 // GET /single-documents/:documentId
 // One document, same shape as a list entry — the client polls this while a
 // deferred conversion runs instead of refetching the whole collection.
-documentsRouter.get("/:documentId", requireAuth, asyncRoute(async (req, res) => {
+documentsRouter.get("/:documentId", asyncRoute(async (req, res) => {
     const userId = res.locals.userId as string;
     const userEmail = res.locals.userEmail as string | undefined;
     const { documentId } = req.params;
@@ -70,7 +83,7 @@ documentsRouter.get("/:documentId", requireAuth, asyncRoute(async (req, res) => 
 // answers 410 on the former path before any body parser reads file bytes.
 
 // DELETE /single-documents/:documentId
-documentsRouter.delete("/:documentId", requireAuth, asyncRoute(async (req, res) => {
+documentsRouter.delete("/:documentId", asyncRoute(async (req, res) => {
     const userId = res.locals.userId as string;
     const userEmail = res.locals.userEmail as string | undefined;
     const { documentId } = req.params;
@@ -89,7 +102,7 @@ documentsRouter.delete("/:documentId", requireAuth, asyncRoute(async (req, res) 
 // GET /single-documents/:documentId/display
 // Optional ?version_id= renders a historical version. Defaults to the
 // document's current_version_id.
-documentsRouter.get("/:documentId/display", requireAuth, asyncRoute(async (req, res) => {
+documentsRouter.get("/:documentId/display", asyncRoute(async (req, res) => {
     const userId = res.locals.userId as string;
     const userEmail = res.locals.userEmail as string;
     const { documentId } = req.params;
@@ -119,7 +132,7 @@ documentsRouter.get("/:documentId/display", requireAuth, asyncRoute(async (req, 
 // fetch the file without depending on cross-origin access to signed R2 URLs.
 // The service locates and sizes the object; the stream is opened here so
 // `res` is what applies backpressure to the object-storage read.
-documentsRouter.get("/:documentId/file", requireAuth, asyncRoute(async (req, res) => {
+documentsRouter.get("/:documentId/file", asyncRoute(async (req, res) => {
     const userId = res.locals.userId as string;
     const userEmail = res.locals.userEmail as string | undefined;
     const { documentId } = req.params;
@@ -159,7 +172,7 @@ documentsRouter.get("/:documentId/file", requireAuth, asyncRoute(async (req, res
 // document beneath them. Synchronous zip, kept for small selections (instant
 // download, no polling). Large selections go through the durable
 // "documents-zip" export job instead.
-documentsRouter.post("/download-zip", requireAuth, asyncRoute(async (req, res) => {
+documentsRouter.post("/download-zip", asyncRoute(async (req, res) => {
     const userId = res.locals.userId as string;
     const userEmail = res.locals.userEmail as string | undefined;
     const { document_ids, folder_ids } = req.body as {
@@ -229,7 +242,7 @@ documentsRouter.post("/download-zip", requireAuth, asyncRoute(async (req, res) =
 // GET /single-documents/:documentId/url
 // Optional ?version_id= selects a specific tracked-changes version.
 // Otherwise falls back to documents.current_version_id, else the original upload.
-documentsRouter.get("/:documentId/url", requireAuth, asyncRoute(async (req, res) => {
+documentsRouter.get("/:documentId/url", asyncRoute(async (req, res) => {
     const userId = res.locals.userId as string;
     const userEmail = res.locals.userEmail as string | undefined;
     const { documentId } = req.params;
@@ -254,7 +267,7 @@ documentsRouter.get("/:documentId/url", requireAuth, asyncRoute(async (req, res)
 // GET /single-documents/:documentId/versions
 // Returns every version row for the document in document order, with
 // the human-friendly version number when present.
-documentsRouter.get("/:documentId/versions", requireAuth, asyncRoute(async (req, res) => {
+documentsRouter.get("/:documentId/versions", asyncRoute(async (req, res) => {
     setOperation("documents.version");
     const userId = res.locals.userId as string;
     const userEmail = res.locals.userEmail as string | undefined;
@@ -276,7 +289,6 @@ documentsRouter.get("/:documentId/versions", requireAuth, asyncRoute(async (req,
 // bytes. This keeps signed storage URLs out of the browser fetch path.
 documentsRouter.post(
     "/:documentId/versions/from-document",
-    requireAuth,
     asyncRoute(async (req, res) => {
         setOperation("documents.version");
         const userId = res.locals.userId as string;
@@ -317,8 +329,10 @@ documentsRouter.post(
             // failing dependency's code, instead of a bare detail string.
             if ("error" in result)
                 return void sendInternalError(res, result.error);
+            if (result.kind === "source_changed")
+                return void res.status(409).json({ detail: result.detail });
             const status =
-                result.kind === "source_not_owner" ||
+                result.kind === "source_forbidden" ||
                 result.kind === "target_forbidden"
                     ? 403
                     : 404;
@@ -338,7 +352,6 @@ documentsRouter.post(
 // Rename a version's filename. Pass `{ "filename": "…" }`.
 documentsRouter.patch(
     "/:documentId/versions/:versionId",
-    requireAuth,
     asyncRoute(async (req, res) => {
         setOperation("documents.version");
         const userId = res.locals.userId as string;
@@ -369,7 +382,6 @@ documentsRouter.patch(
 // deleted version is current, the newest remaining version becomes current.
 documentsRouter.delete(
     "/:documentId/versions/:versionId",
-    requireAuth,
     asyncRoute(async (req, res) => {
         setOperation("documents.version");
         const userId = res.locals.userId as string;
@@ -431,13 +443,11 @@ async function handleEditResolution(
 
 documentsRouter.post(
     "/:documentId/edits/:editId/accept",
-    requireAuth,
     asyncRoute(async (req, res) => handleEditResolution(req, res, "accept")),
 );
 
 documentsRouter.post(
     "/:documentId/edits/:editId/reject",
-    requireAuth,
     asyncRoute(async (req, res) => handleEditResolution(req, res, "reject")),
 );
 

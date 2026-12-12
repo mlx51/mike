@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { tableDb } from "../../../__tests__/helpers/tableDb";
+import { tableDb as makeDb } from "../../../__tests__/helpers/tableDb";
 
 vi.mock("../../../lib/access", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../../lib/access")>()),
@@ -16,6 +16,31 @@ vi.mock("../../../lib/personalOrgs", async (importOriginal) => ({
 }));
 vi.mock("../../../lib/audit", () => ({ recordAudit: vi.fn() }));
 import { updateTabularReview } from "../tabular.reviews";
+
+// This suite exercises row retention. Grid contents and concurrent claims
+// are tested against PostgreSQL in tabularCells.postgres.test.ts.
+function tableDb(...args: Parameters<typeof makeDb>) {
+  const fake = makeDb(...args);
+  const sync = vi.fn(async (_fn: string, args: { p_rows: { keep?: string; position: number; sources?: string[] }[] }) => {
+    const rows = fake.tables.tabular_review_rows;
+    const kept = new Set(args.p_rows.map(row => row.keep));
+    for (const row of [...rows]) {
+      if (!kept.has(String(row.id))) await fake.db.from("tabular_review_rows").delete().eq("id", row.id);
+    }
+    for (const { keep, position, sources, ...row } of args.p_rows) {
+      if (keep) {
+        rows.find(item => item.id === keep)!.sort_index = position;
+      } else {
+        const id = "added-" + position;
+        fake.tables.tabular_review_rows.push({ ...row, id, sort_index: position });
+        for (const document_id of sources ?? []) fake.tables.tabular_review_row_sources.push({ row_id: id, document_id });
+      }
+    }
+    return { data: fake.tables.tabular_reviews[0], error: null };
+  });
+  Object.assign(fake.db, { rpc: sync });
+  return { ...fake, sync };
+}
 
 const ids = (n: number) => Array.from({ length: n }, (_, i) => `d${String(i).padStart(2, "0")}`);
 
@@ -45,7 +70,7 @@ describe("changing a review's document set", () => {
     expect(existing.filter((id) => !rows.some((row) => row.id === `row-${id}`))).toEqual([]);
     expect(rows.map((row) => [row.label, row.sort_index]).sort((a, b) => Number(a[1]) - Number(b[1])))
       .toEqual(ids(11).map((id, i) => [`${id}.pdf`, i]));
-    expect(fake.tables.tabular_cells.filter((cell) => cell.status === "pending")).toHaveLength(1);
+    expect(fake.sync).toHaveBeenCalledWith("save_tabular_selection", expect.objectContaining({ p_review_id: "rev" }));
   });
 
   it("rebuilds only the folder rows whose membership changed", async () => {
@@ -101,7 +126,7 @@ describe("changing a review's document set", () => {
       },
     });
     expect(result.ok).toBe(true);
-    expect(fake.tables.tabular_cells.filter((cell) => cell.column_index === 1)).toHaveLength(4);
+    expect(fake.sync).toHaveBeenCalledExactlyOnceWith("save_tabular_selection", expect.objectContaining({ p_review_id: "rev" }));
     expect(fake.tables.tabular_cells.filter((cell) => cell.status === "done")).toHaveLength(3);
   });
 
@@ -174,7 +199,7 @@ describe("changing a review's document set", () => {
     expect(byLabel.F.id).not.toBe("row-F");
     expect(byLabel.G.id).not.toBe("row-G");
     expect(fake.tables.tabular_cells.filter((cell) => cell.status === "done")).toHaveLength(1);
-    expect(fake.tables.tabular_cells.filter((cell) => cell.status === "pending")).toHaveLength(3);
+    expect(fake.sync).toHaveBeenCalledWith("save_tabular_selection", expect.objectContaining({ p_review_id: "rev" }));
     expect(rows.map((row) => [row.label, row.sort_index]).sort()).toEqual([["F", 0], ["G", 1], ["H", 2], ["K", 3]]);
   });
 

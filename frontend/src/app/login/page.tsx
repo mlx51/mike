@@ -1,5 +1,6 @@
 "use client";
 
+import { loginNext } from "@/app/lib/authRedirects";
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AuthApiError, login, signup } from "@/app/lib/authApi";
@@ -114,7 +115,7 @@ export default function LoginPage() {
 
     useEffect(() => {
         if (!authLoading && isAuthenticated) {
-            router.replace("/onboarding/profile");
+            router.replace(loginNext());
         }
     }, [authLoading, isAuthenticated, router]);
 
@@ -156,9 +157,10 @@ export default function LoginPage() {
         setLoading(true);
         setError(null);
         try {
+            const next = loginNext();
             await login(email, password);
             await refreshSession();
-            router.push("/onboarding/profile");
+            router.push(next);
         } catch (caught: unknown) {
             setError(describeLoginError(caught));
         } finally {

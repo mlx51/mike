@@ -30,6 +30,7 @@ vi.mock("../../../lib/observability/sentry", async (importOriginal) => ({
 import { AppError } from "../../../lib/appError";
 import { diagnosticErrorTags } from "../../../lib/observability/sentryPrivacy";
 import { sweepStaleGeneratingCells } from "../tabular.maintenance";
+import { tableDb } from "../../../__tests__/helpers/tableDb";
 import { makeFakeDb } from "./fakeDb";
 
 let consoleError: ReturnType<typeof vi.spyOn>;
@@ -75,4 +76,20 @@ describe("sweepStaleGeneratingCells", () => {
         await expect(sweepStaleGeneratingCells(fake.db)).resolves.toBe(0);
         expect(reportError).not.toHaveBeenCalled();
     });
+});
+
+it.each([1000, 250])("walks past 500 leased cells with a gateway cap of %i rows", async (maxRows) => {
+    const tabular_cells = Array.from({ length: 501 }, (_, i) => ({
+        id: String(i).padStart(3, "0"), status: "generating", row_id: String(i),
+        review_id: i === 500 ? "orphan" : "live", column_index: 0,
+    }));
+    const fake = tableDb({
+        tabular_cells,
+        tabular_reviews: [{
+            id: "live", active_generation_id: "g", generation_lease_expires_at: "2099-01-01",
+        }],
+    }, { maxRows });
+    expect(await sweepStaleGeneratingCells(fake.db)).toBe(1);
+    expect(tabular_cells[500].status).toBe("error");
+    expect(tabular_cells[0].status).toBe("generating");
 });

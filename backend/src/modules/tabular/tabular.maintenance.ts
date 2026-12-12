@@ -59,9 +59,8 @@ function reportSweepQueryFailure(message: string, cause: unknown): AppError {
     return failure;
 }
 
-// Cap one sweep's working set: the query is unbounded otherwise, and each cell
-// costs a Redis lookup. Anything left over is picked up by the next sweep.
-const MAX_GENERATING_CELLS_PER_SWEEP = 500;
+// Bound the lease and queue lookups for each page.
+const GENERATING_PAGE_SIZE = 500;
 
 /**
  * Which of these reviews still have a live holder for their generation?
@@ -144,28 +143,43 @@ export async function sweepStaleGeneratingCells(
 ): Promise<number> {
     if (process.env.ASYNC_TABULAR_EXTRACTION !== "true") return 0;
 
-    const { data: cells, error } = await db
-        .from("tabular_cells")
-        .select("id, review_id, row_id, column_index, generation_id")
-        .eq("status", "generating")
-        .limit(MAX_GENERATING_CELLS_PER_SWEEP);
-    if (error) {
-        console.error(
-            "[stale-sweep] cells query failed",
-            reportSweepQueryFailure("Stale-sweep cells query failed", error),
-        );
-        return 0;
+    // A live review can hold a full page for many sweeps. Walk past it
+    // by id even when none of that page's cells could be reclaimed.
+    let after: string | undefined;
+    let flipped = 0;
+    for (;;) {
+        const query = db.from("tabular_cells")
+            .select("id, review_id, row_id, column_index, generation_id")
+            .eq("status", "generating")
+            .order("id", { ascending: true })
+            .limit(GENERATING_PAGE_SIZE);
+        const { data, error } = await (after ? query.gt("id", after) : query);
+        if (error) {
+            console.error(
+                "[stale-sweep] cells query failed",
+                reportSweepQueryFailure("Stale-sweep cells query failed", error),
+            );
+            return flipped;
+        }
+        const rows = (data ?? []) as GeneratingCell[];
+        // PostgREST can cap a page below our limit. Stop only on an empty
+        // page or a repeated cursor, as in selectAllByKey.
+        const next = rows.at(-1)?.id;
+        if (!next || next === after) return flipped;
+        flipped += await sweepGeneratingPage(db, rows);
+        after = next;
     }
+}
 
-    type GeneratingCell = {
-        id: string;
-        review_id: string;
-        row_id: string;
-        column_index: number;
-        generation_id?: string | null;
-    };
-    const rows = (cells ?? []) as GeneratingCell[];
+type GeneratingCell = {
+    id: string;
+    review_id: string;
+    row_id: string;
+    column_index: number;
+    generation_id?: string | null;
+};
 
+async function sweepGeneratingPage(db: Db, rows: GeneratingCell[]): Promise<number> {
     // Every question is asked for the whole page at once: the leases of the
     // page's reviews, then the liveness of every candidate job (each row's
     // full-row job and each cell's single-cell job), then one guarded write

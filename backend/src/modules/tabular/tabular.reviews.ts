@@ -4,10 +4,11 @@
 // per document or per folder), rebuilding them when the selection changes, and
 // reconciling the cell grid to the active column set.
 
+import { isDeepStrictEqual } from "node:util";
 import { reviewCellSnapshot } from "./tabular.cellSnapshots";
 import { recordAudit } from "../../lib/audit";
 import { chunkArray } from "../../lib/arrays";
-import { mutateInBatches, selectAllByKey, selectInBatches } from "../../lib/batchedQuery";
+import { queryFailureCause, selectAllByKey, selectInBatches } from "../../lib/batchedQuery";
 import { walkFolderGraph } from "../../lib/folderTree";
 import type { TabularReviewHistoryStatus } from "@mike/contracts";
 import {
@@ -49,7 +50,6 @@ import {
 import {
     fetchSourceDocuments,
     filterReadableReviewRows,
-    loadReviewCells,
     loadReviewRows,
     type ReviewRow,
     type SourceDocument,
@@ -60,7 +60,6 @@ import {
     parseCellContent,
     statusFailure,
     validateSelectedModel,
-    type Column,
     type Db,
     type TabularFailure,
     type TabularResult,
@@ -226,267 +225,39 @@ async function buildRowInputs(
     return inputs;
 }
 
-/** Insert rows (at the given sort positions), their sources and pending cells. */
-async function insertRows(
+/** Prepare a complete plan before entering the write transaction. Keep identity
+ * only when both the grouping key and the exact set of sources still match.
+ * Deleting a row also deletes every paid-for cell attached to it. */
+async function planReviewRows(
     db: Db,
-    reviewId: string,
-    inputs: { input: RowInput; sort_index: number }[],
-    columns: Column[],
-): Promise<void> {
-    if (inputs.length === 0) return;
-    const { data, error } = await db
-        .from("tabular_review_rows")
-        .insert(
-            inputs.map(({ input, sort_index }) => ({
-                review_id: reviewId,
-                label: input.label,
-                row_type: input.row_type,
-                folder_id: input.folder_id,
-                library_folder_id: input.library_folder_id,
-                document_id: input.document_id,
-                sort_index,
-            })),
-        )
-        .select("*");
-    if (error) throw new Error(error.message);
-    const inputBySortIndex = new Map(inputs.map((entry) => [entry.sort_index, entry.input]));
-    const rows = (data ?? []) as ReviewRow[];
-    const sources = rows.flatMap((row) =>
-        (inputBySortIndex.get(row.sort_index)?.sourceIds ?? []).map(
-            (document_id, sort_index) => ({
-                row_id: row.id,
-                document_id,
-                sort_index,
-            }),
-        ),
-    );
-    if (sources.length) {
-        const { error: sourceError } = await db
-            .from("tabular_review_row_sources")
-            .insert(sources);
-        if (sourceError) throw new Error(sourceError.message);
-    }
-    const cells = rows.flatMap((row) =>
-        columns.map((column) => ({
-            review_id: reviewId,
-            row_id: row.id,
-            document_id: row.document_id,
-            column_index: column.index,
-            status: "pending",
-        })),
-    );
-    if (cells.length) {
-        const { error: cellError } = await db
-            .from("tabular_cells")
-            .insert(cells);
-        if (cellError) throw new Error(cellError.message);
-    }
-}
-
-export async function createRowsForReview(
-    db: Db,
-    reviewId: string,
     userId: string,
-    documentIds: string[],
-    columns: Column[],
+    selected: string[],
     grouping: DocumentGrouping,
-): Promise<void> {
-    const docs = await fetchSourceDocuments(db, documentIds);
-    const inputs = await buildRowInputs(db, userId, docs, grouping);
-    inputs.sort((a, b) => a.label.localeCompare(b.label));
-    await insertRows(
-        db,
-        reviewId,
-        inputs.map((input, sort_index) => ({ input, sort_index })),
-        columns,
-    );
-}
-
-/** Delete every row and build them again: only for a grouping change. */
-export async function rebuildRowsForReview(
-    db: Db,
-    reviewId: string,
-    userId: string,
-    documentIds: string[],
-    columns: Column[],
-    grouping: DocumentGrouping,
-): Promise<void> {
-    const { error } = await db
-        .from("tabular_review_rows")
-        .delete()
-        .eq("review_id", reviewId);
-    if (error) throw new Error(error.message);
-    await createRowsForReview(
-        db,
-        reviewId,
-        userId,
-        documentIds,
-        columns,
-        grouping,
-    );
-}
-
-/**
- * Apply a change to a review's document set without touching unaffected
- * rows. Deleting a row cascades to its cells (tabular_cells.row_id is ON
- * DELETE CASCADE), so the old delete-everything rebuild threw away every
- * finished — paid-for — answer whenever one document was added or removed.
- * Here a row is kept only when its group is unchanged: the same documents
- * would form it today. Under document grouping that is "its document is
- * still selected". Under folder grouping it is compared against the
- * documents' CURRENT folders, not just the selection: a document that moved
- * folders since the row was built changes both its old and its new group,
- * whether or not the selection change touched them. Every other row is
- * rebuilt (its cells start over), and rows are renumbered by label exactly
- * as a rebuild would order them.
- */
-export async function syncRowsForDocumentChange(
-    db: Db,
-    reviewId: string,
-    userId: string,
-    documentIds: string[],
-    columns: Column[],
-    grouping: DocumentGrouping,
-): Promise<void> {
-    const next = new Set(documentIds);
-    const rows = await loadReviewRows(db, reviewId);
-    const rowKey = (row: ReviewRow) => {
-        if (row.row_type !== "folder")
-            return `document:${row.source_document_ids?.[0] ?? row.document_id}`;
-        // A folder row whose folder was deleted (folder_id set null) matches
-        // no current group, so it is rebuilt from its documents.
-        const key = rowKeyOf("folder", row, null);
-        return key === "document:null" ? `row:${row.id}` : key;
-    };
-    const kept = new Map<string, ReviewRow>();
-    const dropped: ReviewRow[] = [];
-    let docs: SourceDocument[];
-    if (grouping === "folder") {
-        // One batched read of every selected document's current folder; the
-        // groups are derived once and each row is compared with its group.
-        docs = await fetchSourceDocuments(db, [...next]);
-        const members = new Map<string, Set<string>>();
-        for (const doc of docs) {
-            const key = rowKeyOf(grouping, doc, doc.id);
-            const group = members.get(key);
-            if (group) group.add(doc.id);
-            else members.set(key, new Set([doc.id]));
-        }
-        for (const row of rows) {
-            const key = rowKey(row);
-            const sources = new Set(row.source_document_ids ?? []);
-            const group = members.get(key);
-            const unchanged =
-                !!group &&
-                !kept.has(key) &&
-                group.size === sources.size &&
-                [...group].every((id) => sources.has(id));
-            if (unchanged) kept.set(key, row);
-            else dropped.push(row);
-        }
-        docs = docs.filter((doc) => !kept.has(rowKeyOf(grouping, doc, doc.id)));
-    } else {
-        for (const row of rows) {
-            const sources = row.source_document_ids ?? [];
-            const intact = sources.length > 0 && sources.every((id) => next.has(id));
-            if (intact && !kept.has(rowKey(row))) kept.set(rowKey(row), row);
-            else dropped.push(row);
-        }
-        const covered = new Set([...kept.values()].flatMap((row) => row.source_document_ids ?? []));
-        docs = await fetchSourceDocuments(
-            db,
-            [...next].filter((id) => !covered.has(id)),
-        );
-    }
-
-    // Every read (folder labels included) happens before the first write: a
-    // failure here must leave the grid as it was, not with rows deleted
-    // (their finished cells cascading away) and nothing inserted.
-    const inputs = await buildRowInputs(db, userId, docs, grouping);
-
-    await mutateInBatches(
-        "review row delete",
-        dropped.map((row) => row.id),
-        (batch) =>
-            db
-                .from("tabular_review_rows")
-                .delete()
-                .eq("review_id", reviewId)
-                .in("id", batch),
-    );
-    const order = [
-        ...[...kept.values()].map((row) => ({ label: row.label, row, input: null as RowInput | null })),
-        ...inputs.map((input) => ({ label: input.label, row: null as ReviewRow | null, input })),
-    ].sort((a, b) => a.label.localeCompare(b.label));
-    await insertRows(
-        db,
-        reviewId,
-        order.flatMap((entry, sort_index) =>
-            entry.input ? [{ input: entry.input, sort_index }] : [],
-        ),
-        columns,
-    );
-    // Renumber only kept rows whose position moved; one upsert per page.
-    const moved = order.flatMap((entry, sort_index) => {
-        if (!entry.row || entry.row.sort_index === sort_index) return [];
-        const { source_document_ids: _sources, ...row } = entry.row;
-        return [{ ...row, sort_index }];
+    previous: ReviewRow[],
+) {
+    const documents = await fetchSourceDocuments(db, selected);
+    const inputs = await buildRowInputs(db, userId, documents, grouping);
+    const candidates = new Map(previous.map((row) => [
+        rowKeyOf(grouping, row, row.document_id), row,
+    ]));
+    return inputs.sort((a, b) => a.label.localeCompare(b.label)).map(({ sourceIds, ...row }, position) => {
+        const existing = candidates.get(rowKeyOf(grouping, row, row.document_id));
+        const sources = new Set(existing?.source_document_ids);
+        const retain = existing && existing.row_type === row.row_type &&
+            sources.size === sourceIds.length && sourceIds.every(id => sources.has(id));
+        return retain ? { keep: existing.id, position } : { ...row, sources: sourceIds, position };
     });
-    for (const batch of chunkArray(moved, 500)) {
-        const { error } = await db
-            .from("tabular_review_rows")
-            .upsert(batch, { onConflict: "id" });
-        if (error) throw new Error(error.message);
-    }
 }
 
-export async function syncCellsForReviewRows(
-    db: Db,
-    reviewId: string,
-    columns: Column[],
-): Promise<void> {
-    // Both reads are paged: a truncated cell read made every cell past the
-    // first max_rows look missing, and the insert below then duplicated it.
-    const rows = await selectAllByKey<{ id: string; document_id: string | null }>("review rows", () =>
-              db
-                .from("tabular_review_rows")
-                .select("id,document_id")
-                .eq("review_id", reviewId));
-    const cells = await loadReviewCells<{ id: string; row_id: string; column_index: number }>(
-        db,
-        reviewId,
-        "id,row_id,column_index",
-    );
+function selectedDocuments(rows: ReviewRow[]) {
+    return [...new Set(rows.flatMap(row => row.source_document_ids ?? []))];
+}
 
-    const activeColumnIndexes = new Set(columns.map((column) => column.index));
-    await mutateInBatches(
-        "stale review cell delete",
-        cells
-            .filter((cell) => !activeColumnIndexes.has(cell.column_index))
-            .map((cell) => cell.id),
-        (batch) => db.from("tabular_cells").delete().in("id", batch),
-    );
-
-    const existingKeys = new Set(
-        cells
-            .filter((cell) => activeColumnIndexes.has(cell.column_index))
-            .map((cell) => `${cell.row_id}:${cell.column_index}`),
-    );
-    const missingCells = rows.flatMap((row) =>
-        columns
-            .filter((column) => !existingKeys.has(`${row.id}:${column.index}`))
-            .map((column) => ({
-                review_id: reviewId,
-                row_id: row.id,
-                document_id: row.document_id,
-                column_index: column.index,
-                status: "pending",
-            })),
-    );
-    if (missingCells.length) {
-        const { error } = await db.from("tabular_cells").insert(missingCells);
-        if (error) throw new Error(error.message);
-    }
+function validColumnIndexes(columns: unknown): boolean {
+    if (!Array.isArray(columns)) return false;
+    const indexes = columns.map((column) => column?.index);
+    return indexes.every((i) => Number.isInteger(i) && i >= -2147483648 && i <= 2147483647)
+        && new Set(indexes).size === indexes.length;
 }
 
 // ---------------------------------------------------------------------------
@@ -600,13 +371,17 @@ export async function listProjectReviewCreators(
         db,
     );
     if (!access.ok) return failure("not_found", "Project not found");
-    const { data, error } = await db
-        .from("tabular_reviews")
-        .select("user_id")
-        .eq("project_id", args.projectId)
-        .not("user_id", "is", null);
-    if (error) return internalFailure(error);
-    const rows = (data ?? []) as { user_id: string }[];
+    let rows: { user_id: string }[];
+    try {
+        rows = await selectAllByKey<{ id: string; user_id: string }>("review creators", () =>
+            db.from("tabular_reviews")
+                .select("id, user_id")
+                .eq("project_id", args.projectId)
+                .not("user_id", "is", null),
+        );
+    } catch (error) {
+        return internalFailure(queryFailureCause(error));
+    }
     const profileByUserId = await loadCreatorProfiles(db, rows);
     const creators = [...new Set(rows.map((row) => row.user_id))].map(
         (userId) => ({
@@ -642,24 +417,24 @@ export async function listTabularReviewIds(
     },
 ): Promise<TabularResult<ReviewIdRow[]>> {
     const ids: ReviewIdRow[] = [];
-    let offset = 0;
+    let afterId: string | null = null;
     for (let page = 0; page < TABULAR_REVIEW_IDS_MAX_PAGES; page++) {
         const rpcArgs = buildTabularReviewIdsOverviewRpcArgs({
             ...filters,
-            pagination: { limit: TABULAR_REVIEW_IDS_PAGE_SIZE, offset },
+            pagination: { limit: TABULAR_REVIEW_IDS_PAGE_SIZE, afterId },
         });
         const { data, error } = await db.rpc(
-            "get_tabular_review_ids_overview",
+            "get_tabular_review_ids_overview_after",
             rpcArgs,
         );
         if (error) return internalFailure(error);
 
         const rows = (data ?? []) as ReviewIdRow[];
-        if (rows.length === 0) break;
+        if (rows.length === 0) return { ok: true, data: ids };
         ids.push(...rows);
-        offset += rows.length;
+        afterId = rows[rows.length - 1].id;
     }
-    return { ok: true, data: ids };
+    return internalFailure(new Error("Review ID scan exceeded its page limit"));
 }
 
 export type CreateReviewInput = {
@@ -699,6 +474,9 @@ export async function createTabularReview(
             detail: TABULAR_MODEL_REQUIRED_DETAIL,
         });
     }
+
+    if (!validColumnIndexes(columns_config))
+        return failure("validation", "Column indexes must be unique integers.");
 
     // The project is checked before the model: it decides whose keys the
     // review runs on (its organization's, when it has one).
@@ -775,38 +553,32 @@ export async function createTabularReview(
     } catch (error) {
         return internalFailure(error);
     }
-    const { data: review, error } = await db
-        .from("tabular_reviews")
-        .insert({
-            user_id: userId,
-            title: title ?? null,
-            model: selectedModel.model,
-            columns_config,
-            document_ids: allowedDocumentIds,
-            project_id: project_id ?? null,
-            skill_id: skill_id ?? null,
-            document_grouping: grouping,
-            org_id: resolvedOrg.orgId,
-        })
-        .select("*")
-        .single();
-    if (error || !review)
-        return internalFailure(
-            error ?? new Error("Review create returned no data"),
-        );
-
+    const patch = {
+        user_id: userId,
+        title: title ?? null,
+        model: selectedModel.model,
+        columns_config,
+        document_ids: [...new Set(allowedDocumentIds)],
+        project_id: project_id ?? null,
+        skill_id: skill_id ?? null,
+        document_grouping: grouping,
+        org_id: resolvedOrg.orgId,
+    };
+    let review;
     try {
-        await createRowsForReview(
-            db,
-            review.id,
-            userId,
-            allowedDocumentIds,
-            columns_config,
-            grouping,
-        );
-    } catch (rowsError) {
-        await db.from("tabular_reviews").delete().eq("id", review.id);
-        return internalFailure(rowsError);
+        // An empty selection has no dependent writes.
+        const { data, error } = patch.document_ids.length
+            ? await db.rpc("save_tabular_selection", {
+                p_review_id: null, p_expected_updated_at: null, p_patch: patch,
+                p_rows: await planReviewRows(db, userId, patch.document_ids, grouping, []),
+            })
+            : await db.from("tabular_reviews").insert(patch).select("*").single();
+        if (error?.code === "PT409")
+            return statusFailure(409, { detail: "The selected documents changed. Reload before creating the review." });
+        if (error || !data) return internalFailure(error ?? new Error("Review create returned no data"));
+        review = data;
+    } catch (error) {
+        return internalFailure(error);
     }
 
     void recordAudit(db, {
@@ -861,12 +633,7 @@ export async function getTabularReviewDetail(
     } catch (loadError) {
         return internalFailure(loadError);
     }
-    const allRowDocIds = allRows.flatMap(
-        (row) => row.source_document_ids ?? [],
-    );
-    const allDocIds = Array.isArray(review.document_ids)
-        ? (review.document_ids as string[])
-        : allRowDocIds;
+    const allDocIds = selectedDocuments(allRows);
     // Review access says who may open the grid, not whose documents they may
     // read. Rows, cells, and document metadata are narrowed to the caller's
     // own document access (see filterReadableReviewRows).
@@ -914,6 +681,7 @@ export async function getTabularReviewDetail(
         data: {
             review: {
                 ...clientReview,
+                document_ids: docIds,
                 is_owner: access.isCreator,
                 access_role: access.projectRole,
                 is_running: isReviewGenerationRunning(review),
@@ -1099,6 +867,10 @@ export async function grantTabularReviewAccess(
             return failure("validation", result.detail);
         return internalFailure(result.detail);
     }
+    await recordAudit(db, {
+        userId: args.userId, userEmail: args.userEmail, reviewId: args.reviewId,
+        action: "share.granted", detail: { role: result.grant.role },
+    });
     return { ok: true, data: result.grant };
 }
 
@@ -1127,6 +899,9 @@ export async function revokeTabularReviewAccess(
     });
     if (!result.ok) return internalFailure(result.detail);
     if (!result.removed) return failure("not_found", "Access grant not found");
+    await recordAudit(db, {
+        userId: args.userId, userEmail: args.userEmail, reviewId: args.reviewId, action: "share.revoked",
+    });
     return { ok: true, data: null };
 }
 
@@ -1167,7 +942,6 @@ export async function updateTabularReview(
             "project_id must be a non-empty string or null",
         );
     }
-    updates.updated_at = new Date().toISOString();
 
     const { data: existingReview, error: reviewError } = await db
         .from("tabular_reviews")
@@ -1183,22 +957,15 @@ export async function updateTabularReview(
         db,
     );
     if (!access.ok) return failure("not_found", "Review not found");
-    // Per-field gates, generalising #175's owner-only "settings" rule to
-    // the role ladder. Title, document set and column set are content work
-    // (member+): reshaping the grid destroys cells when narrowed, but so does
-    // any other edit a member may already make. Sharing is admin-only — it
-    // changes WHO can reach the review, which is a different kind of power.
-    // Moving the review between projects stays with its creator.
-    if (
-        (body.title != null ||
-            Array.isArray(body.document_ids) ||
-            body.document_grouping != null ||
-            modelUpdateProvided) &&
-        !can(access.projectRole, "content.edit")
-    ) {
+    // Every review write needs edit access, including moves and future fields.
+    if (!can(access.projectRole, "content.edit")) {
         return failure(
             "forbidden",
-            "Only a review editor can change review settings",
+            projectIdUpdateProvided
+                ? "You do not have permission to move this review."
+                : body.columns_config != null
+                  ? "Only a review editor can change columns"
+                  : "Only a review editor can change review settings",
         );
     }
     if (modelUpdateProvided) {
@@ -1212,12 +979,8 @@ export async function updateTabularReview(
         updates.model = selectedModel.model;
     }
     if (body.columns_config != null) {
-        if (!can(access.projectRole, "content.edit")) {
-            return failure(
-                "forbidden",
-                "Only a review editor can change columns",
-            );
-        }
+        if (!validColumnIndexes(body.columns_config))
+            return failure("validation", "Column indexes must be unique integers.");
         updates.columns_config = body.columns_config;
     }
     if (body.document_grouping != null) {
@@ -1232,11 +995,19 @@ export async function updateTabularReview(
         }
         updates.document_grouping = body.document_grouping;
     }
+    const selectionWrite = Array.isArray(body.document_ids) || body.document_grouping != null ||
+        body.columns_config != null || projectIdUpdateProvided;
+    let existingRows: ReviewRow[];
+    try {
+        existingRows = await loadReviewRows(db, reviewId);
+    } catch (error) {
+        return internalFailure(error);
+    }
+    const existingIds = selectedDocuments(existingRows);
     if (Array.isArray(body.document_ids)) {
         const requestedIds = body.document_ids;
         if (requestedIds.some((id) => typeof id !== "string"))
             return failure("validation", "document_ids must contain only strings");
-        const existingIds = (existingReview.document_ids ?? []) as string[];
         let readableIds: Set<string>;
         try {
             readableIds = new Set(await filterAccessibleDocumentIds(
@@ -1266,16 +1037,6 @@ export async function updateTabularReview(
                 "Only the review's creator can move a review",
             );
         }
-        // Authorship is not standing. A creator whose role on the review's
-        // current project was reduced to Viewer must not be able to pull the
-        // review (cells, document list) out of that matter into personal
-        // scope, so moving needs write access where the review lives now…
-        if (!can(access.projectRole, "content.edit")) {
-            return failure(
-                "forbidden",
-                "You do not have permission to move this review.",
-            );
-        }
         if (projectIdUpdate) {
             const projectAccess = await checkProjectAccess(
                 projectIdUpdate,
@@ -1286,9 +1047,7 @@ export async function updateTabularReview(
             if (!projectAccess.ok) {
                 return failure("not_found", "Target project not found");
             }
-            // …and where it is going: a move contributes the review to the
-            // destination's members exactly as creating it there would, so it
-            // takes the same content.edit gate as the create path.
+            // A move also needs edit access at its destination.
             if (!can(projectAccess.projectRole, "content.edit")) {
                 return failure(
                     "forbidden",
@@ -1332,8 +1091,7 @@ export async function updateTabularReview(
     // takes every document with it, so there all of them are looked at.
     if (Array.isArray(body.document_ids) || projectIdUpdateProvided) {
         try {
-            const existingDocumentIds = (existingReview.document_ids ??
-                []) as string[];
+            const existingDocumentIds = existingIds;
             const nextDocumentIds =
                 (updates.document_ids as string[] | undefined) ??
                 existingDocumentIds;
@@ -1369,66 +1127,44 @@ export async function updateTabularReview(
         }
     }
 
-    const { data: updatedReview, error: updateError } = await db
-        .from("tabular_reviews")
-        .update(updates)
-        .eq("id", reviewId)
-        .select("*")
-        .single();
-    if (updateError || !updatedReview)
-        return internalFailure(
-            updateError ?? new Error("Review update returned no data"),
-        );
+    // Leave a generation's timestamp alone for equivalent edits. A selection
+    // also has to match the row sources: an outdated rollback copy may need
+    // repair, but it must never determine which documents the review owns.
+    if (Object.entries(updates).every(([key, value]) =>
+        isDeepStrictEqual(value, existingReview[key]) &&
+        (key !== "document_ids" || isDeepStrictEqual(value, existingIds)),
+    )) return { ok: true, data: { ...existingReview, document_ids: existingIds } };
 
-    // Legacy selections can contain duplicates. Normalizing their representation
-    // must not rebuild rows, whose deletion cascades to the saved cell results.
-    const previousDocumentIds = new Set((existingReview.document_ids ?? []) as string[]);
-    const nextDocumentIds = new Set(
-        (updates.document_ids ?? existingReview.document_ids ?? []) as string[],
-    );
-    const documentSetChanged = previousDocumentIds.size !== nextDocumentIds.size ||
-        [...nextDocumentIds].some(id => !previousDocumentIds.has(id));
-    const rowShapeChanged =
-        documentSetChanged ||
-        (body.document_grouping != null &&
-            body.document_grouping !== existingReview.document_grouping);
     try {
-        const activeColumns = (updatedReview.columns_config ?? []) as Column[];
-        const groupingChanged =
-            body.document_grouping != null &&
-            body.document_grouping !== existingReview.document_grouping;
-        if (groupingChanged) {
-            await rebuildRowsForReview(
-                db,
-                reviewId,
-                userId,
-                (updatedReview.document_ids ?? []) as string[],
-                activeColumns,
-                normalizeGrouping(updatedReview.document_grouping),
-            );
-        } else {
-            if (rowShapeChanged)
-                await syncRowsForDocumentChange(
-                    db,
-                    reviewId,
-                    userId,
-                    (updatedReview.document_ids ?? []) as string[],
-                    activeColumns,
-                    normalizeGrouping(updatedReview.document_grouping),
-                );
-            // The grid sends its columns with every document change, so both
-            // can change in one PATCH: rows the sync kept still need cells for
-            // an added column and must lose those of a removed one.
-            if (Array.isArray(body.columns_config))
-                await syncCellsForReviewRows(db, reviewId, activeColumns);
+        if (selectionWrite) {
+            const ids = (updates.document_ids as string[] | undefined) ?? existingIds;
+            const next = new Set(ids);
+            const regroup = body.document_grouping != null &&
+                body.document_grouping !== existingReview.document_grouping;
+            const replan = regroup || existingIds.length !== next.size || existingIds.some(id => !next.has(id));
+            const { data, error } = await db.rpc("save_tabular_selection", {
+                p_review_id: reviewId,
+                p_expected_updated_at: existingReview.updated_at,
+                p_patch: { ...updates, document_ids: ids },
+                p_rows: replan ? await planReviewRows(
+                    db, userId, ids,
+                    normalizeGrouping(updates.document_grouping ?? existingReview.document_grouping),
+                    regroup ? [] : existingRows,
+                ) : null,
+            });
+            if (error?.code === "PT409")
+                return statusFailure(409, { detail: "The review changed. Reload before saving again." });
+            if (error || !data) return internalFailure(error ?? new Error("Review update returned no data"));
+            return { ok: true, data };
         }
-    } catch (syncError) {
-        // The cause stays in the server log; a database message is not a
-        // client-facing detail.
-        return internalFailure(syncError);
+        updates.updated_at = new Date().toISOString();
+        const { data, error } = await db.from("tabular_reviews").update(updates)
+            .eq("id", reviewId).select("*").single();
+        if (error || !data) return internalFailure(error ?? new Error("Review update returned no data"));
+        return { ok: true, data: { ...data, document_ids: existingIds } };
+    } catch (error) {
+        return internalFailure(error);
     }
-
-    return { ok: true, data: updatedReview as Record<string, unknown> };
 }
 
 export async function deleteTabularReview(

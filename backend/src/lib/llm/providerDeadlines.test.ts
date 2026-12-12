@@ -1,3 +1,4 @@
+import { TEST_USAGE } from "../../__tests__/helpers/modelUsage";
 import { afterEach, expect, it, vi } from "vitest";
 import { streamAiSdk } from "./aiSdk";
 import {
@@ -133,7 +134,49 @@ it("keeps healthy slow provider output alive and clears timers on completion", a
   controller.enqueue({ type: "text-end", id: "t" });
   controller.enqueue(finish("stop"));
   // Even a provider that forgets EOF after its terminal event is released.
-  await expect(pending).resolves.toEqual({ fullText: "xxxxx" });
+  await expect(pending).resolves.toEqual({ fullText: "xxxxx", finishReason: "stop" });
   expect(cancel).toHaveBeenCalledOnce();
   expect(vi.getTimerCount()).toBe(0);
+});
+
+it("fails fast after three provider stalls and admits one recovery probe", async () => {
+  const { MockLanguageModelV3 } = await import("ai/test");
+  const { providerDeadlines } = await import("./providerDeadlines.js");
+  const { providerScope } = await import("./providerFailureGate.js");
+  vi.useFakeTimers();
+  vi.stubEnv("STREAM_FIRST_CHUNK_TIMEOUT_MS", "10000");
+  const model = new MockLanguageModelV3({ doStream: () => new Promise(() => {}) });
+  const scope = providerScope("fixture", "user", TEST_USAGE);
+  const other = providerScope("fixture", "user", { ...TEST_USAGE, userId: "other" });
+  const call = (key = scope) => providerDeadlines(key).wrapStream!({
+    model, params: {},
+  } as unknown as Parameters<NonNullable<ReturnType<typeof providerDeadlines>["wrapStream"]>>[0]);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const failure = expect(call()).rejects.toThrow(/First chunk timeout/);
+    await vi.advanceTimersByTimeAsync(10001);
+    await failure;
+  }
+  await expect(call()).rejects.toThrow(/temporarily unavailable/);
+  expect(model.doStreamCalls).toHaveLength(3);
+  const independent = expect(call(other)).rejects.toThrow(/First chunk timeout/);
+  await vi.advanceTimersByTimeAsync(30001);
+  await independent;
+  const probe = call();
+  await expect(call()).rejects.toThrow(/temporarily unavailable/);
+  const stalled = expect(probe).rejects.toThrow(/First chunk timeout/);
+  await vi.advanceTimersByTimeAsync(10001);
+  await stalled;
+  expect(model.doStreamCalls).toHaveLength(5);
+});
+
+it("a successful probe closes the failure gate, a cancellation releases it", async () => {
+  const { admitProvider } = await import("./providerFailureGate.js");
+  vi.useFakeTimers();
+  const scope = "recover";
+  for (let i = 0; i < 3; i++) admitProvider(scope)("stall");
+  vi.advanceTimersByTime(30001);
+  admitProvider(scope)("cancelled");
+  admitProvider(scope)("success");
+  admitProvider(scope)("stall");
+  expect(() => admitProvider(scope)("success")).not.toThrow();
 });

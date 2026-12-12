@@ -198,6 +198,7 @@ describe("runApprovedConnectorActions", () => {
       status: "ok",
     });
     expect(events[0].result).toHaveLength(MAX_APPROVAL_RESULT_CHARS);
+    expect(events[0].result).toMatch(/\[result truncated\]$/);
     expect(rpcCalls.map((call) => call.name)).toEqual([
       "append_chat_ask_inputs_response",
       "append_chat_assistant_events",

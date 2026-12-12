@@ -78,6 +78,16 @@ describe("useResolvedPanelDocument", () => {
         expect(getPanelDocumentMock).toHaveBeenCalledOnce();
     });
 
+    it("shows the provider's retry delay on a 429", async () => {
+        getPanelDocumentMock.mockRejectedValue(
+            Object.assign(new Error("This source is temporarily rate limited. Please try again in about 42 seconds."), {
+                status: 429, code: "rate_limited",
+            }),
+        );
+        const { result } = renderHook(() => useResolvedPanelDocument(summary));
+        await waitFor(() => expect(result.current.error).toContain("42 seconds"));
+    });
+
     it("retries a failed hydration request", async () => {
         getPanelDocumentMock
             .mockRejectedValueOnce(new Error("temporary failure"))

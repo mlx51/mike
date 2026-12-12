@@ -40,23 +40,6 @@ export type ReportContext = {
   fingerprint?: string[];
 };
 
-const CONSOLE_MECHANISM = "auto.core.capture_console";
-/**
- * The mechanism of the events Sentry's Vercel AI integration files itself.
- * It subscribes to the AI SDK's `ai:telemetry` diagnostics channel and calls
- * captureException(…, { handled: false }) for EVERY `tool-error` a tool step
- * produces (`captureToolError` in @sentry/server-utils). For Mike that is
- * never a fresh report: a tool failure ends the turn and is reported once,
- * typed, by its owner (chat-stream's `reportError`, the job runner for the
- * memory curator), and the ask_inputs / approval pause is control flow that
- * travels the same `tool-error` path and is not a failure at all.
- * @sentry 11.10 renamed the mechanism from `auto.vercelai.channel` to
- * `auto.ai.vercelai`; match both, and let sentry.transport.test.ts catch the
- * next rename against the real integration. initSentry leaves the integration
- * out (withoutVercelAI); this drop still applies if it is installed again, for
- * example after a rename defeats that name check.
- */
-const VERCEL_AI_TOOL_ERROR_MECHANISM = /^auto\.(?:ai\.)?vercelai(?:\.|$)/;
 const NESTED_SEARCH_DEPTH = 2;
 
 /**
@@ -649,10 +632,10 @@ export function stampedBuildIdentity(
   }
 }
 
-/** Errors already sent via reportError(); the console bridge skips them. */
+/** Outcomes claimed by their owner, including control flow and explicit reports. */
 const reportedErrors = new WeakSet<object>();
 
-/** The owning boundary handled this outcome; suppress only its automatic copies. */
+/** Claim an outcome before yielding to the SDK. Explicit reports still pass. */
 export function markErrorHandled(error: unknown): void {
   if (error && typeof error === "object") reportedErrors.add(error);
 }
@@ -661,8 +644,8 @@ export function markErrorHandled(error: unknown): void {
 const CAUSE_CHAIN_DEPTH = 8;
 
 /**
- * True when `value`, or any error in its `cause` chain, was already sent
- * with reportError(). Wrapping a reported failure for the caller —
+ * True when `value`, or any error in its `cause` chain, already has a
+ * reporting owner. Wrapping a reported failure for the caller —
  * `throw new AssistantStreamError(message, …, { cause: err })` — is the
  * same failure, not a new one; without this walk a route logging the
  * wrapper filed the failure a second time (MIKE-BACKEND-B). `cause` is a
@@ -852,18 +835,12 @@ export function scrubEvent(
   // automatic path: the console bridge's copy, or the unhandled-rejection /
   // uncaught-exception handler's copy when the same object then escapes.
   // Explicit captures arrive with handled: true and are always kept.
-  const mechanismInfo = event.exception?.values?.[0]?.mechanism;
-  const mechanism = mechanismInfo?.type;
-  const automatic =
-    mechanism === CONSOLE_MECHANISM || mechanismInfo?.handled === false;
+  // LinkedErrors prepends causes and aggregate members to the captured error.
+  const mechanismInfo = event.exception?.values?.at(-1)?.mechanism;
+  const automatic = event.logger === "console" || mechanismInfo?.handled === false;
   const original = hint.originalException;
   let reportSource = original;
   if (automatic && isReported(original)) {
-    return null;
-  }
-  // handled:false made these read as unhandled rejections (MIKE-BACKEND-4,
-  // -3Q, -5N, -7D, -1K); see VERCEL_AI_TOOL_ERROR_MECHANISM.
-  if (mechanism && VERCEL_AI_TOOL_ERROR_MECHANISM.test(mechanism)) {
     return null;
   }
 
@@ -1120,7 +1097,7 @@ export function initSentry(
         `, release ${config.release})`,
     );
   }
-  if (config.release.startsWith(`mike@${UNVERSIONED}`) && env.NODE_ENV === "production") {
+  if (config.release.startsWith(`mike@${UNVERSIONED}`) && env.NODE_ENV !== "test") {
     // Only a build that found neither MIKE_VERSION nor the VERSION file gets
     // here (docs/observability.md); its events cannot be told apart.
     console.warn(
@@ -1135,7 +1112,7 @@ export function initSentry(
  * MaxListenersExceededWarning, …) are printed by Node itself through
  * console.error, which the console bridge captures as free text from node:*
  * frames; after the privacy boundary nothing identified them. Reported as the
- * warning object, the name, the code (DEP0040) and the stack of the module
+ * warning object, the name, the code and the stack of the module
  * that triggered it survive, so an install's next warning says what it is.
  * Not an application failure: level "warning", one issue per name and code.
  */
@@ -1143,7 +1120,8 @@ export function reportProcessWarning(warning: unknown): string | null {
   const shaped = warning as { name?: unknown; code?: unknown; emitter?: object; target?: object; type?: unknown; count?: unknown } | null;
   const name = typeof shaped?.name === "string" ? shaped.name : "Warning";
   const code = typeof shaped?.code === "string" ? shaped.code : undefined;
-  if (name === "DeprecationWarning" && process.noDeprecation) return null;
+  // Node already prints the transitive punycode deprecation locally.
+  if (name === "DeprecationWarning" && (process.noDeprecation || code === "DEP0040")) return null;
   return reportError(warning, {
     level: "warning",
     tags: { component: "runtime-warning", warning_name: name, warning_code: code,
@@ -1189,7 +1167,7 @@ export function reportError(
   error: unknown,
   context: ReportContext = {},
 ): string | null {
-  if (error && typeof error === "object") reportedErrors.add(error);
+  markErrorHandled(error);
   if (!initialized) return null;
   return Sentry.withScope((scope) => {
     if (context.level) scope.setLevel(context.level);

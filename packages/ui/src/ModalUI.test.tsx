@@ -4,6 +4,42 @@ import { describe, expect, it, vi } from "vitest";
 import { ModalUI } from "./ModalUI";
 
 describe("ModalUI", () => {
+    it.each([
+        { autoFocus: false, keepMounted: false },
+        { autoFocus: true, keepMounted: false },
+        { autoFocus: true, keepMounted: true },
+    ])("traps and restores focus with autoFocus=$autoFocus, keepMounted=$keepMounted", async ({ autoFocus, keepMounted }) => {
+        const user = userEvent.setup();
+        const onClose = vi.fn();
+        const dialog = (open: boolean) => (
+            <>
+                <button>Open</button>
+                <ModalUI open={open} keepMounted={keepMounted} onClose={onClose}>
+                    <button>First</button>
+                    <input autoFocus={autoFocus} />
+                </ModalUI>
+            </>
+        );
+        const { rerender } = render(<button>Open</button>);
+        const opener = screen.getByText("Open");
+        opener.focus();
+        rerender(dialog(true));
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        if (!autoFocus) {
+            expect(screen.getByText("First")).toHaveFocus();
+            await user.tab();
+        }
+        expect(screen.getByRole("textbox")).toHaveFocus();
+        await user.tab();
+        expect(screen.getByText("First")).toHaveFocus();
+        await user.tab({ shift: true });
+        expect(screen.getByRole("textbox")).toHaveFocus();
+        await user.keyboard("{Escape}");
+        expect(onClose).toHaveBeenCalledOnce();
+        rerender(dialog(false));
+        expect(opener).toHaveFocus();
+    });
+
     it("renders shared modal chrome, content, and action slots", async () => {
         const onClose = vi.fn();
         const user = userEvent.setup();

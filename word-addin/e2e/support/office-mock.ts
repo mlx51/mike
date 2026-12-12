@@ -854,6 +854,7 @@ export function installOfficeMock(seed: OfficeSeed): void {
             label: "Existing",
             entry: () => entry,
             revisionIds: () => [],
+            locationIds: () => [change.id],
             transientChanges: () => [change],
           }),
       };
@@ -957,8 +958,10 @@ export function installOfficeMock(seed: OfficeSeed): void {
         while (needle && cursor <= haystack.length - needle.length) {
           const foundAt = haystack.indexOf(needle, cursor);
           if (foundAt < 0) break;
-          matchCount++;
           cursor = foundAt + needle.length;
+          if (options?.matchWholeWord &&
+              (/\w/.test(haystack[foundAt - 1] ?? "") || /\w/.test(haystack[cursor] ?? ""))) continue;
+          matchCount++;
         }
 
         // When the seed describes blocks, tie each match to the surviving
@@ -1044,7 +1047,10 @@ export function installOfficeMock(seed: OfficeSeed): void {
                 revisionsVisible ? positionRevisionIds() : [],
               // Location identity ignores revisionsVisible: a host that hides
               // revisions from a range still knows where the range IS.
-              locationIds: () => positionRevisionIds(),
+              locationIds: () => [
+                ...positionRevisionIds(),
+                ...existingChanges.map(change => change.id),
+              ],
               transientChanges: () =>
                 positionRevisionIds().length > 0 ? [] : existingChanges,
               stale,
@@ -1130,6 +1136,11 @@ export function installOfficeMock(seed: OfficeSeed): void {
                 return matchedBlock ? `${matchedBlock.block.text ?? ""}\r` : "";
               },
               isListItem: matchedBlock?.block.listString !== undefined,
+              listItemOrNullObject: {
+                isNullObject: matchedBlock?.block.listString === undefined,
+                listString: matchedBlock?.block.listString,
+                load: (_p?: any) => undefined,
+              },
               tableNestingLevel: 0,
               set styleBuiltIn(value: unknown) {
                 recordFormatWrite(`style:${String(value)}`);

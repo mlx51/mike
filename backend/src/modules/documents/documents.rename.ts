@@ -1,5 +1,6 @@
 // One rename operation for project and library entry points. Scope is applied
 // to BOTH document queries; an id alone never authorizes a mutation.
+import { documentVersionFilename } from "../../lib/documentTypes";
 import type { Db } from "../../lib/supabase";
 import { checkProjectAccess } from "../../lib/access";
 import { can, DOCS_ORGANIZE_FORBIDDEN } from "../../lib/permissions";
@@ -21,15 +22,6 @@ type RenameArgs = {
   scope: RenameScope;
   filename: unknown;
 };
-
-function normalizeDocumentFilename(nextName: unknown, currentName: string) {
-  if (typeof nextName !== "string") return null;
-  const trimmed = nextName.trim().slice(0, 200);
-  if (!trimmed) return null;
-  if (/\.[a-z0-9]{1,6}$/i.test(trimmed)) return trimmed;
-  const ext = currentName.match(/\.[a-z0-9]{1,6}$/i)?.[0] ?? "";
-  return `${trimmed}${ext}`;
-}
 
 function scopedDocumentQuery(db: Db, args: RenameArgs, touch = false) {
   let query = (
@@ -71,16 +63,15 @@ export async function renameDocument(
 
   const active = await db
     .from("document_versions")
-    .select("filename")
+    .select("filename, file_type")
     .eq("id", doc.current_version_id)
     .eq("document_id", args.documentId)
     .single();
-  const currentName =
-    typeof active.data?.filename === "string" && active.data.filename.trim()
-      ? active.data.filename.trim()
-      : "Untitled document";
-  const filename = normalizeDocumentFilename(args.filename, currentName);
-  if (!filename) return failure("validation", "filename is required");
+  if (active.error) return internalFailure(active.error);
+  if (!active.data) return failure("not_found", "Document not found");
+  if (typeof args.filename !== "string" || !args.filename.trim())
+    return failure("validation", "filename is required");
+  const filename = documentVersionFilename(args.filename, active.data);
 
   // Preserve the existing ordering and not-found policy for a failed scoped
   // document update. Updating the active version must never precede this gate.

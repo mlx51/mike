@@ -51,6 +51,16 @@ describe("usePaginatedSkills select-all", () => {
         listSystemSkillsMock.mockResolvedValue([]);
     });
 
+    it("retries built-in skills independently of the database page", async () => {
+        listSystemSkillsMock.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce([skill("system")]);
+        const { result } = renderHook(() => usePaginatedSkills({ dbEnabled: false }));
+        await waitFor(() => expect(result.current.loading).toBe(false));
+        expect(result.current.error).toBeInstanceOf(Error);
+        act(() => result.current.retry());
+        await waitFor(() => expect(result.current.systemSkills).toHaveLength(1));
+        expect(result.current.error).toBeNull();
+    });
+
     it("clears selectingAll when the search changes while the ids request is in flight", async () => {
         // 30 rows + 1 over-fetch row, so hasMore is true and select-all has
         // to go to the network.

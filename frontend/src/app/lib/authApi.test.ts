@@ -1,3 +1,4 @@
+import { inspectApiRequestInit } from "@/__tests__/inspectApiRequestInit";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { describeError } from "@mike/client";
 import { isReported } from "@/app/lib/errorReporting";
@@ -34,6 +35,8 @@ vi.mock("@/app/lib/errorReporting", async (importOriginal) => ({
     ...reporting,
 }));
 
+inspectApiRequestInit();
+
 const fetchMock = vi.fn();
 const user = {
     id: "user-1",
@@ -56,6 +59,31 @@ describe("cookie auth client", () => {
     });
 
     describe("reporting", () => {
+        it("treats a 401 with a null error body as an expired session", async () => {
+            fetchMock.mockResolvedValue(Response.json(null, { status: 401 }));
+
+            await expect(getAuthSession()).resolves.toBeNull();
+            expect(reporting.reportApiFailure).not.toHaveBeenCalled();
+        });
+
+        it("keeps the login status and gateway id when the body cannot be decoded", async () => {
+            fetchMock.mockResolvedValue(Response.json(null, {
+                status: 502,
+                headers: { "X-Request-ID": "req-gateway" },
+            }));
+
+            const error = await login(user.email, "nope").catch((caught: unknown) => caught);
+            expect(error).toBeInstanceOf(AuthApiError);
+            expect(error).toMatchObject({
+                message: "Authentication could not be completed.",
+                status: 502,
+                requestId: "req-gateway",
+            });
+            expect(reporting.reportApiFailure).toHaveBeenCalledExactlyOnceWith(
+                expect.objectContaining({ operation: "auth.signin", requestId: "req-gateway", error }),
+            );
+        });
+
         it("reports a 5xx like the API client, with the route, code and request id", async () => {
             fetchMock.mockResolvedValue(
                 new Response(
@@ -129,19 +157,19 @@ describe("cookie auth client", () => {
 
             expect(reporting.reportNetworkFailure).toHaveBeenCalledWith(failure, {
                 method: "GET",
-                url: "/api/auth/mfa/assurance",
+                url: new URL("/api/auth/mfa/assurance", document.baseURI).href,
+                operation: "auth.mfa",
+                startedAt: expect.any(Number),
             });
         });
 
         it("only marks a retry that never got a response, so the retry loop files nothing", async () => {
-            // AuthContext retries a session check with `report: false`: the
-            // first failure of the streak was already reported, and each
-            // retry must neither file a new event nor leave the error
-            // unmarked for a later notifyError to pick up.
+            // A retry of the same outage must leave the error marked so a
+            // later notifyError does not report it a second time.
             const failure = new TypeError("Failed to fetch");
             fetchMock.mockRejectedValue(failure);
 
-            await expect(getAuthSession({ report: false })).rejects.toBe(failure);
+            await expect(getAuthSession({ suppressFailure: error => error === failure })).rejects.toBe(failure);
 
             expect(reporting.reportNetworkFailure).not.toHaveBeenCalled();
             expect(isReported(failure)).toBe(true);
@@ -153,7 +181,7 @@ describe("cookie auth client", () => {
 
             await expect(getMfaAssurance()).rejects.toBe(abort);
 
-            expect(reporting.reportNetworkFailure).toHaveBeenCalledWith(abort, { method: "GET", url: "/api/auth/mfa/assurance" });
+            expect(reporting.reportNetworkFailure).toHaveBeenCalledWith(abort, { method: "GET", url: new URL("/api/auth/mfa/assurance", document.baseURI).href, operation: "auth.mfa", startedAt: expect.any(Number) });
         });
     });
 
@@ -213,16 +241,15 @@ describe("cookie auth client", () => {
                 method: "POST",
                 credentials: "include",
                 cache: "no-store",
-                headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
                     email: user.email,
                     password: "correct horse",
                 }),
             }),
         );
-        expect(
-            (fetchMock.mock.calls[0][1] as RequestInit).headers,
-        ).not.toHaveProperty("Authorization");
+        const headers = new Headers((fetchMock.mock.calls[0][1] as RequestInit).headers);
+        expect(headers.get("Content-Type")).toBe("application/json");
+        expect(headers.has("Authorization")).toBe(false);
     });
 
     it("reads the sign-in options with a bounded request", async () => {
@@ -235,6 +262,7 @@ describe("cookie auth client", () => {
         );
 
         await expect(getSignInOptions()).resolves.toEqual(options);
+        expect(new Headers(fetchMock.mock.calls[0][1].headers).has("Content-Type")).toBe(false);
         expect(fetchMock).toHaveBeenCalledWith(
             "/api/auth/options",
             expect.objectContaining({ signal: expect.any(AbortSignal) }),

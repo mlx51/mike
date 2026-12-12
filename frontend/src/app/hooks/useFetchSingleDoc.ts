@@ -1,10 +1,8 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { API_BASE } from "@/app/lib/mikeApi";
-import { authenticatedFetch } from "@/app/lib/authEvents";
-import { reportNetworkFailure } from "@/app/lib/errorReporting";
-import { isNetworkError, reportFlowFailure } from "@/app/lib/userFacingError";
+import { readDocumentResponse } from "@/app/lib/downloadDocument";
 
 /**
  * PdfView's loader. /display returns PDF bytes (a stored or on-demand PDF
@@ -17,33 +15,13 @@ export type DocResult =
     | { type: "docx" }
     | null;
 
-/**
- * This loader fetches bytes itself, so the API client's reporting does not
- * see its failures. A response that never came is the transport's one
- * "unreachable" event; a 5xx is a document-open fault with its request id;
- * a 4xx (gone, forbidden) is an answer, not a fault.
- */
-function reportDocumentLoadFailure(error: unknown, url: string): void {
-    if (isNetworkError(error)) {
-        reportNetworkFailure(error, { method: "GET", url });
-        return;
+async function readPreview(response: Response): Promise<DocResult> {
+    if (response.headers.get("content-type")?.includes("application/pdf")) {
+        return { type: "pdf", buffer: await response.arrayBuffer() };
     }
-    const status =
-        error && typeof error === "object" && "status" in error
-            ? (error as { status?: unknown }).status
-            : undefined;
-    const requestId =
-        error && typeof error === "object" && "requestId" in error
-            ? (error as { requestId?: unknown }).requestId
-            : undefined;
-    reportFlowFailure({
-        operation: "documents.open",
-        method: "GET",
-        path: url,
-        status: typeof status === "number" ? status : null,
-        requestId: typeof requestId === "string" ? requestId : null,
-        error,
-    });
+    // Drain non-PDF content so the connection can be reused.
+    await response.arrayBuffer().catch(() => {});
+    return { type: "docx" };
 }
 
 export function useFetchSingleDoc(
@@ -52,73 +30,42 @@ export function useFetchSingleDoc(
     displayUrl?: string | null,
     refetchKey?: number | string,
 ) {
-    const [result, setResult] = useState<DocResult>(null);
-    const [loading, setLoading] = useState(false);
-    const [error, setError] = useState<string | null>(null);
-
-    useEffect(() => {
-        if (!documentId) {
-            setResult(null);
-            setLoading(false);
-            setError(null);
-            return;
-        }
-        const controller = new AbortController();
-
-        setLoading(true);
-        setError(null);
-        setResult(null);
-
-        let cancelled = false;
+    const request = useMemo(() => {
+        if (!documentId) return null;
         const qs = versionId
             ? `?version_id=${encodeURIComponent(versionId)}`
             : "";
-        const url =
-            displayUrl ??
-            `${API_BASE}/single-documents/${documentId}/display${qs}`;
-
-        (async () => {
-            try {
-                if (cancelled) return;
-                const response = await authenticatedFetch(url, {
-                    credentials: "include",
-                    signal: controller.signal,
-                });
-                if (!response.ok) {
-                    throw Object.assign(new Error(`HTTP ${response.status}`), {
-                        status: response.status,
-                        requestId: response.headers.get("x-request-id"),
-                    });
-                }
-                if (cancelled) return;
-
-                const contentType = response.headers.get("content-type") ?? "";
-                if (contentType.includes("application/pdf")) {
-                    const buffer = await response.arrayBuffer();
-                    if (!cancelled) setResult({ type: "pdf", buffer });
-                } else {
-                    // Drain the body so the connection is reusable, but the
-                    // bytes are useless to the PDF viewer. Callers
-                    // should route DOC/DOCX files to DocxView directly.
-                    await response.arrayBuffer().catch(() => {});
-                    if (!cancelled) setResult({ type: "docx" });
-                }
-            } catch (error) {
-                if (cancelled || controller.signal.aborted) return;
-                // The message stays generic; the event carries the identity
-                // (a 5xx with its request id, or the transport failure).
-                reportDocumentLoadFailure(error, url);
-                setError("Failed to load document.");
-            } finally {
-                if (!cancelled) setLoading(false);
-            }
-        })();
-
-        return () => {
-            cancelled = true;
-            controller.abort();
+        return {
+            url: displayUrl ?? `${API_BASE}/single-documents/${documentId}/display${qs}`,
+            refetchKey,
         };
     }, [displayUrl, documentId, versionId, refetchKey]);
+    const [preview, setPreview] = useState<{
+        request: NonNullable<typeof request>;
+        result: DocResult;
+        error: string | null;
+    } | null>(null);
+    // Release the old buffer before committing a different document or revision.
+    if (preview && preview.request !== request) setPreview(null);
 
-    return { result, loading, error };
+    useEffect(() => {
+        if (!request) return;
+        const controller = new AbortController();
+        const { signal } = controller;
+        void readDocumentResponse(request.url, readPreview, signal)
+            .then((result) => {
+                if (!signal.aborted) setPreview({ request, result, error: null });
+            })
+            .catch(() => {
+                if (!signal.aborted) setPreview({ request, result: null, error: "Failed to load document." });
+            });
+
+        return () => controller.abort();
+    }, [request]);
+
+    return {
+        result: preview?.result ?? null,
+        loading: request !== null && preview === null,
+        error: preview?.error ?? null,
+    };
 }

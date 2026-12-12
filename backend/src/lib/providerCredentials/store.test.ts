@@ -1,3 +1,4 @@
+import { vi } from "vitest";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import {
     normalizeApiKeyProvider,
@@ -543,4 +544,25 @@ describe("the Vercel AI Gateway", () => {
         expect(status).toMatchObject({ vercel: true, sources: { vercel: "user" } });
         expect(status).not.toHaveProperty("providers");
     });
+});
+
+it("does not report or run the deployment key when a saved key cannot be decrypted", async () => {
+    vi.stubEnv("OPENAI_API_KEY", "environment-key");
+    vi.stubEnv("USER_API_KEYS_ENCRYPTION_SECRET", "test-secret");
+    const broken = { provider: "openai", encrypted_key: "bad", iv: "bad", auth_tag: "bad" };
+    const db = {
+        from: (table: string) => table === CONNECTIONS ? noConnection : ({
+            select: () => ({ eq: async () => ({ data: [broken], error: null }) }),
+        }),
+    };
+    try {
+        const keys = await getUserApiKeys("user-1", db as never);
+        expect.soft(keys.openai).toBeNull();
+        expect.soft(keys.keySources?.openai).toBeUndefined();
+        expect.soft(keys.unusableProviders).toContain("openai");
+        const status = await getUserApiKeyStatus("user-1", db as never);
+        expect(status.openai).toBe(false);
+    } finally {
+        vi.unstubAllEnvs();
+    }
 });

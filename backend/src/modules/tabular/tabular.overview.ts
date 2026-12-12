@@ -59,7 +59,7 @@ export interface TabularReviewIdsOverviewRpcArgs {
     p_scope: TabularReviewScope;
     p_search_term: string | null;
     p_limit: number;
-    p_offset: number;
+    p_after_id: string | null;
     p_workspace?: string;
     p_owner_user_id?: string;
 }
@@ -77,7 +77,7 @@ export function buildTabularReviewIdsOverviewRpcArgs(params: {
     searchTerm?: string | null;
     workspace?: WorkspaceFilter;
     ownerUserIdFilter?: string | null;
-    pagination: { limit: number; offset: number };
+    pagination: { limit: number; afterId: string | null };
 }): TabularReviewIdsOverviewRpcArgs {
     return {
         p_user_id: params.userId,
@@ -86,7 +86,7 @@ export function buildTabularReviewIdsOverviewRpcArgs(params: {
         p_scope: params.scope ?? "all",
         p_search_term: params.searchTerm ?? null,
         p_limit: params.pagination.limit,
-        p_offset: params.pagination.offset,
+        p_after_id: params.pagination.afterId,
         ...workspaceRpcArg(params.workspace),
         ...ownerRpcArg(params.ownerUserIdFilter),
     };

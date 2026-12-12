@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { memo, useEffect } from "react";
 import {
   ModelToggleUI,
   nearestReasoningLevelForModel,
@@ -23,7 +23,7 @@ import {
   useWorkspace,
 } from "@/app/contexts/WorkspaceContext";
 import { useOllamaModels } from "@/app/hooks/useOllamaModels";
-import { useConfiguredModels } from "@/app/hooks/useConfiguredModels";
+import { retryConfiguredModels, useConfiguredModels } from "@/app/hooks/useConfiguredModels";
 
 export type { ReasoningLevel };
 
@@ -40,6 +40,7 @@ export function mergeConfiguredModelOptions(
 }
 
 interface Props {
+  openRequest?: number;
   value: string;
   onChange: (id: string) => void;
   /**
@@ -65,7 +66,11 @@ interface Props {
   onReasoningChange?: (level: ReasoningLevel) => void;
 }
 
-export function ModelToggle({
+// While the menu animates closed, re-rendering its items on each composer
+// keystroke queues Radix updates that can hit React's nested update limit
+// and drop input. The composer passes stable props so typing skips this tree.
+export const ModelToggle = memo(function ModelToggle({
+  openRequest,
   value,
   onChange,
   apiKeys,
@@ -81,7 +86,9 @@ export function ModelToggle({
   onReasoningChange,
 }: Props) {
   const ollamaModels = useOllamaModels();
-  const configuredModels = useConfiguredModels();
+  const catalog = useConfiguredModels();
+  const catalogFailed = catalog === null;
+  const configuredModels = catalog ?? [];
   const models = mergeConfiguredModelOptions(configuredModels, [
     ...MODELS,
     ...allRouterModelOptions(routerSelections),
@@ -125,6 +132,7 @@ export function ModelToggle({
   const emptyReason = noModelsReason(apiKeys, routerSelections, inOrganization);
   return (
     <ModelToggleUI
+      openRequest={openRequest}
       value={value}
       onChange={onChange}
       models={availableModels}
@@ -136,13 +144,14 @@ export function ModelToggle({
       modalInput={modalInput}
       toolbar={toolbar}
       triggerClassName={triggerClassName}
-      emptyLabel="No Models"
+      emptyLabel={catalogFailed ? "Couldn’t load models. Retry" : "No Models"}
+      emptyActionLabel={catalogFailed ? "Retry loading configured models" : undefined}
       onEmptyClick={
-        onNoModelsClick ? () => onNoModelsClick(emptyReason) : undefined
+        catalogFailed ? retryConfiguredModels : onNoModelsClick ? () => onNoModelsClick(emptyReason) : undefined
       }
       reasoningLevel={normalizedReasoningLevel}
       onReasoningChange={onReasoningChange}
       reasoningLevels={supportedReasoningLevels}
     />
   );
-}
+});

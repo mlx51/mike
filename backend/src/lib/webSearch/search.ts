@@ -5,6 +5,8 @@ import { SearchApiError } from "./http";
 import { KEYLESS_SEARCH_SERVICES, SEARCH_SERVICES } from "./services";
 import type { SearchService, WebSearchAccount, WebSearchResult } from "./types";
 
+export class WebSearchQueryError extends Error {}
+
 export class WebSearchUnavailableError extends AppError {
     constructor(
         readonly code: "not_configured" | "rejected" | "failed",
@@ -52,20 +54,30 @@ export function createWebSearch(deps: Deps) {
         query: string,
         signal: AbortSignal | undefined,
     ): Promise<WebSearchResult[]> {
+        signal?.throwIfAborted();
+        if (query.length > service.maxQueryChars) {
+            throw new WebSearchQueryError(`Shorten the search query to ${service.maxQueryChars} characters or fewer.`);
+        }
+        if (service.maxQueryWords && query.trim().split(/\s+/).length > service.maxQueryWords) {
+            throw new WebSearchQueryError(`Shorten the search query to ${service.maxQueryWords} words or fewer.`);
+        }
         if (service.requestSpacingMs) {
             await waitForSlot(slotKey, service.requestSpacingMs, signal);
         }
         try {
             return await service.search(
-                query.slice(0, service.maxQueryChars),
+                query,
                 apiKey,
                 { fetch: deps.fetch, signal },
             );
         } catch (error) {
             if (signal?.aborted) throw error;
+            if (error instanceof SearchApiError && error.status === 422 && !error.invalidToken) {
+                throw new WebSearchQueryError("The search service rejected this query. Shorten or rephrase it.");
+            }
             const rejected =
                 error instanceof SearchApiError &&
-                service.rejectedStatuses.includes(error.status);
+                (error.invalidToken || service.rejectedStatuses.includes(error.status));
             throw new WebSearchUnavailableError(rejected ? "rejected" : "failed", {
                 cause: error,
             });

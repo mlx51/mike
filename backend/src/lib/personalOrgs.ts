@@ -12,6 +12,7 @@
 // personal organizations; that reads as "not personal" rather than as a
 // failure.
 
+import { queryFailureCause, selectInBatches, uniqueIds } from "./batchedQuery";
 import type { Db } from "./supabase";
 
 export const PERSONAL_ORG_KIND = "personal";
@@ -67,30 +68,25 @@ export async function teamOrgIdOf(
 }
 
 /**
- * `teamOrgIdOf` for several organizations in one read: those of `orgIds`
+ * `teamOrgIdOf` for several organizations: those of `orgIds`
  * that name a team organization.
  */
 export async function teamOrgIdsAmong(
     db: Db,
     orgIds: (string | null | undefined)[],
 ): Promise<Set<string>> {
-    const ids = [
-        ...new Set(orgIds.filter((id): id is string => typeof id === "string")),
-    ];
-    if (ids.length === 0) return new Set();
-    const { data, error } = await db
-        .from("organizations")
-        .select("id, kind")
-        .in("id", ids);
-    if (error) {
-        if (isMissingPersonalOrgSchema(error)) return new Set(ids);
-        throw new Error("Failed to read the organizations' kinds");
+    const ids = uniqueIds(orgIds);
+    let data: { id: string; kind: string }[];
+    try {
+        data = await selectInBatches("organization kinds", ids, (batch) =>
+            db.from("organizations").select("id, kind").in("id", batch),
+        );
+    } catch (error) {
+        const cause = queryFailureCause(error);
+        if (cause && isMissingPersonalOrgSchema(cause as { code?: string })) return new Set(ids);
+        throw error;
     }
-    const personal = new Set(
-        ((data ?? []) as { id?: string | null }[])
-            .filter(isPersonalOrgRow)
-            .map((row) => row.id),
-    );
+    const personal = new Set(data.filter(isPersonalOrgRow).map((row) => row.id));
     return new Set(ids.filter((id) => !personal.has(id)));
 }
 

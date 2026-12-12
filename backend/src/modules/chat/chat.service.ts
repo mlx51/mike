@@ -2,6 +2,7 @@
 export {
   getAccessibleChat,
 } from "./chat.access";
+export { registerExternalSource } from "./engine/tools/externalSources";
 export { getChatMessages } from "./chat.messages";
 export { preloadDesktopJournal, recoverDesktopChatTurns } from "./chat.desktopJournal";
 export {
@@ -51,6 +52,7 @@ export {
   buildSkillStore,
   attachPriorReasoning,
   createAssistantHistoryLoader,
+  loadChatHistoryRows,
   enrichWithPriorEvents,
   appendAskInputsResponseToAssistantMessage,
   runApprovedConnectorActions,
@@ -84,5 +86,6 @@ export { generateAssistantChatTitle, logChatTitleFailure } from "./chat.title";
 export {
   persistWordDocumentEdits,
   WORD_EDIT_FORMATS,
+  wordOriginalLimit,
   type WordEditApplyMode,
 } from "./engine/wordDocumentEdits";

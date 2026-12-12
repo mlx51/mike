@@ -680,8 +680,8 @@ describe("Google write access", () => {
 });
 
 describe("Gmail and Calendar API behavior", () => {
-  it("reads MIME plain text, skips attachment bytes, and reports truncation", () => {
-    const result = readableMessage(
+  it("reads MIME plain text, skips attachment bytes, and reports truncation", async () => {
+    const result = await readableMessage(
       {
         id: "m",
         payload: {
@@ -698,6 +698,7 @@ describe("Gmail and Calendar API behavior", () => {
           ],
         },
       },
+      "token",
       5,
     );
     expect(result.text).toBe("hello");
@@ -705,9 +706,9 @@ describe("Gmail and Calendar API behavior", () => {
     expect(result.attachments[0].filename).toBe("a.pdf");
     expect(result.attachmentContentsIncluded).toBe(false);
   });
-  it("converts HTML to inert text without fetching remote resources", () => {
+  it("converts HTML to inert text without fetching remote resources", async () => {
     expect(
-      readableMessage({
+      (await readableMessage({
         payload: {
           mimeType: "text/html",
           body: {
@@ -716,7 +717,7 @@ describe("Gmail and Calendar API behavior", () => {
             ).toString("base64url"),
           },
         },
-      }).text,
+      }, "token")).text,
     ).toContain("hello");
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -1164,5 +1165,50 @@ describe("additional Google service regression coverage", () => {
     expect(mime).toContain("From: chosen@example.com");
     for (const word of mime.match(/=\?UTF-8\?B\?[^?]*\?=/g) ?? [])
       expect(word.length).toBeLessThanOrEqual(75);
+  });
+});
+
+describe("Workspace response and address handling", () => {
+  it.each(["josé@empresa.es", "info@münchen.de", "x@example.xn--p1ai"])("allows %s in mail and calendar", (email) => {
+    expect(() => parseWorkspaceTool("gmail_send", { to: [email], subject: "Case", body: "Hello" })).not.toThrow();
+    expect(() => parseWorkspaceTool("google_calendar_create_event", {
+      attendees: [{ email }], summary: "Review", start: { date: "2026-12-12" }, end: { date: "2026-12-13" },
+    })).not.toThrow();
+  });
+
+  it.each(["x@a.org,b@c.org", "a@b@c.org", "a@b.org\r\nBcc: hidden@c.org"])("refuses injected or malformed addresses", (email) => {
+    expect(() => parseWorkspaceTool("gmail_send", { to: [email], subject: "", body: "" })).toThrow();
+  });
+
+  it("requests a Gmail text body stored by attachment id", async () => {
+    fetchMock
+      .mockResolvedValueOnce(json({ id: "m1", payload: { mimeType: "text/plain", filename: "", body: { attachmentId: "a1" } } }))
+      .mockResolvedValueOnce(json({ data: Buffer.from("Contract received").toString("base64url") }));
+    const result = await readWorkspaceTool("gmail", "gmail_read_message", { message_id: "m1" }, "token");
+    expect(result).toMatchObject({ text: "Contract received\n", truncated: false, attachments: [] });
+    expect(String(fetchMock.mock.calls[1][0])).toContain("/messages/m1/attachments/a1");
+  });
+
+  it("does not read nameless attachments marked as attachments", async () => {
+    const result = await readableMessage({
+      id: "m1",
+      payload: {
+        mimeType: "text/plain",
+        headers: [{ name: "Content-Disposition", value: "attachment" }],
+        body: { attachmentId: "a1" },
+      },
+    }, "token");
+    expect(result.attachments).toHaveLength(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes a network failure from an exceeded response limit", async () => {
+    fetchMock.mockRejectedValueOnce(new Error("ECONNRESET"));
+    await expect(readWorkspaceTool("gmail", "gmail_list_labels", {}, "token")).rejects.toThrow(/could not be reached/);
+  });
+
+  it("reports Calendar rate limits in a Google 403", async () => {
+    fetchMock.mockResolvedValueOnce(json({ error: { errors: [{ reason: "rateLimitExceeded" }] } }, 403));
+    await expect(readWorkspaceTool("google-calendar", "google_calendar_list_calendars", {}, "token")).rejects.toThrow(/rate limit/i);
   });
 });

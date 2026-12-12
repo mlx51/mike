@@ -127,3 +127,19 @@ test("Accept & apply supersedes the occupying revisions and lands the edit", asy
     { text: "The Supplier", location: "After", original: "The Suplier" },
   ]);
 });
+
+test("Accept & apply uses the same whole words as replace-all", async ({ addin, page }) => {
+  await addin.mockChatStream([
+    wordEdits(replacementEdit("Bank", "Lender", "Rename the party.", "all")),
+  ]);
+  await addin.gotoTaskpane({
+    documentText: "Bank, Bank, Bank and Banking",
+    existingTrackedChangeOriginals: ["Bank"],
+  });
+  await addin.expectAuthedShell();
+  await page.getByPlaceholder("How can I help?").fill("Replace every Bank");
+  await page.getByRole("button", { name: "Send" }).click();
+  await page.getByRole("button", { name: "Accept & apply" }).click();
+  await expect.poll(async () => (await addin.wordCalls()).acceptedChanges).toHaveLength(3);
+  await expect.poll(async () => (await addin.wordCalls()).trackedChanges).toHaveLength(3);
+});

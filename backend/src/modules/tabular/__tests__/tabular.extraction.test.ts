@@ -51,7 +51,7 @@ vi.mock("../../../lib/observability/sentry", async (importOriginal) => ({
 import { ExtractionParseError } from "../../../lib/extraction/failure";
 import { AppError } from "../../../lib/appError";
 import { diagnosticErrorTags } from "../../../lib/observability/sentryPrivacy";
-import { runExtractionJob } from "../tabular.extraction";
+import { markExtractionFailed, runExtractionJob } from "../tabular.extraction";
 import { makeFakeDb, type FakeDbSpec } from "./fakeDb";
 
 const REVIEW_ID = "11111111-1111-4111-8111-111111111111";
@@ -111,6 +111,28 @@ afterEach(() => {
 });
 
 describe("runExtractionJob", () => {
+    it("keeps the stamp on a failed read so the queue can retry", async () => {
+        const error = { message: "db offline" };
+        const fake = reviewDb({ tables: { tabular_reviews: { data: null, error } } });
+        await expect(run(fake.db, GENERATION_ID)).rejects.toMatchObject({ cause: error });
+        expect(fake.calls.some((call) => call.op === "update")).toBe(false);
+    });
+
+    it("still settles a deleted review", async () => {
+        const fake = reviewDb({ tables: { tabular_reviews: { data: null, error: null } } });
+        await expect(run(fake.db)).resolves.toBeUndefined();
+        expect(service.extractRowColumns).not.toHaveBeenCalled();
+    });
+
+    it("reports a failed cell read during terminal cleanup", async () => {
+        const error = { message: "db offline" };
+        const fake = reviewDb({ tables: { tabular_cells: { data: null, error } } });
+        await expect(markExtractionFailed(
+            { reviewId: REVIEW_ID, rowId: ROW_ID, userId: "user-1" },
+            { db: fake.db, publish: vi.fn() },
+        )).rejects.toMatchObject({ cause: error });
+    });
+
     it("names the operation by what the job fills: a row, or one cell", async () => {
         service.extractRowColumns.mockResolvedValue({
             processed: [],

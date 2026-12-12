@@ -167,14 +167,24 @@ export function deduplicateToolCalls(
   });
 }
 
+export type ToolDeclarations = readonly { name: string; inputSchema?: unknown }[];
+
+function toolProperties(tools: ToolDeclarations, name: string) {
+  const schema = tools.find((tool) => tool.name === name)?.inputSchema as
+    | { properties?: Record<string, { type?: unknown }> }
+    | undefined;
+  return schema?.properties;
+}
+
 export function parseTextToolCalls(
   text: string,
   iteration: number,
+  tools: ToolDeclarations = [],
 ): NormalizedToolCall[] {
-  const dsmlCalls = parseDsmlToolCalls(text, iteration);
+  const dsmlCalls = parseDsmlToolCalls(text, iteration, tools);
   if (dsmlCalls.length) return deduplicateToolCalls(dsmlCalls);
   if (
-    !/<(?:tool_call|toolcall)\b|<\|tool_call(?:_start)?\|>|<function(?:=|\s+name=)|(?:^|\n)\s*(?:tool|function|name)\s*[:=]/i.test(
+    !/<(?:tool_call|toolcall)\b|<\|tool_call(?:_start)?\|>|<function(?:=|\s+name=)/i.test(
       text,
     )
   )
@@ -194,7 +204,7 @@ export function parseTextToolCalls(
   }
 
   const calls = bodies.flatMap((body, bodyIndex): NormalizedToolCall[] => {
-    const xmlStyleCall = parseXmlStyleToolCall(body, iteration, bodyIndex);
+    const xmlStyleCall = parseXmlStyleToolCall(body, iteration, bodyIndex, tools);
     if (xmlStyleCall) return [xmlStyleCall];
     try {
       const candidate = normalizeQwenToolMapSyntax(extractJsonCandidate(body));
@@ -254,13 +264,13 @@ export function parseTextToolCalls(
         });
       }
       throw new Error(
-        "The local model returned a tool call that Mike could not recover. Retry the request or use the deterministic Trademark Monitor mode.",
+        "The local model returned a tool call that Mike could not recover. Retry the request.",
       );
     }
   });
   if (!calls.length) {
     throw new Error(
-      "The local model did not identify an executable tool. Retry the request or use the deterministic Trademark Monitor mode.",
+      "The local model did not identify an executable tool. Retry the request.",
     );
   }
   return deduplicateToolCalls(calls);
@@ -269,6 +279,7 @@ export function parseTextToolCalls(
 export function parseDsmlToolCalls(
   value: string,
   iteration: number,
+  tools: ToolDeclarations = [],
 ): NormalizedToolCall[] {
   if (!/<[｜|]DSML[｜|]invoke\b/i.test(value)) return [];
   const calls: NormalizedToolCall[] = [];
@@ -276,10 +287,11 @@ export function parseDsmlToolCalls(
     /<[｜|]DSML[｜|]invoke\s+name=["']?([^>"'\s]+)["']?\s*>([\s\S]*?)<\/[｜|]DSML[｜|]invoke\s*>/gi;
   for (const [index, invoke] of [...value.matchAll(invokePattern)].entries()) {
     const input: Record<string, unknown> = {};
+    const properties = toolProperties(tools, invoke[1]);
     const parameterPattern =
       /<[｜|]DSML[｜|]parameter\s+name=["']?([^>"'\s]+)["']?(?:\s+[^>]*)?>([\s\S]*?)<\/[｜|]DSML[｜|]parameter\s*>/gi;
     for (const parameter of invoke[2].matchAll(parameterPattern)) {
-      input[parameter[1]] = parseToolScalar(parameter[2]);
+      input[parameter[1]] = parseToolScalar(parameter[2], properties?.[parameter[1]]?.type);
     }
     calls.push({
       id: `call_text_${iteration}_dsml_${index}`,
@@ -288,57 +300,6 @@ export function parseDsmlToolCalls(
     });
   }
   return calls;
-}
-
-export function collapseTrademarkOwnerCalls(
-  calls: NormalizedToolCall[],
-): NormalizedToolCall[] {
-  const groups = new Map<string, NormalizedToolCall[]>();
-  for (const call of calls) {
-    if (
-      !call.name.startsWith("mcp_") ||
-      !/tm_search_trademarks/i.test(call.name) ||
-      typeof call.input.owner_name !== "string" ||
-      !call.input.owner_name.trim()
-    ) {
-      continue;
-    }
-    const group = groups.get(call.name) ?? [];
-    group.push(call);
-    groups.set(call.name, group);
-  }
-  if (![...groups.values()].some((group) => group.length > 1)) return calls;
-
-  const collapsed = new Set<NormalizedToolCall>();
-  const replacements = new Map<string, NormalizedToolCall>();
-  for (const [name, group] of groups) {
-    if (group.length < 2) continue;
-    const first = group[0];
-    const ownerNames = group
-      .map((call) => String(call.input.owner_name).trim())
-      .filter(Boolean);
-    replacements.set(name, {
-      id: first.id,
-      name,
-      input: {
-        ...first.input,
-        owner_name: undefined,
-        owner_names: ownerNames,
-      },
-    });
-    group.forEach((call) => collapsed.add(call));
-  }
-  return calls.flatMap((call) => {
-    if (!collapsed.has(call)) return [call];
-    const replacement = replacements.get(call.name);
-    if (!replacement || replacement.id !== call.id) return [];
-    const input = Object.fromEntries(
-      Object.entries(replacement.input).filter(
-        ([, value]) => value !== undefined,
-      ),
-    );
-    return [{ ...replacement, input }];
-  });
 }
 
 function parseLooseTextToolCall(
@@ -385,15 +346,17 @@ function parseXmlStyleToolCall(
   value: string,
   iteration: number,
   bodyIndex: number,
+  tools: ToolDeclarations,
 ): NormalizedToolCall | null {
   const functionMatch = value.match(
     /<function(?:=|\s+name=["'])([^>"'\s]+)["']?\s*>/i,
   );
   if (!functionMatch) return null;
   const input: Record<string, unknown> = {};
+  const properties = toolProperties(tools, functionMatch[1]);
   const fieldPattern = /<([a-zA-Z_][\w.-]*)>\s*([\s\S]*?)\s*<\/\1>/g;
   for (const match of value.matchAll(fieldPattern)) {
-    input[match[1]] = parseToolScalar(match[2]);
+    input[match[1]] = parseToolScalar(match[2], properties?.[match[1]]?.type);
   }
   return {
     id: `call_text_${iteration}_${bodyIndex}_xml`,
@@ -402,16 +365,17 @@ function parseXmlStyleToolCall(
   };
 }
 
-export function parseToolScalar(value: string): unknown {
+function parseToolScalar(value: string, type: unknown): unknown {
   const trimmed = value.trim();
-  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)) {
+  if ((type === "number" || type === "integer") && /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)) {
     const number = Number(trimmed);
     if (Number.isFinite(number)) return number;
   }
-  if (/^true$/i.test(trimmed)) return true;
-  if (/^false$/i.test(trimmed)) return false;
-  if (/^(?:null|none)$/i.test(trimmed)) return null;
-  if (/^[\[{]/.test(trimmed)) {
+  if (type === "boolean" && /^(?:true|false)$/i.test(trimmed)) {
+    return trimmed.toLowerCase() === "true";
+  }
+  if (type === "null" && /^(?:null|none)$/i.test(trimmed)) return null;
+  if ((type === "object" || type === "array") && /^[\[{]/.test(trimmed)) {
     try {
       return JSON.parse(jsonrepair(trimmed));
     } catch {
@@ -463,4 +427,55 @@ export function extractJsonCandidate(value: string): string {
     }
   }
   return cleaned.slice(start);
+}
+
+export function collapseTrademarkOwnerCalls(
+  calls: NormalizedToolCall[],
+): NormalizedToolCall[] {
+  const groups = new Map<string, NormalizedToolCall[]>();
+  for (const call of calls) {
+    if (
+      !call.name.startsWith("mcp_") ||
+      !/tm_search_trademarks/i.test(call.name) ||
+      typeof call.input.owner_name !== "string" ||
+      !call.input.owner_name.trim()
+    ) {
+      continue;
+    }
+    const group = groups.get(call.name) ?? [];
+    group.push(call);
+    groups.set(call.name, group);
+  }
+  if (![...groups.values()].some((group) => group.length > 1)) return calls;
+
+  const collapsed = new Set<NormalizedToolCall>();
+  const replacements = new Map<string, NormalizedToolCall>();
+  for (const [name, group] of groups) {
+    if (group.length < 2) continue;
+    const first = group[0];
+    const ownerNames = group
+      .map((call) => String(call.input.owner_name).trim())
+      .filter(Boolean);
+    replacements.set(name, {
+      id: first.id,
+      name,
+      input: {
+        ...first.input,
+        owner_name: undefined,
+        owner_names: ownerNames,
+      },
+    });
+    group.forEach((call) => collapsed.add(call));
+  }
+  return calls.flatMap((call) => {
+    if (!collapsed.has(call)) return [call];
+    const replacement = replacements.get(call.name);
+    if (!replacement || replacement.id !== call.id) return [];
+    const input = Object.fromEntries(
+      Object.entries(replacement.input).filter(
+        ([, value]) => value !== undefined,
+      ),
+    );
+    return [{ ...replacement, input }];
+  });
 }

@@ -2,12 +2,11 @@
 
 import { nextRevealLength } from "./tabularReveal";
 
+import { withoutMarkdownNode } from "../assistant/message/messageStyles";
 import { useMarkdownCheckpoint } from "../assistant/message/markdownCheckpoint";
-import { createCitationPreprocessor } from "../assistant/message/citationPreprocessor";
-import { preprocessCitations } from "../assistant/message/citationUtils";
+import { rehypeCitations } from "../assistant/message/citationPreprocessor";
 import {
     memo,
-    useMemo,
     useCallback,
     useEffect,
     useLayoutEffect,
@@ -164,7 +163,7 @@ interface Props {
     placement?: "inline" | "sheet";
     reviewTitle?: string | null;
     projectName?: string | null;
-    onCitationClick: (colIdx: number, rowIdx: number) => void;
+    onCitationClick: (citation: TRCitationAnnotation) => void;
     initialChatId?: string | null;
     onChatIdChange?: (chatId: string | null) => void;
     /**
@@ -197,17 +196,13 @@ function TRAssistantMessage({
     onCitationClick,
 }: {
     msg: TRMessage;
-    onCitationClick: (colIdx: number, rowIdx: number) => void;
+    onCitationClick: (citation: TRCitationAnnotation) => void;
 }) {
     const annotations = msg.annotations ?? EMPTY_TR_ANNOTATIONS;
-    const citationsList: TRCitationAnnotation[] = [];
     const events = msg.events ?? [];
     const lastContentIndex = events.findLastIndex(event => event.type === "content");
     const lastContent = events[lastContentIndex];
     const {richText, plainTail} = useMarkdownCheckpoint(lastContent?.type === "content" ? lastContent.text : "", !!msg.isStreaming && lastContentIndex === events.length - 1);
-    const processCitations = useMemo(() => createCitationPreprocessor(preprocessCitations<TRCitationAnnotation>), []);
-    const processedTexts = events.map((event, index) => event.type === "content"
-        ? processCitations(index, index === lastContentIndex ? richText : event.text, annotations, citationsList) : "");
 
     // Group consecutive non-content events together so they share a single
     // PreResponseWrapper. Content events render between wrappers.
@@ -244,7 +239,7 @@ function TRAssistantMessage({
     const openCitedCell = ({ ref }: { ref: number }) => {
         const cell = annotations.find((annotation) => annotation.ref === ref);
         return cell
-            ? () => onCitationClick(cell.col_index, cell.row_index)
+            ? () => onCitationClick(cell)
             : undefined;
     };
 
@@ -318,7 +313,7 @@ function TRAssistantMessage({
                     {groups.map((g, gIdx) => {
                         if (g.kind === "content") {
                             return <div key={g.index}>
-                                <TRMarkdown text={processedTexts[g.index]} citationsList={citationsList} onCitationClick={onCitationClick} />
+                                <TRMarkdown text={g.index === lastContentIndex ? richText : g.event.text} citationsList={annotations} onCitationClick={onCitationClick} />
                                 {g.index === lastContentIndex && plainTail && <span className="whitespace-pre-wrap">{plainTail}</span>}
                             </div>;
                         }
@@ -364,7 +359,7 @@ function TRAssistantMessage({
 const TRMarkdown = memo(function TRMarkdown({text, citationsList, onCitationClick}: {
     text: string;
     citationsList: TRCitationAnnotation[];
-    onCitationClick: (column: number, row: number) => void;
+    onCitationClick: (citation: TRCitationAnnotation) => void;
 }) {
     return (
         <div
@@ -372,43 +367,37 @@ const TRMarkdown = memo(function TRMarkdown({text, citationsList, onCitationClic
         >
             <ReactMarkdown
                 remarkPlugins={[remarkGfm]}
+                rehypePlugins={[rehypeCitations(citationsList)]}
                 components={{
-                    p: ({ node, ...props }) => (
-                        <p className="mb-2 leading-6" {...props} />
+                    p: (props) => (
+                        <p className="mb-2 leading-6" {...withoutMarkdownNode(props)} />
                     ),
-                    ul: ({ node, ...props }) => (
+                    ul: (props) => (
                         <ul
                             className="list-disc list-outside mb-2 pl-4"
-                            {...props}
+                            {...withoutMarkdownNode(props)}
                         />
                     ),
-                    ol: ({ node, ...props }) => (
+                    ol: (props) => (
                         <ol
                             className="list-decimal list-outside mb-2 pl-4"
-                            {...props}
+                            {...withoutMarkdownNode(props)}
                         />
                     ),
-                    li: ({ node, ...props }) => (
-                        <li className="mb-0.5 leading-6" {...props} />
+                    li: (props) => (
+                        <li className="mb-0.5 leading-6" {...withoutMarkdownNode(props)} />
                     ),
-                    strong: ({ node, ...props }) => (
-                        <strong className="font-semibold" {...props} />
+                    strong: (props) => (
+                        <strong className="font-semibold" {...withoutMarkdownNode(props)} />
                     ),
-                    code: ({ children }) => {
-                        const codeText = String(children);
-                        const citMatch = codeText.match(/^§(\d+)§$/);
-                        if (citMatch) {
-                            const idx = parseInt(citMatch[1]);
-                            const cit = citationsList[idx];
+                    code: ({ children, node }) => {
+                        const ref = node?.properties.dataCitationRef;
+                        if (typeof ref === "number") {
+                            const cit = citationsList.find((item) => item.ref === ref);
                             if (cit) {
                                 return (
                                     <CitationPillUI
-                                        onClick={() =>
-                                            onCitationClick(
-                                                cit.col_index,
-                                                cit.row_index,
-                                            )
-                                        }
+                                        onClick={() => onCitationClick(cit)}
                                         title={`${cit.col_name} · ${cit.doc_name.replace(/\.[^.]+$/, "")}`}
                                         className="mx-0.5 align-super"
                                     >
@@ -440,7 +429,7 @@ export const TRMessageBubble = memo(function MessageBubble({
     onCitationClick,
 }: {
     msg: TRMessage;
-    onCitationClick: (colIdx: number, rowIdx: number) => void;
+    onCitationClick: (citation: TRCitationAnnotation) => void;
 }) {
     if (msg.role === "user") {
         return (

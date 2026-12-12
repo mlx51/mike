@@ -1,6 +1,7 @@
+import { tableDb } from "../../../__tests__/helpers/tableDb";
 import { expect, it, vi } from "vitest";
 vi.mock("../../../lib/storage", () => ({}));
-import { loadProjectDirectoryChildren } from "../projects.crud";
+import { loadProjectDirectoryChildren, getProjectsOverview } from "../projects.crud";
 import type { Db } from "../../../lib/supabase";
 it("retrieves every child under a low gateway cap with bounded ID filters and keyset pages", async () => {
     const rows = Array.from({ length: 150 }, (_, n) => ({ id: String(n).padStart(4, "0"), project_id: `p${n % 75}` }));
@@ -14,4 +15,13 @@ it("retrieves every child under a low gateway cap with bounded ID filters and ke
     const result = await loadProjectDirectoryChildren(db, "documents", Array.from({ length: 75 }, (_, n) => `p${n}`));
     expect(result.data).toEqual(rows);
     expect(batches.every(batch => batch.length <= 50)).toBe(true);
+});
+
+it("reads the complete legacy picker before filtering to a workspace", async () => {
+    const { db } = tableDb({ projects: Array.from({ length: 1001 }, (_, i) => ({
+        id: String(i).padStart(4, "0"), access_scope: "private", org_id: i < 1000 ? "other" : "org",
+    })) });
+    db.rpc = (() => db.from("projects").select("*")) as unknown as Db["rpc"];
+    const result = await getProjectsOverview(db, { userId: "u", includeDocuments: false, workspace: "org" });
+    expect(result).toMatchObject({ ok: true, data: [{ id: "1000" }] });
 });

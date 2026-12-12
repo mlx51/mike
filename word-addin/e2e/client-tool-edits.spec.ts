@@ -407,6 +407,21 @@ test("persists tool edits through the canonical edit rows", async ({
   });
 });
 
+test("a standby pane never applies quoted prose from a tool-enabled turn", async ({ addin, page }) => {
+  await addin.mockChatStream(
+    ["The other pane handled this change.\n\n", wordEdits(replacementEdit(ORIGINAL, REPLACEMENT, "Duplicate."))],
+    { chatId: CHAT_ID, assistantMessageId: ASSISTANT_MESSAGE_ID, clientTools: true },
+  );
+  await addin.gotoTaskpane({ documentText: ORIGINAL });
+  await addin.expectAuthedShell();
+  await chooseApplyMode(page, "Edit");
+  await page.getByPlaceholder("How can I help?").fill("Fix the supplier typo");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("The other pane handled this change.")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Stop" })).toHaveCount(0);
+  expect((await addin.wordCalls()).trackedChanges).toHaveLength(0);
+});
+
 test("ignores an <EDITS> block in the prose once a tool call has arrived", async ({
   addin,
   page,

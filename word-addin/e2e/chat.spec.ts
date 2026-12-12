@@ -820,6 +820,7 @@ test("a Save As copy of the document mints a fresh chat identity", async ({
   await addin.gotoTaskpane({
     documentUrl: "C:/Users/e2e/Demo Contract (Copy).docx",
   });
+  await page.getByRole("button", { name: "This is a copy" }).click();
   await addin.expectAuthedShell();
 
   await page.getByPlaceholder("How can I help?").fill("Second question");
@@ -2498,3 +2499,100 @@ test("plain prose answers offer no document mutation controls", async ({
   await expect(page.getByRole("button", { name: "Reject all" })).toHaveCount(0);
   expect((await addin.wordCalls()).trackedChanges).toEqual([]);
 });
+
+test("a renamed original preserves chat identity and replay settings", async ({ addin, page }) => {
+  await addin.gotoTaskpane({ documentText: "Moved contract" });
+  await addin.expectAuthedShell();
+  const { settings } = await addin.wordDocument();
+  const anchors = { version: 1, anchors: {} };
+  await addin.setWordDocumentSetting("mike.wordEditAnchors.v1", anchors);
+  await addin.setWordDocumentSetting("mike.wordAppliedEdits.v1", ["example"]);
+  await addin.gotoTaskpane({ documentUrl: "C:/Users/e2e/Contracts/Renamed.docx" });
+  await page.getByRole("button", { name: "I moved or renamed it" }).click();
+  await addin.expectAuthedShell();
+  expect((await addin.wordDocument()).settings).toMatchObject({
+    "mike.word.documentId.v1": settings["mike.word.documentId.v1"],
+    "mike.word.documentUrl.v1": "c:/users/e2e/contracts/renamed.docx",
+    "mike.wordEditAnchors.v1": anchors,
+    "mike.wordAppliedEdits.v1": ["example"],
+  });
+});
+
+test("picker searches beyond loaded library and project rows", async ({ addin, page }) => {
+  const target = { id: "target", filename: "Zebra.docx", file_type: "docx" };
+  await page.route("**/library/files?*", route => {
+    const params = new URL(route.request().url()).searchParams;
+    const search = params.get("search") === "Zebra" && params.get("view") === "search";
+    return route.fulfill({ json: {
+      folders: [],
+      documents: search ? [target] : Array.from({ length: 40 }, (_, i) => ({ id: String(i), filename: `File ${i}` })),
+      documentsHasMore: !search && !params.has("offset"),
+    } });
+  });
+  await page.route("**/projects?*", route => {
+    const params = new URL(route.request().url()).searchParams;
+    const search = params.get("search") === "Zebra" && params.get("view") === "directory-search";
+    return route.fulfill({ json: search ? [{ id: "p", name: "Contract project", documents: [target] }] : [] });
+  });
+  await addin.gotoTaskpane();
+  await addin.expectAuthedShell();
+  await page.getByRole("button", { name: "Add documents" }).click();
+  await page.getByRole("menuitem", { name: "Web files" }).click();
+  const picker = page.getByRole("dialog", { name: "Add Documents" });
+  await picker.getByPlaceholder("Search...").fill("Zebra");
+  await expect(picker.getByText("Zebra.docx")).toBeVisible();
+  await picker.getByRole("button", { name: "Projects" }).click();
+  await picker.getByText("Contract project").click();
+  await expect(picker.getByText("Zebra.docx")).toBeVisible();
+});
+
+for (const source of ["Desktop Files", "Web files"]) {
+  test(`keeps both upload warnings and one successful attachment via ${source}`, async ({
+    addin,
+    page,
+  }) => {
+    await addin.mockApiJson("GET", "**/library/files?*", { documents: [], folders: [] });
+    type FileEntry = { client_id: string; filename: string };
+    let files: FileEntry[] = [];
+    await page.route("**/upload-sessions", async (route) => {
+      files = route.request().postDataJSON().files;
+      await route.fulfill({ json: {
+        session: { id: "batch", status: "pending_upload" },
+        files: files.map((file) => ({
+          ...file,
+          id: file.client_id,
+          status: "pending_upload",
+          upload: { method: "PUT", url: `https://storage.test/${file.client_id}`, headers: {} },
+        })),
+      } });
+    });
+    await page.route("https://storage.test/**", (route) => route.fulfill({ status: 200 }));
+    await page.route("**/upload-sessions/batch/files/*/complete", (route) =>
+      route.fulfill({ json: { session: { id: "batch", status: "processing" }, files: [] } }));
+    await page.route("**/upload-sessions/batch", (route) => route.fulfill({ json: {
+      session: { id: "batch", status: "completed" },
+      files: files.map((file) => file.filename === "valid.pdf"
+        ? { ...file, status: "completed", result: { id: "valid", filename: file.filename, file_type: "pdf" } }
+        : { ...file, status: "error", error_code: "invalid_pdf_file" }),
+    } }));
+    await addin.gotoTaskpane({ documentText: "Current Word document" });
+    await addin.expectAuthedShell();
+    const modal = page.getByRole("dialog", { name: "Add Documents" });
+    if (source === "Web files") {
+      await page.getByRole("button", { name: "Add documents" }).click();
+      await page.getByRole("menuitem", { name: source }).click();
+    }
+    const input = source === "Web files"
+      ? modal.getByLabel("Upload documents")
+      : page.getByLabel("Upload desktop files");
+    await input.setInputFiles(["unsupported.txt", "broken.pdf", "valid.pdf"].map((name) => ({
+      name,
+      mimeType: name.endsWith("pdf") ? "application/pdf" : "text/plain",
+      buffer: Buffer.from("sample"),
+    })));
+    await expect(page.getByText(/(?:Unsupported files|Only PDF).*broken.pdf is not a valid PDF/)).toBeVisible();
+    expect(files.map((file) => file.filename)).toEqual(["broken.pdf", "valid.pdf"]);
+    if (source === "Web files") await modal.getByRole("button", { name: "Confirm" }).click();
+    await expect(page.getByRole("button", { name: "Remove document valid.pdf" })).toHaveCount(1);
+  });
+}

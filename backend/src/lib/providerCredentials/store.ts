@@ -1,3 +1,4 @@
+import { log } from "../log";
 import type { ApiKeyProvider, ApiKeyOwner, SettingsApiKeyProvider, ApiKeyStatus } from "./types";
 export type {
     ApiKeyProvider,
@@ -187,11 +188,44 @@ const KEY_SALT = "mike-user-api-keys-v1";
 // fixed for the process lifetime, so cache the derived key per pair.
 const derivedKeys = new Map<string, Buffer>();
 
+let missingSecret: AppError | undefined;
+
+function reportMissingSecret(): AppError {
+    if (!missingSecret) {
+        missingSecret = Object.assign(
+            new AppError("configuration.encryption_secret_missing", "USER_API_KEYS_ENCRYPTION_SECRET is not configured"),
+            { code: "configuration_invalid", configurationFields: ["USER_API_KEYS_ENCRYPTION_SECRET"] },
+        );
+        reportError(missingSecret, { level: "warning", tags: { component: "provider-credentials" } });
+        console.warn("[provider-credentials] Restore USER_API_KEYS_ENCRYPTION_SECRET to use stored API keys.");
+    }
+    return missingSecret;
+}
+
+// Production requires the secret at startup. Local installs can omit it
+// until they store a key. Check for a row without loading encrypted values.
+export async function checkStoredKeyConfiguration(db?: Db): Promise<void> {
+    if (process.env.USER_API_KEYS_ENCRYPTION_SECRET) return;
+    try {
+        const client = db ?? createServerSupabase();
+        const signal = AbortSignal.timeout(5_000);
+        for (const { table } of Object.values(OWNER_TABLE)) {
+            const { data, error } = await client.from(table).select("provider").limit(1).abortSignal(signal);
+            if (error) {
+                log.warn("user-api-keys", "Could not check for stored keys at startup", error);
+            } else if (data?.length) {
+                reportMissingSecret();
+                return;
+            }
+        }
+    } catch (error) {
+        log.warn("user-api-keys", "Could not check for stored keys at startup", error);
+    }
+}
+
 function encryptionKey(): Buffer {
     const secret = process.env.USER_API_KEYS_ENCRYPTION_SECRET;
-    if (!secret) {
-        throw Object.assign(new AppError("configuration.encryption_secret_missing", "USER_API_KEYS_ENCRYPTION_SECRET is not configured"), { code: "configuration_invalid", configurationFields: ["USER_API_KEYS_ENCRYPTION_SECRET"] });
-    }
+    if (!secret) throw reportMissingSecret();
     const cacheKey = `${KEY_SALT}:${secret}`;
     const cached = derivedKeys.get(cacheKey);
     if (cached) return cached;
@@ -228,6 +262,7 @@ function decrypt(row: EncryptedKeyRow): string | null {
         ]);
         return decrypted.toString("utf8");
     } catch (err) {
+        if (missingSecret && err === missingSecret) return null;
         reportError(err, { tags: { operation: "credentials.decrypt", component: "provider-credentials" } });
         logError("user-api-keys", err, {
             detail: "failed to decrypt stored key",
@@ -263,7 +298,7 @@ export async function getApiKeyStatusFor(
     db: Db = createServerSupabase(),
 ): Promise<ApiKeyStatus> {
     const status = envApiKeyStatus();
-    overlayStatusRows(status, await loadStatusRows(owner, db), owner.kind);
+    overlayStatusRows(status, await loadKeyRows(owner, db), owner.kind);
     if (owner.kind === "user")
         overlayCourtListenerStatus(
             status,
@@ -292,25 +327,10 @@ export async function getEffectiveApiKeyStatus(
     );
     overlayStatusRows(
         status,
-        await loadStatusRows(orgKeyOwner(orgId), db),
+        await loadKeyRows(orgKeyOwner(orgId), db),
         "org",
     );
     return status;
-}
-
-type StatusRow = { provider: unknown; settings: unknown; enabled: unknown };
-
-async function loadStatusRows(owner: ApiKeyOwner, db: Db): Promise<StatusRow[]> {
-    const { table, column } = OWNER_TABLE[owner.kind];
-    const { data, error } = await db
-        .from(table)
-        .select("provider, settings, enabled")
-        .eq(column, owner.id);
-    if (error) {
-        if (owner.kind === "org" && isMissingOrgKeySchema(error)) return [];
-        throw error;
-    }
-    return (data ?? []) as StatusRow[];
 }
 
 /** The deployment's own keys, as a status: what sits under every owner. */
@@ -369,7 +389,7 @@ function envApiKeyStatus(): ApiKeyStatus {
 /** Lay one owner's saved rows over `status`, in place (see overlayKeyRows). */
 function overlayStatusRows(
     status: ApiKeyStatus,
-    rows: StatusRow[],
+    rows: EncryptedKeyRow[],
     kind: ApiKeyOwner["kind"],
 ): void {
     for (const row of rows) {
@@ -380,9 +400,10 @@ function overlayStatusRows(
         // for the provider does not describe the key that will run.
         if (isSettingsApiKeyProvider(provider))
             delete (status.settings as Record<string, unknown>)[provider];
-        if (row.enabled === false) {
+        if (row.enabled !== false && !decrypt(row)?.trim()) {
             status[provider] = false;
-            status.sources[provider] = kind;
+            status.sources[provider] = null;
+            continue;
         }
         if (isSettingsApiKeyProvider(provider)) {
             // A saved key without a valid setting cannot be used; report it
@@ -540,30 +561,22 @@ function overlayKeyRows(
             if (isSettingsApiKeyProvider(provider)) providerSettings[provider] = null;
             continue;
         }
-        const savedKey = decrypt(row)?.trim() || null;
-        if (!savedKey) continue;
+        const savedKey = decrypt(row)?.trim();
+        const settings = isSettingsApiKeyProvider(provider)
+            ? normalizeProviderSettings(provider, row.settings)
+            : {};
         apiKeys.disabledProviders = without(apiKeys.disabledProviders, provider);
         apiKeys.unusableProviders = without(apiKeys.unusableProviders, provider);
-        if (isSettingsApiKeyProvider(provider)) {
-            // The saved key replaces the underlying key AND setting, so it
-            // never runs against the operator's region or resource.
-            const settings = normalizeProviderSettings(provider, row.settings);
-            if (!settings) {
-                // The saved key is unusable without its setting, and the
-                // pair beneath must not quietly take its place: drop both
-                // and mark the provider so cloudProviders.ts does not fall
-                // back to the deployment's credentials either.
-                apiKeys[provider] = null;
-                delete keySources[provider];
-                providerSettings[provider] = null;
-                apiKeys.unusableProviders = [
-                    ...(apiKeys.unusableProviders ?? []),
-                    provider,
-                ];
-                continue;
-            }
-            Object.assign(providerSettings, settings);
+        // A saved key replaces the underlying key and setting together, even
+        // when it cannot be decrypted. Never fall back to another account.
+        if (!savedKey || !settings) {
+            apiKeys[provider] = null;
+            delete keySources[provider];
+            if (isSettingsApiKeyProvider(provider)) providerSettings[provider] = null;
+            apiKeys.unusableProviders = [...(apiKeys.unusableProviders ?? []), provider];
+            continue;
         }
+        Object.assign(providerSettings, settings);
         apiKeys[provider] = savedKey;
         keySources[provider] = kind;
     }

@@ -8,10 +8,12 @@ import { createHash, randomBytes } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { isDevelopmentBuild } from "./buildMode";
 import {
   flushSentry,
   markErrorHandled,
   reportError,
+  sourceRunIsInstall,
 } from "./observability/sentry";
 
 export interface LifecycleEffects {
@@ -226,7 +228,10 @@ export async function failBoot(
   effects: LifecycleEffects = processEffects,
 ): Promise<void> {
   const record = effects.bootReports?.failed(err, stage);
-  if (record?.repeat) {
+  const localPortConflict = stage === "listen" && err instanceof Error &&
+    (err as NodeJS.ErrnoException).code === "EADDRINUSE" &&
+    isDevelopmentBuild() && !sourceRunIsInstall(process.env);
+  if (record?.repeat || localPortConflict) {
     // Handled, so the console bridge does not file the log line below.
     markErrorHandled(err);
   } else {

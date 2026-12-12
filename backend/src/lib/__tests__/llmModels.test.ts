@@ -350,8 +350,10 @@ describe("resolveModel for account-specific providers", () => {
 });
 
 describe("reasoningLevelsForModel", () => {
-    it("recognizes Claude behind Vertex and Foundry ids", () => {
+    it("recognizes Claude behind router, Vertex and Foundry ids", () => {
         for (const model of [
+            "openrouter/anthropic/claude-fable-5.1",
+            "vercel/anthropic/claude-opus-5.5",
             "vertex/claude-opus-5-5@20260101",
             "vertex/claude-opus-5-5",
             "azure-foundry/claude-opus-5-5",
@@ -400,8 +402,24 @@ describe("reasoningLevelsForModel", () => {
 
     it("normalizes stale levels to the nearest supported value", () => {
         expect(normalizeReasoningLevelForModel("gemini-3.7-flash", "max")).toBe(
-            "xhigh",
+            "high",
         );
+        expect(normalizeReasoningLevelForModel("gemini-3.8-flash", "none")).toBe(
+            "low",
+        );
+    });
+
+    it("offers Gemini 3 only the levels it acts on, on every route", () => {
+        for (const id of [
+            "gemini-3.8-flash",
+            "gemini-3.1-pro-preview",
+            "gemini-3.5-flash-lite",
+            "vertex/gemini-3.8-flash",
+            "vercel/google/gemini-3.8-flash",
+            "openrouter/google/gemini-3.1-pro-preview",
+        ]) {
+            expect(reasoningLevelsForModel(id)).toEqual(["low", "medium", "high"]);
+        }
     });
 });
 

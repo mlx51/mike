@@ -121,6 +121,7 @@ describe("project chat document context", () => {
       (key) => context.docIndex[key].document_id === "attachment",
     )!;
     expect(context.folderPaths.get(projectLabel)).toBe("Drafts");
+    expect(context.docStore.get(projectLabel)?.folder_path).toBe("Drafts");
     expect(context.docStore.get(attachmentLabel)).toMatchObject({
       storage_path: "files/attachment.pdf",
       filename: "attachment.pdf",

@@ -26,6 +26,7 @@ import { reportFault,
     UserVisibleError,
     notifyError,
 } from "@/app/lib/userFacingError";
+import { SUPPORTED_DOCUMENT_ACCEPT } from "@/app/lib/documentUploadValidation";
 import { resolveDocumentViewType } from "@/app/lib/documentViewType";
 import { textLayerNotice } from "@/app/lib/textLayerWarning";
 import {
@@ -244,7 +245,6 @@ export function DocumentSidePanel({
 
     const activeDoc = doc;
     const documentId = activeDoc.id;
-    const newVersionAccept = ".pdf,.docx,.doc,.xlsx,.xlsm,.xls,.pptx,.ppt";
     // Latest first: by version number, then by upload time.
     const orderedVersions = [...versions].sort(
         (a, b) =>
@@ -288,11 +288,6 @@ export function DocumentSidePanel({
         selectedVersion?.version_number ?? doc.active_version_number ?? null;
     const selectedUploadedAt = selectedVersion?.created_at ?? doc.created_at;
     const selectedExtension = filenameExtension(selectedFilename);
-    const replaceFileType = replaceTargetVersion
-        ? fileTypeForVersion(replaceTargetVersion, selectedFileType)
-        : selectedFileType;
-    const replaceVersionAccept =
-        replaceFileType === "pdf" ? ".pdf" : ".docx,.doc";
     const ownerLabel =
         doc.owner_display_name?.trim() || doc.owner_email?.trim() || "—";
 
@@ -1037,14 +1032,14 @@ export function DocumentSidePanel({
                                 <input
                                     ref={fileInputRef}
                                     type="file"
-                            accept={newVersionAccept}
+                            accept={SUPPORTED_DOCUMENT_ACCEPT}
                             className="hidden"
                             onChange={handleUpload}
                         />
                         <input
                             ref={replaceFileInputRef}
                             type="file"
-                            accept={replaceVersionAccept}
+                            accept={SUPPORTED_DOCUMENT_ACCEPT}
                             className="hidden"
                             onChange={handleReplaceFileInputChange}
                         />
@@ -1191,10 +1186,9 @@ function versionFilenameFor(version: DocumentVersion) {
 }
 
 function fileTypeForVersion(version: DocumentVersion, fallback: string | null) {
-    const name = version.filename?.trim().toLowerCase() ?? "";
-    if (name.endsWith(".pdf")) return "pdf";
-    if (name.endsWith(".doc") || name.endsWith(".docx")) return "docx";
-    return fallback;
+    if (version.file_type) return version.file_type;
+    const ext = filenameExtension(version.filename ?? "")?.toLowerCase();
+    return ext && SUPPORTED_DOCUMENT_ACCEPT.split(",").includes(ext) ? ext.slice(1) : fallback;
 }
 
 function filenameExtension(filename: string) {

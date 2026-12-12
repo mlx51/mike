@@ -1,5 +1,23 @@
 "use client";
 
+import type { TRCitationAnnotation } from "@/app/lib/mikeApi";
+import type { ColumnConfig, TabularReviewRow } from "../shared/types";
+
+// Prompt positions belong to the old grid. For pre-ID annotations only a
+// unique label can identify a row or column after a deletion.
+export function resolveCitedCell(
+    citation: TRCitationAnnotation,
+    rows: Pick<TabularReviewRow, "id" | "label">[],
+    columns: Pick<ColumnConfig, "index" | "name">[],
+) {
+    const matchingRows = rows.filter((row) => citation.row_id != null
+        ? row.id === citation.row_id : row.label === citation.doc_name);
+    const matchingColumns = columns.filter((column) => citation.column_index != null
+        ? column.index === citation.column_index : column.name === citation.col_name);
+    if (matchingRows.length !== 1 || matchingColumns.length !== 1) return null;
+    return { rowIdx: rows.indexOf(matchingRows[0]), colIdx: columns.indexOf(matchingColumns[0]) };
+}
+
 const INLINE_METADATA_RE = /\[\[((?:[^\[\]]|\[[^\]]*\])+)\]\]/g;
 
 export interface ParsedCitation {

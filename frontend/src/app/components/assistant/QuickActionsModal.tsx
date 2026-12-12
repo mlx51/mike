@@ -10,7 +10,7 @@ import { Modal } from "../modals/Modal";
 import { ModalSelect } from "../modals/ModalSelect";
 import { ModalTextarea } from "../modals/ModalTextarea";
 import { FieldLabel, FormTextInput } from "../ui/form-field";
-import { ToggleSwitchUI } from "@mike/ui";
+import { TextButtonUI, ToggleSwitchUI } from "@mike/ui";
 import { SearchBar } from "../ui/search-bar";
 import { listSkills } from "@/app/lib/mikeApi";
 import { reportFault, userFacingApiError } from "@/app/lib/userFacingError";
@@ -21,6 +21,8 @@ type Screen = "list" | "details" | "create";
 interface QuickActionsModalProps {
   open: boolean;
   actions: QuickAction[];
+  loading?: boolean;
+  onRetry?: () => void;
   onSave: (action: QuickAction) => Promise<void>;
   onCreate: (input: {
     skillId: string;
@@ -34,6 +36,8 @@ interface QuickActionsModalProps {
 function QuickActionsModalForWorkspace({
   open,
   actions,
+  loading,
+  onRetry,
   onSave,
   onCreate,
   onClose,
@@ -178,7 +182,7 @@ function QuickActionsModalForWorkspace({
               icon: <Plus className="h-3.5 w-3.5" />,
               variant: "blue",
               onClick: () => setScreen("create"),
-              disabled: availableSkills.length === 0,
+              disabled: loading || !!onRetry || availableSkills.length === 0,
             }
           : screen === "create"
             ? {
@@ -216,7 +220,16 @@ function QuickActionsModalForWorkspace({
                 {error}
               </p>
             )}
-            {filteredActions.length === 0 ? (
+            {loading ? (
+              <p role="status" className="py-10 text-center text-sm text-gray-400">
+                Loading quick actions…
+              </p>
+            ) : onRetry ? (
+              <div role="alert" className="flex items-center justify-center gap-2 py-10 text-sm">
+                Quick actions could not be loaded.
+                <TextButtonUI onClick={onRetry}>Retry</TextButtonUI>
+              </div>
+            ) : filteredActions.length === 0 ? (
               <p className="py-10 text-center text-sm text-gray-400">
                 No quick actions found.
               </p>

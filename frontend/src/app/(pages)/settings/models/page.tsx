@@ -176,7 +176,7 @@ function ModelPreferencesView({
   const apiKeys = useModelApiKeys();
   const routerLists = useModelRouterSelections();
   const ollamaModels = useOllamaModels();
-  const configuredModels = useConfiguredModels();
+  const configuredModels = useConfiguredModels() ?? [];
   const preferenceModelId = (id: string) =>
     configuredModels.some((model) => model.id === id) ? id : canonicalModelId(id);
   const [savingField, setSavingField] = useState<PreferenceField | null>(

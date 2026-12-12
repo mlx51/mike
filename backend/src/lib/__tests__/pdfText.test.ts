@@ -58,20 +58,11 @@ describe("PDF text extraction", () => {
   });
 });
 
-// A PDF pdf.js cannot open used to come back as a blank one: the parse error
-// was caught, null returned, and nothing anywhere said why. The lenient
-// readers keep their contract (empty string / null) and file ONE warning
-// naming the kind; the strict index reader throws the same kind for its job
-// runner to report.
 describe("unreadable PDF", () => {
-  it.each([
-    ["for the model", extractPdfTextForModel, ""],
-    ["as plain text", extractPdfText, ""],
-    ["page count", countPagesWithoutText, null],
-  ])("%s: keeps the lenient contract and logs, without reporting, the user's unreadable file", async (_label, read, expected) => {
+  it("keeps the unknown page count and logs the unreadable file", async () => {
     const log = vi.spyOn(console, "warn").mockImplementation(() => undefined);
 
-    expect(await read(notAPdf())).toBe(expected);
+    expect(await countPagesWithoutText(notAPdf())).toBeNull();
 
     // An unreadable PDF is the user's file, not a fault: the strict index
     // path throws once per document (its job reports that); every lenient
@@ -89,8 +80,12 @@ describe("unreadable PDF", () => {
     log.mockRestore();
   });
 
-  it("throws the same kind from the strict index reader instead of reporting", async () => {
-    const thrown = await extractPdfTextForIndex(notAPdf()).catch(
+  it.each([
+    ["the index", extractPdfTextForIndex],
+    ["model input", extractPdfTextForModel],
+    ["plain text", extractPdfText],
+  ] as const)("throws a parse error for invalid bytes in %s", async (_label, read) => {
+    const thrown = await read(notAPdf()).catch(
       (error: unknown) => error,
     );
 

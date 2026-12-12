@@ -1,10 +1,9 @@
 // Unit tests for the review-record services behind the /tabular-review CRUD
 // endpoints. They exist to pin the branching the routes used to carry inline:
-// who may change what, which failures are 403 vs 404 vs 400, and the two
-// compensating actions (delete the review when its rows cannot be built, page
-// the ids RPC until it runs dry).
+// who may change what, which failures are 403 vs 404 vs 400, and when row planning must stop before submitting a write.
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { tableDb } from "../../../__tests__/helpers/tableDb";
 import { attachActiveVersionPaths } from "../../../lib/documentVersions";
 
 const {
@@ -101,6 +100,7 @@ import {
     getTabularReviewPeople,
     grantTabularReviewAccess,
     listTabularReviewIds,
+    listProjectReviewCreators,
     revokeTabularReviewAccess,
     updateTabularReview,
 } from "../tabular.reviews";
@@ -204,9 +204,7 @@ describe("createTabularReview", () => {
         });
     });
 
-    it("deletes the review again when its rows cannot be built", async () => {
-        // fetchSourceDocuments is what createRowsForReview calls first; making
-        // it throw is the cheapest way to reach the compensating delete.
+    it("never inserts the review when planning fails", async () => {
         fetchSourceDocuments.mockRejectedValue(new Error("rows exploded"));
         filterAccessibleDocumentIds.mockResolvedValue(["doc-1"]);
         const { db, calls } = makeFakeDb({
@@ -222,10 +220,24 @@ describe("createTabularReview", () => {
         });
         // An internal failure: the database's message is not sent to the client.
         expect(result).toMatchObject({ ok: false, kind: "error" });
-        expect(callTo(calls, "tabular_reviews", 1)).toMatchObject({
-            op: "delete",
-            filters: { id: "rev-1" },
+        expect(calls).toEqual([]);
+    });
+
+    it("reports a conflict when a document disappears during creation", async () => {
+        filterAccessibleDocumentIds.mockResolvedValue(["doc-1"]);
+        fetchSourceDocuments.mockResolvedValue([]);
+        const { db, rpcCalls } = makeFakeDb({
+            rpc: () => ({ data: null, error: { code: "PT409", message: "Review sources changed" } }),
         });
+        const result = await createTabularReview(db, {
+            ...WHO, document_ids: ["doc-1"], columns_config: [], model: "claude-sonnet-5",
+        });
+        expect(result).toMatchObject({
+            ok: false, status: 409,
+            body: { detail: "The selected documents changed. Reload before creating the review." },
+        });
+        expect(rpcCalls).toEqual([{ fn: "save_tabular_selection",
+            args: expect.objectContaining({ p_review_id: null, p_rows: [] }) }]);
     });
 
     it("refuses documents from another workspace, before writing anything", async () => {
@@ -465,7 +477,11 @@ describe("getTabularReviewDetail", () => {
     });
 
     it("cache regression: returns changed cell bodies and removes deleted or inaccessible cells", async () => {
-        const rows = [{ id: "visible" }, { id: "revoked" }];
+        const rows = [
+            { id: "visible", source_document_ids: ["doc-1"] },
+            { id: "revoked", source_document_ids: ["doc-2"] },
+        ];
+        filterAccessibleDocumentIds.mockResolvedValue(["doc-1", "doc-2"]);
         loadReviewRows.mockResolvedValue(rows);
         const cell = (id: string, row_id = "visible", cache_revision = "first") =>
             ({ id, row_id, cache_revision, content: id });
@@ -480,7 +496,7 @@ describe("getTabularReviewDetail", () => {
         expect(first.ok).toBe(true);
         if (!first.ok) throw Error("missing detail");
         expect(first.data.cell_revision).toEqual(expect.any(String));
-        loadReviewRows.mockResolvedValue([rows[0]]);
+        filterAccessibleDocumentIds.mockResolvedValue(["doc-1"]);
         const delta = await getTabularReviewDetail(fake.db, { ...args, cellRevision: first.data.cell_revision });
         expect(delta.ok && delta.data.cells.map(cell => cell.id)).toEqual(["edit", "added"]);
         expect(delta.ok && delta.data.removed_cell_ids).toEqual(["delete", "private"]);
@@ -491,8 +507,9 @@ describe("getTabularReviewDetail", () => {
     });
 
     it("parses each cell's stored content", async () => {
+        filterAccessibleDocumentIds.mockResolvedValue(["doc-1"]);
         loadReviewRows.mockResolvedValue([
-            { id: "row-1", label: "Doc", source_document_ids: [] },
+            { id: "row-1", label: "Doc", source_document_ids: ["doc-1"] },
         ]);
         const { db } = makeFakeDb({
             tables: {
@@ -594,6 +611,7 @@ describe("getTabularReviewDetail document visibility", () => {
 
     it("returns an internal failure instead of partial metadata when a later batch fails", async () => {
         const ids = Array.from({ length: 60 }, (_, index) => `d-${index}`);
+        loadReviewRows.mockResolvedValue([{ id: "row", source_document_ids: ids }]);
         filterAccessibleDocumentIds.mockResolvedValueOnce(ids);
         const error = { message: "Database unavailable" };
         const { db } = makeFakeDb({
@@ -638,7 +656,7 @@ describe("getTabularReviewDetail document visibility", () => {
         const { db, calls } = makeFakeDb({
             tables: {
                 tabular_reviews: {
-                    data: { id: "rev-1", document_ids: ["d-ok", "d-hidden"] },
+                    data: { id: "rev-1", document_ids: ["stale-json-only"] },
                     error: null,
                 },
                 tabular_cells: {
@@ -658,6 +676,7 @@ describe("getTabularReviewDetail document visibility", () => {
         });
         expect(result.ok).toBe(true);
         if (!result.ok) return;
+        expect(result.data.review.document_ids).toEqual(["d-ok"]);
         expect(result.data.rows.map((row) => row.id)).toEqual(["row-ok"]);
         expect(result.data.cells.map((cell) => cell.id)).toEqual(["c-ok"]);
         expect(filterAccessibleDocumentIds).toHaveBeenCalledWith(
@@ -945,8 +964,10 @@ describe("tabular review access grants", () => {
 });
 
 describe("updateTabularReview", () => {
-    const seeded = (overrides: Record<string, unknown> = {}) =>
-        makeFakeDb({
+    const seeded = (overrides: Record<string, unknown> = {}) => {
+        const ids = (overrides.document_ids ?? []) as string[];
+        loadReviewRows.mockResolvedValue(ids.map(id => ({ id, source_document_ids: [id] })));
+        return makeFakeDb({
             tables: {
                 tabular_reviews: [
                     { data: { id: "rev-1", ...overrides }, error: null },
@@ -957,6 +978,19 @@ describe("updateTabularReview", () => {
                 ],
             },
         });
+    };
+
+    it.each([[0, 0], [1.5], [2147483648]])("rejects invalid column identity before writing (%s)", async (...indexes) => {
+        const { db, calls } = seeded();
+        const columns_config = indexes.map((index) => ({ index, name: "X", prompt: "p" }));
+        expect(await createTabularReview(db, {
+            ...WHO, document_ids: [], columns_config, model: "claude-sonnet-5",
+        })).toMatchObject({ ok: false, kind: "validation" });
+        expect(await updateTabularReview(db, {
+            reviewId: "rev-1", ...WHO, body: { columns_config },
+        })).toMatchObject({ ok: false, kind: "validation" });
+        expect(calls.every((call) => call.op === "select")).toBe(true);
+    });
 
     it("returns an internal failure without changing the review when document access lookup fails", async () => {
         const error = new Error("Document access lookup failed");
@@ -974,14 +1008,23 @@ describe("updateTabularReview", () => {
         expect(calls.some(call => ["tabular_review_rows", "tabular_cells"].includes(call.table))).toBe(false);
     });
 
-    it("keeps an editor's hidden sources and does not rebuild an unchanged document set", async () => {
+    it.each([false, true])("keeps hidden sources without rebuilding the grid (stale copy: %s)", async stale => {
         ensureReviewAccess.mockResolvedValue({ ...OWNER, isCreator: false, projectRole: "editor" });
         filterAccessibleDocumentIds.mockResolvedValue(["visible"]);
-        const { db, calls } = seeded({ user_id: "other", document_ids: ["visible", "hidden"] });
+        const ids = ["visible", "hidden"];
+        const { db, calls, rpcCalls } = seeded({ user_id: "other", document_ids: stale ? ["stale-json-only"] : ids });
+        loadReviewRows.mockResolvedValue([{ id: "folder", source_document_ids: ["visible", "hidden"] }]);
         expect((await updateTabularReview(db, {
             reviewId: "rev-1", ...WHO, body: { document_ids: ["visible"] },
         })).ok).toBe(true);
-        expect(calls.find(call => call.op === "update")?.payload).toMatchObject({ document_ids: ["visible", "hidden"] });
+        if (stale) {
+            expect(rpcCalls[0]).toMatchObject({
+                fn: "save_tabular_selection", args: { p_patch: { document_ids: ids }, p_rows: null },
+            });
+        } else {
+            expect(rpcCalls).toEqual([]);
+            expect(calls.some(call => call.op === "update")).toBe(false);
+        }
         expect(calls.some(call => ["tabular_review_rows", "tabular_cells"].includes(call.table))).toBe(false);
     });
 
@@ -990,15 +1033,18 @@ describe("updateTabularReview", () => {
         { document_ids: ["d2", "d1", "d2"] },
     ])("keeps saved results when normalizing legacy document IDs %j", async ({ document_ids }) => {
         filterAccessibleDocumentIds.mockResolvedValue(["d1", "d2"]);
-        const { db, calls } = seeded({ user_id: "user-1", document_ids });
+        const ids = [...new Set(document_ids)];
+        loadReviewRows.mockResolvedValue(ids.map(id => ({ id, source_document_ids: [id] })));
+        const { db, calls, rpcCalls } = seeded({ user_id: "user-1", document_ids });
 
         const result = await updateTabularReview(db, {
             reviewId: "rev-1", ...WHO, body: { document_ids: ["d2", "d1"] },
         });
 
         expect(result.ok).toBe(true);
-        expect(calls.find(call => call.op === "update")?.payload).toMatchObject({
-            document_ids: [...new Set(document_ids)],
+        expect(calls.find(call => call.op === "update")?.payload).toMatchObject({ document_ids: ids });
+        expect(rpcCalls[0]).toMatchObject({
+            fn: "save_tabular_selection", args: { p_patch: { document_ids: ids }, p_rows: null },
         });
         expect(calls.some(call => ["tabular_review_rows", "tabular_cells"].includes(call.table))).toBe(false);
     });
@@ -1016,9 +1062,7 @@ describe("updateTabularReview", () => {
         const result = await updateTabularReview(db, { reviewId: "rev-1", ...WHO, body });
 
         expect(result.ok).toBe(true);
-        expect(calls).toContainEqual(expect.objectContaining({
-            table: "tabular_review_rows", op: "delete", filters: { review_id: "rev-1" },
-        }));
+        expect(calls.find(call => call.op === "update")?.payload).toMatchObject({ document_grouping: "folder" });
     });
 
     it("rejects a project_id that is neither null nor a non-empty string", async () => {
@@ -1052,6 +1096,30 @@ describe("updateTabularReview", () => {
         });
         expect(calls).toEqual([]);
     });
+
+    it.each([{}, { unknown: "ignored" }])("refuses a viewer's empty patch %j without a write", async body => {
+        ensureReviewAccess.mockResolvedValue({ ...OWNER, projectRole: "viewer" });
+        const { db, calls } = seeded();
+        expect(await updateTabularReview(db, {
+            reviewId: "rev-1", ...WHO, body,
+        })).toMatchObject({ ok: false, kind: "forbidden" });
+        expect(calls.every(call => call.op === "select")).toBe(true);
+    });
+
+    it.each([{}, { title: "Lease", columns_config: [{ name: "Term", index: 0 }] }])(
+        "leaves the generation timestamp intact on an editor's no-op %j", async body => {
+            const review = {
+                title: "Lease",
+                columns_config: [{ index: 0, name: "Term" }],
+                updated_at: "2026-12-01T00:00:00Z",
+            };
+            const { db, calls } = seeded(review);
+            expect(await updateTabularReview(db, {
+                reviewId: "rev-1", ...WHO, body,
+            })).toMatchObject({ ok: true, data: review });
+            expect(calls.every(call => call.op === "select")).toBe(true);
+        },
+    );
 
     it("403s a viewer changing review settings", async () => {
         // Content work is editor+: reshaping the grid is no more destructive
@@ -1399,6 +1467,22 @@ describe("updateTabularReview", () => {
         },
     );
 
+    it("rejects a stale plan without retrying it against a different revision", async () => {
+        const updated_at = "2026-12-12T00:00:00Z";
+        const { db, rpcCalls } = makeFakeDb({
+            tables: { tabular_reviews: { data: { id: "rev-1", updated_at }, error: null } },
+            rpc: () => ({ data: null, error: { code: "PT409", message: "internal" } }),
+        });
+        loadReviewRows.mockResolvedValue([]);
+        const result = await updateTabularReview(db, {
+            reviewId: "rev-1", ...WHO, body: { columns_config: [] },
+        });
+        expect(result).toMatchObject({ ok: false, status: 409,
+            body: { detail: "The review changed. Reload before saving again." } });
+        expect(rpcCalls).toEqual([{ fn: "save_tabular_selection",
+            args: expect.objectContaining({ p_review_id: "rev-1", p_expected_updated_at: updated_at }) }]);
+    });
+
     it("stamps updated_at and returns the updated row", async () => {
         const { db, calls } = seeded();
         const result = await updateTabularReview(db, {
@@ -1530,9 +1614,8 @@ describe("listTabularReviewIds", () => {
             ],
         });
         expect(rpcCalls).toHaveLength(3);
-        // The offset advances by the number of rows actually returned, not by
-        // the requested page size — a short page must not skip anything.
-        expect(rpcCalls.map((r) => r.args.p_offset)).toEqual([0, 1, 2]);
+        // A gateway can return fewer than requested. Seek from the last actual id.
+        expect(rpcCalls.map((r) => r.args.p_after_id)).toEqual([null, "a", "b"]);
     });
 
     it("stops and reports an RPC error", async () => {
@@ -1548,4 +1631,14 @@ describe("listTabularReviewIds", () => {
         });
         expect(result).toMatchObject({ ok: false, kind: "error" });
     });
+});
+
+it("lists a creator who only appears after the first 1,000 project reviews", async () => {
+    const fake = tableDb({
+        tabular_reviews: Array.from({ length: 1001 }, (_, id) => ({
+            id, project_id: "p1", user_id: id === 1000 ? "late" : "first",
+        })),
+    });
+    const result = await listProjectReviewCreators(fake.db, { ...WHO, projectId: "p1" });
+    expect(result.ok && result.data.map((row) => row.user_id)).toEqual(["first", "late"]);
 });

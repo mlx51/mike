@@ -176,11 +176,12 @@ export async function runExtractionJob(
         // 1. Columns configured on the review. A single-cell job (regenerate)
         //    narrows to its one column; the cell was already flipped off "done"
         //    by the enqueuing route, so the shared core will re-extract it.
-        const { data: review } = await db
+        const { data: review, error: reviewError } = await db
             .from("tabular_reviews")
             .select("columns_config, model, org_id")
             .eq("id", reviewId)
-            .single();
+            .maybeSingle();
+        if (reviewError) throw new AppError("db.query_failed", "Could not load the review", { cause: reviewError });
         let columns: Column[] = (review?.columns_config as Column[]) ?? [];
         if (columnIndex != null)
             columns = columns.filter((c) => c.index === columnIndex);
@@ -384,12 +385,13 @@ export async function markExtractionFailed(
     const { reviewId, rowId, generationId, columnIndex } = data;
     const { db, publish } = deps;
 
-    const { data: cells } = await db
+    const { data: cells, error } = await db
         .from("tabular_cells")
         .select("id, column_index, status, content, generation_id")
         .eq("review_id", reviewId)
         .eq("row_id", rowId);
 
+    if (error) throw new AppError("db.query_failed", "Could not load the failed row’s cells", { cause: error });
     for (const cell of (cells ?? []) as Record<string, unknown>[]) {
         // Single-cell jobs only ever own their one column's terminal state.
         if (columnIndex != null && cell.column_index !== columnIndex) continue;

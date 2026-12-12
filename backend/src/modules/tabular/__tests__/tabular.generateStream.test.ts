@@ -401,7 +401,9 @@ describe("streamTabularGenerateSync failure reports", () => {
 
         await streamTabularGenerateSync({
             write: (line) => (frames.push(JSON.parse(line.slice(6))), true),
-            db: tableDb({ tabular_cells: [] }).db,
+            db: Object.assign(tableDb({ tabular_cells: [] }).db, {
+                rpc: async (_: string, args: { p_cells: unknown[] }) => ({ data: args.p_cells, error: null }),
+            }),
             reviewId: "rev-1", columns: COLUMNS, rows: rows as never, cellMap: new Map(),
             model: "m", apiKeys: {}, usage: { userId: "user-1", orgId: null, surface: "tabular_extract" }, generationId: "gen-1", abortSignal: new AbortController().signal,
         });

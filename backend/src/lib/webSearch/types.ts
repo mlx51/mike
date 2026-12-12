@@ -32,6 +32,7 @@ export type SearchApiDeps = {
 export type SearchService<Key extends string | null = string> = {
     /** The longest query the service accepts. */
     maxQueryChars: number;
+    maxQueryWords?: number;
     /** HTTP statuses that mean the key or its plan was refused. */
     rejectedStatuses: readonly number[];
     /** The least time between two requests made with the same key, or by a keyless service. */

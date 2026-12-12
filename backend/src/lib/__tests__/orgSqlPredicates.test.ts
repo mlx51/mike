@@ -456,43 +456,37 @@ describe("an organization owner's standing on content in SQL", () => {
 // both, on the paged list AND its select-all sibling, or "select all" picks
 // rows the visible list does not show.
 describe("public and not-public list scopes in SQL", () => {
-    const migration = shippedMigration("20261012_01_public_private_list_scopes.sql");
-    describe.each([
-        ["schema.sql", SOURCES["schema.sql"]],
-        ["the migration", migration],
-    ])("%s", (_name, sql) => {
-        it("filters projects by the scope the lists label, on the list and its ids", () => {
-            const scope = "public.project_access_scope(p.id, p.org_id, p.visibility)";
-            expect(
-                sql.split(`p_scope = 'public'\n          and ${scope} = 'organization'`)
-                    .length - 1,
-            ).toBe(1);
-            expect(
-                sql.split(`p_scope = 'public'\n        and ${scope} = 'organization'`)
-                    .length - 1,
-            ).toBe(1);
-            // Private is everything that is not public, shared or not.
-            expect(sql).toContain(
-                `p_scope = 'nonpublic'\n          and ${scope} <> 'organization'`,
-            );
-            expect(sql).toContain(
-                `p_scope = 'nonpublic'\n        and ${scope} <> 'organization'`,
-            );
-        });
+    const schema = SOURCES["schema.sql"];
+    const scopes = shippedMigration("20261012_01_public_private_list_scopes.sql");
+    const seek = shippedMigration("20261212_52_bulk_id_seek.sql");
 
-        it("filters skills the same way, on the list and its ids", () => {
-            expect(
-                sql.split(
-                    "or (p_scope = 'public' and vw.access_scope = 'organization')",
-                ).length - 1,
-            ).toBe(2);
-            expect(
-                sql.split(
-                    "or (p_scope = 'nonpublic' and vw.access_scope <> 'organization')",
-                ).length - 1,
-            ).toBe(2);
-        });
-    });
+    // A global count can hide a missing predicate if another function
+    // contains it twice. Check each scoped overload and its shipped SQL.
+    for (const [resource, expression] of [
+        ["project", "public.project_access_scope(p.id, p.org_id, p.visibility)"],
+        ["skill", "vw.access_scope"],
+    ] as const) {
+        for (const [name, migration] of [
+            [`get_${resource}s_overview`, scopes],
+            [`get_${resource}_ids_overview`, scopes],
+            [`get_${resource}_ids_overview_after`, seek],
+        ] as const) {
+            it.each([
+                ["schema", schema],
+                ["migration", migration],
+            ])(`${name} filters both scopes in the %s`, (_, sql) => {
+                const definitions = sql
+                    .split(`create or replace function public.${name}(`)
+                    .slice(1)
+                    .map(part => part.split("\n$$;")[0])
+                    .filter(fn => fn.includes("p_scope"));
+                expect(definitions).toHaveLength(1);
+                const body = definitions[0].replace(/\s+/g, " ");
+                expect(body).toContain(`p_scope = 'public' and ${expression} = 'organization'`);
+                expect(body).toContain(`p_scope = 'nonpublic' and ${expression} <> 'organization'`);
+            });
+        }
+    }
 });
 
 it("keeps at least one owner per organization in SQL", () => {

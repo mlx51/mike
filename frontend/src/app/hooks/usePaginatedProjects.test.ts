@@ -36,6 +36,26 @@ describe("usePaginatedProjects select-all", () => {
         vi.clearAllMocks();
     });
 
+    it("keeps a later row click when a select-all response arrives late", async () => {
+        listProjectsPageMock.mockResolvedValue(Array.from({ length: 31 }, (_, index) => project(`row-${index}`)));
+        const ids = Promise.withResolvers<Awaited<ReturnType<typeof listProjectIds>>>();
+        listProjectIdsMock.mockReturnValueOnce(ids.promise);
+        const { result } = renderHook(() => usePaginatedProjects({}));
+        await waitFor(() => expect(result.current.loading).toBe(false));
+
+        let pending!: Promise<void>;
+        act(() => { pending = result.current.selectAllMatching(); });
+        act(() => result.current.setSelectedProjectIds((previous) => [...previous, "row-1"]));
+        expect(listProjectIdsMock.mock.calls[0][0]?.signal?.aborted).toBe(true);
+        expect(result.current.selectingAll).toBe(false);
+        await act(async () => {
+            ids.resolve([{ id: "stale", user_id: "another-user" }]);
+            await pending;
+        });
+        expect(result.current.selectedProjectIds).toEqual(["row-1"]);
+        expect(result.current.getProjectOwnerId("stale")).toBeUndefined();
+    });
+
     it("clears selectingAll when the search changes while the ids request is in flight", async () => {
         // 30 rows + 1 over-fetch row, so hasMore is true and select-all has
         // to go to the network.
@@ -65,6 +85,8 @@ describe("usePaginatedProjects select-all", () => {
         // The user keeps typing: the list query is re-issued (and the list
         // request version bumps) while the ids request is still open.
         rerender({ search: "acme" });
+        expect(listProjectIdsMock.mock.calls[0][0]?.signal?.aborted).toBe(true);
+        expect(result.current.selectingAll).toBe(false);
         await waitFor(() => expect(result.current.loading).toBe(false));
 
         await act(async () => {

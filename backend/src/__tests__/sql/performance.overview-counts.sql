@@ -11,7 +11,7 @@ create function pg_temp.rel_work(rel regclass) returns bigint language sql as $$
     +coalesce((select sum(pg_stat_get_xact_tuples_fetched(indexrelid)) from pg_index where indrelid=rel),0))::bigint;
 $$;
 do $$
-declare actor uuid:=gen_random_uuid(); review uuid; row_id uuid; i integer;
+declare actor uuid:=gen_random_uuid(); review uuid; grid_row uuid; stale_doc uuid; i integer;
 begin
   insert into auth.users(id,email) values(actor,actor||'@example.test');
   perform set_config('mike.test_counts_actor',actor::text,true);
@@ -24,17 +24,23 @@ begin
     where p.user_id=actor and k<=(abs(hashtext(p.id::text||'c'))%4);
   insert into public.tabular_reviews(user_id,project_id,title) select actor,p.id,'Review' from public.projects p cross join generate_series(1,2) k
     where p.user_id=actor and k<=(abs(hashtext(p.id::text||'r'))%3);
-  -- Standalone reviews: array document_ids (with duplicates) and legacy
-  -- non-array reviews counted from their cells.
+  -- Standalone reviews with repeated source IDs in the rollback copy.
+  -- Older grids may have stale cell IDs which cannot establish ownership.
   for i in 1..30 loop
     insert into public.tabular_reviews(user_id,title,created_at,columns_config,document_ids) values(actor,'Grid '||(i%6),now()-(i%5)*interval '1 day',
       jsonb_build_array(jsonb_build_object('n',i))||case when i%3=0 then '[{}]'::jsonb else '[]'::jsonb end,
       case when i%2=0 then (select jsonb_agg(d.id::text) from (select id from public.documents where user_id=actor order by id limit i%4) d)||'["dup","dup"]'::jsonb end)
       returning id into review;
+    perform public.backfill_tabular_sources(review);
     if i%2=1 then
-      insert into public.tabular_review_rows(review_id,label,row_type) values(review,'Row','document') returning id into row_id;
-      insert into public.tabular_cells(review_id,row_id,document_id,column_index)
-        select review,row_id,d.id,k from (select id from public.documents where user_id=actor order by id limit i%5) d cross join generate_series(0,1) k;
+      -- Retain every stale document and both cells, one row per document.
+      -- No row has a source, so these cells must contribute zero to the count.
+      for stale_doc in select id from public.documents where user_id=actor order by id limit i%5 loop
+        insert into public.tabular_review_rows(review_id,label,row_type)
+          values(review,'Row','document') returning id into grid_row;
+        insert into public.tabular_cells(review_id,row_id,document_id,column_index)
+          values (review,grid_row,stale_doc,0),(review,grid_row,stale_doc,1);
+      end loop;
     end if;
   end loop;
 end;
@@ -71,8 +77,7 @@ begin
       end loop;
       assert paged=whole,format('review pages differ from the full list for %s %s',key,dir);
       execute format($q$select jsonb_agg(jsonb_build_array(id,document_count) order by %s %s, created_at desc, id) from (
-          select r.*,case when jsonb_typeof(r.document_ids)='array' then (select count(distinct v)::integer from jsonb_array_elements_text(r.document_ids) v)
-            else (select count(distinct c.document_id)::integer from public.tabular_cells c where c.review_id=r.id) end document_count
+          select r.*,(select count(distinct v)::integer from jsonb_array_elements_text(r.document_ids) v where v<>'dup') document_count
           from public.tabular_reviews r where r.user_id=$1::uuid and r.project_id is null) x$q$,
         case key when 'name' then 'lower(coalesce(title,''''))' when 'columns' then 'jsonb_array_length(coalesce(columns_config,''[]''))'
           when 'documents' then 'document_count' when 'updated' then 'coalesce(updated_at,created_at)' else 'created_at' end,dir)
@@ -94,10 +99,10 @@ begin
   perform * from public.get_projects_overview(actor,'','all',1,0,null,'created','desc',null,null);
   reads:=pg_temp.rel_work('public.documents')-before;
   assert reads<=10,format('a one-project page counted %s document rows',reads);
-  before:=pg_temp.rel_work('public.tabular_cells');
+  before:=pg_temp.rel_work('public.tabular_review_row_sources');
   perform * from public.get_tabular_reviews_overview(actor,'',null,'standalone',1,0,null,'created','desc');
-  reads:=pg_temp.rel_work('public.tabular_cells')-before;
-  assert reads<=10,format('a one-review page counted %s cell rows',reads);
+  reads:=pg_temp.rel_work('public.tabular_review_row_sources')-before;
+  assert reads<=10,format('a one-review page counted %s source rows',reads);
 end;
 $$;
 rollback;

@@ -51,7 +51,7 @@ export function tokenUsage(usage: PiAi.Usage): TokenUsage | null {
   };
 }
 
-function finishReason(message: PiAi.AssistantMessage): string {
+export function finishReason(message: PiAi.AssistantMessage): string {
   if (isContentFilterStop(message)) return "content-filter";
   if (message.stopReason === "toolUse") return "tool-calls";
   if (message.stopReason === "length") return "length";
@@ -424,7 +424,7 @@ export async function runPiTurn(
       }
     }
     await recorder?.flush("completed");
-    return { fullText };
+    return { fullText, ...(lastFinishReason === undefined ? {} : { finishReason: lastFinishReason }) };
   } catch (error) {
     // Only model-provider failures are eligible for API-key/quota guidance.
     // Tool failures (including pauses) retain their original identity.

@@ -116,9 +116,10 @@ export function normalizeMemoryMarkdown(value: unknown): string {
   ) {
     throw new MemoryValidationError("content contains executable HTML");
   }
-  if (Buffer.byteLength(normalized, "utf8") > MEMORY_MAX_BYTES) {
+  const bytes = Buffer.byteLength(normalized, "utf8");
+  if (bytes > MEMORY_MAX_BYTES) {
     throw new MemoryValidationError(
-      `content must be ${MEMORY_MAX_BYTES} bytes or fewer`,
+      `content is ${bytes} bytes; it must be ${MEMORY_MAX_BYTES} bytes or fewer`,
     );
   }
   return normalized;

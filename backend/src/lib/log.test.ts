@@ -178,7 +178,10 @@ describe("the central logger", () => {
   it("only prints without a forwarder, and survives one that throws", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     log.warn("dbq", "poll failed");
+    const printed = vi.spyOn(console, "error").mockImplementation(() => {});
+    const original = new Error("failed");
     setLogForwarder({
+      error: () => { throw new Error("sdk"); },
       log: () => {
         throw new Error("sdk");
       },
@@ -188,6 +191,8 @@ describe("the central logger", () => {
     });
     expect(() => log.warn("dbq", "poll failed")).not.toThrow();
     expect(() => countMetric("tool_activity", 1)).not.toThrow();
+    expect(() => logError("dbq", original)).not.toThrow();
+    expect(printed).toHaveBeenCalledWith("[dbq]", original);
     expect(warn).toHaveBeenCalledTimes(2);
   });
 });

@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { tableDb } from "../../__tests__/helpers/tableDb";
 import { scriptedDb } from "../../__tests__/helpers/scriptedDb";
 import {
     findDocumentsOutsideWorkspace,
     findNewAttachmentsOutsideWorkspace,
+    validateChatAttachments,
 } from "../documentWorkspace";
 
 const FIRM = "firm";
@@ -30,6 +32,17 @@ function doc(
 }
 
 describe("findDocumentsOutsideWorkspace", () => {
+    it("checks every document and its project in bounded batches", async () => {
+        const documents = Array.from({ length: 300 }, (_, i) => doc(`d${i}`, { project_id: `p${i}` }));
+        const projects = documents.map(({ project_id }, i) => ({
+            id: project_id, org_id: i === 299 ? OTHER_FIRM : FIRM,
+        }));
+        const fake = tableDb({ documents, projects, organizations: organizations.data });
+        const ids = documents.map(({ id }) => id);
+        expect(await findDocumentsOutsideWorkspace(fake.db, ids, FIRM)).toEqual(["d299"]);
+        expect(fake.calls.every((call) => call.inSizes.every((size) => size <= 50))).toBe(true);
+    });
+
     it("asks nothing when no document is named", async () => {
         const fake = scriptedDb([]);
         expect(await findDocumentsOutsideWorkspace(fake.db, [], FIRM)).toEqual(
@@ -134,7 +147,7 @@ describe("findDocumentsOutsideWorkspace", () => {
         ]);
         await expect(
             findDocumentsOutsideWorkspace(fake.db, ["firm-file"], null),
-        ).rejects.toThrow("Failed to read the documents' workspaces");
+        ).rejects.toThrow("document workspace lookup failed");
     });
 });
 
@@ -170,7 +183,8 @@ describe("findNewAttachmentsOutsideWorkspace", () => {
 
     it("lets through what the stored conversation already has attached", async () => {
         const fake = scriptedDb([
-            { table: "chat_messages", data: [{ files: [firmFile] }] },
+            { table: "chat_messages", data: [{ id: "1", files: [firmFile] }] },
+            { table: "chat_messages", data: [] },
         ]);
         expect(
             await findNewAttachmentsOutsideWorkspace(fake.db, {
@@ -180,16 +194,17 @@ describe("findNewAttachmentsOutsideWorkspace", () => {
             }),
         ).toEqual([]);
         // Only this chat's own user messages were read.
-        expect(fake.calls[0].filters).toEqual([
+        expect(fake.calls[0].filters).toEqual(expect.arrayContaining([
             ["eq", "chat_id", "chat"],
             ["eq", "role", "user"],
-        ]);
+        ]));
         fake.done();
     });
 
     it("still refuses a new attachment in a chat that has older ones", async () => {
         const fake = scriptedDb([
-            { table: "chat_messages", data: [{ files: [firmFile] }] },
+            { table: "chat_messages", data: [{ id: "1", files: [firmFile] }] },
+            { table: "chat_messages", data: [] },
             {
                 table: "documents",
                 data: [doc("other-file", { org_id: OTHER_FIRM })],
@@ -273,7 +288,8 @@ describe("findNewAttachmentsOutsideWorkspace", () => {
 
     it("refuses what a checked conversation already holds, from its own table", async () => {
         const fake = scriptedDb([
-            { table: "word_chat_messages", data: [{ files: [firmFile] }] },
+            { table: "word_chat_messages", data: [{ id: "1", files: [firmFile] }] },
+            { table: "word_chat_messages", data: [] },
             { table: "documents", data: [doc("firm-file", { org_id: FIRM })] },
             organizations,
         ]);
@@ -301,6 +317,53 @@ describe("findNewAttachmentsOutsideWorkspace", () => {
                 messagesTable: "word_chat_messages",
                 storedHistory: "checked",
             }),
-        ).rejects.toThrow("Failed to read the chat's attachments");
+        ).rejects.toThrow("chat attachment history failed");
+    });
+});
+
+describe("validateChatAttachments", () => {
+    const params = { userId: "me", chatId: "chat", orgId: null };
+    const files = [{ document_id: "file" }];
+    const message = { role: "user", files };
+
+    it("checks a newly posted ID even if a colleague already attached it", async () => {
+        const fake = scriptedDb([
+            { table: "chat_messages", data: [{ id: "1", files, author_user_id: "colleague" }] },
+            { table: "chat_messages", data: [] },
+            { table: "documents", data: [{ ...doc("file", {}), user_id: "colleague" }] },
+        ]);
+        expect(await validateChatAttachments(fake.db, {
+            ...params, messages: [message],
+        })).toMatchObject({ ok: false, status: 403 });
+        fake.done();
+    });
+
+    it("only replays the caller's own attachments, including those on later history pages", async () => {
+        const own = { document_id: "mine" };
+        const fake = scriptedDb([
+            { table: "chat_messages", data: [{ id: "1", files, author_user_id: "colleague" }] },
+            { table: "chat_messages", data: [{ id: "2", files: [own], author_user_id: "me" }] },
+            { table: "chat_messages", data: [] },
+        ]);
+        const prior = { ...message, files: [...files, own], author_user_id: "me" };
+        const next = { role: "user", files: [] };
+        expect(await validateChatAttachments(fake.db, {
+            ...params, messages: [prior, next],
+        })).toMatchObject({
+            ok: true, documentMessages: [{ files: [own] }, next], lastUser: next,
+        });
+        expect(fake.calls[1].filters).toContainEqual(["gt", "id", "1"]);
+        fake.done();
+    });
+
+    it("allows readable uploads, checking each distinct ID once", async () => {
+        const data = [{ ...doc("file", {}), user_id: "me" }];
+        const fake = scriptedDb([{ table: "documents", data }, { table: "documents", data }]);
+        const upload = { ...message, files: [...files, ...files] };
+        expect(await validateChatAttachments(fake.db, {
+            ...params, chatId: null, messages: [upload],
+        })).toMatchObject({ ok: true, documentMessages: [upload] });
+        expect(fake.calls[1].filters).toEqual([["in", "id", ["file"]]]);
+        fake.done();
     });
 });

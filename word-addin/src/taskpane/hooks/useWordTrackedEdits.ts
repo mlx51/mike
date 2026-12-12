@@ -389,16 +389,15 @@ export function useWordTrackedEdits({
                 passIdsByCard = groupWordEditAnchorPassIds();
               } catch {
                 // No anchor index yet (a chat restored from history). The
-                // fixed-width scan below covers it; nothing has gone wrong.
+                // persisted occurrence count still identifies the bookmarks.
                 passIdsByCard = new Map();
               }
             }
-            let passIds = passIdsByCard.get(cardKey) ?? [];
-            if (passIds.length === 0) {
-              passIds = Array.from(
-                { length: 8 },
-                (_, index) => `${cardKey}#${index}`,
-              );
+            // Settings may have saved none or only a prefix of the passes.
+            const passIds = new Set(passIdsByCard.get(cardKey));
+            const applied = storedEdit.appliedOccurrences ?? storedEdit.matchedOccurrences ?? 1;
+            for (let pass = 0; pass < applied; pass++) {
+              passIds.add(`${cardKey}#${pass}`);
             }
             for (const stableEditId of passIds) {
               descriptors.push({ cardKey, stableEditId, edit });
@@ -635,10 +634,6 @@ export function useWordTrackedEdits({
       const generation = sessionGenerationRef.current;
 
       const replaceAll = edit.occurrence === "all";
-      // Runaway guard only: a real replace-all finishes when a pass reports
-      // zero remaining revision-free occurrences.
-      const MAX_REPLACE_ALL_PASSES = 50;
-
       const job = (async (): Promise<void> => {
         await ensurePersistedEdit(key, edit, mode);
         const abandoned = (): boolean =>
@@ -652,6 +647,7 @@ export function useWordTrackedEdits({
         let last: TrackedEditApplyOutcome | null = null;
         let warning: string | undefined;
         let pass = 0;
+        let previousRemaining = Infinity;
         for (;;) {
           const report = await applyTrackedEdits([
             {
@@ -674,14 +670,19 @@ export function useWordTrackedEdits({
             return;
           }
           pass += 1;
+          // Bound the job by the initial search and stop if the host
+          // keeps offering the same target after a successful write.
+          const remaining = result.remainingTargets ?? 0;
           if (
             !replaceAll ||
             result.status !== "applied" ||
-            (result.remainingTargets ?? 0) === 0 ||
-            pass >= MAX_REPLACE_ALL_PASSES
+            remaining === 0 ||
+            remaining >= previousRemaining ||
+            pass >= first.matches
           ) {
             break;
           }
+          previousRemaining = remaining;
         }
         if (!first || !last) {
           throw new Error("Word did not return an edit result.");

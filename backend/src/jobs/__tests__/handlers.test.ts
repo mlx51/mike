@@ -593,7 +593,7 @@ describe("handleExportBuild", () => {
         ).rejects.toThrow(/malformed payload/);
     });
 
-    it("re-verifies access at build time and skips docs the user lost", async () => {
+    it("refuses to publish a partial ZIP after access changes", async () => {
         const db = makeDb([
             { id: "d1", user_id: "u1", project_id: null },
             { id: "d2", user_id: "someone-else", project_id: "p1" },
@@ -603,7 +603,7 @@ describe("handleExportBuild", () => {
                 ({ ok: (doc as { id: string }).id === "d1" }) as { ok: boolean },
         );
 
-        const out = await handleExportBuild(
+        await expect(handleExportBuild(
             db as never,
             JOB("export.build", {
                 userId: "u1",
@@ -611,17 +611,11 @@ describe("handleExportBuild", () => {
                 type: "documents-zip",
                 document_ids: ["d1", "d2"],
             }),
-        );
+        )).rejects.toThrow(/missing or inaccessible documents/);
 
         expect(ensureDocAccess).toHaveBeenCalledTimes(2);
-        expect(
-            attachActiveVersionPaths.mock.calls.map(([, docs]) => docs.map((doc) => doc.id)),
-        ).toEqual([["d1"]]);
-        const [path, , contentType] = uploadFile.mock.calls[0];
-        expect(path).toBe("exports/u1/job-1-documents.zip");
-        expect(contentType).toBe("application/zip");
-        expect(out.filename).toBe("documents.zip");
-        expect(out.content_type).toBe("application/zip");
+        expect(attachActiveVersionPaths).not.toHaveBeenCalled();
+        expect(uploadFile).not.toHaveBeenCalled();
     });
 
     // ensureDocAccess resolves a skill asset through its skill and an
@@ -674,7 +668,7 @@ describe("handleExportBuild", () => {
                     document_ids: ["d1"],
                 }),
             ),
-        ).rejects.toThrow(/no accessible documents/);
+        ).rejects.toThrow(/missing or inaccessible documents/);
     });
 
     it("rejects empty and oversized documents-zip selections", async () => {

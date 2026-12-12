@@ -456,7 +456,11 @@ describe("projects.routes", () => {
                 const db = mockSupabase();
                 db.rpc = vi.fn((_name: string, raw?: unknown) => {
                     const args = raw as { p_limit?: number; p_offset?: number };
-                    return Promise.resolve({ data: args.p_limit === undefined ? projects : projects.slice(args.p_offset ?? 0, (args.p_offset ?? 0) + args.p_limit), error: null });
+                    if (args.p_limit === undefined) {
+                        supabaseState.rpc = { data: projects, error: null };
+                        return mockSupabase().rpc(_name, args);
+                    }
+                    return Promise.resolve({ data: projects.slice(args.p_offset ?? 0, (args.p_offset ?? 0) + args.p_limit), error: null });
                 });
                 return db as unknown as Db;
             });
@@ -589,7 +593,8 @@ describe("projects.routes", () => {
             expect(res.status).toBe(200);
             expect(res.body).toEqual([{ id: "p1", user_id: "u1" }]);
             expect(rpcMock).toHaveBeenCalledTimes(2);
-            expect(rpcMock.mock.calls[0][0]).toBe("get_project_ids_overview");
+            expect(rpcMock.mock.calls[0][0]).toBe("get_project_ids_overview_after");
+            expect(rpcMock.mock.calls.map(([, args]) => args.p_after_id)).toEqual([null, "p1"]);
         });
 
         it("returns 500 with detail when the RPC errors", async () => {
@@ -642,7 +647,7 @@ describe("projects.routes", () => {
     it.each([
       ["/projects?limit=20", "get_projects_overview"],
       ["/projects?view=summary", "get_project_summaries"],
-      ["/projects/ids", "get_project_ids_overview"],
+      ["/projects/ids", "get_project_ids_overview_after"],
       ["/projects/filter-options", "get_project_filter_options"],
     ])("calls %s without a workspace exactly as before", async (path, rpc) => {
       const captured = captureRpcArgs();
@@ -657,7 +662,7 @@ describe("projects.routes", () => {
     it.each([
       ["/projects?limit=20&workspace=personal", "get_projects_overview"],
       ["/projects?view=summary&workspace=personal", "get_project_summaries"],
-      ["/projects/ids?workspace=personal", "get_project_ids_overview"],
+      ["/projects/ids?workspace=personal", "get_project_ids_overview_after"],
       [
         "/projects/filter-options?workspace=personal",
         "get_project_filter_options",

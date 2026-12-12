@@ -43,7 +43,7 @@ export const uploadSessionsRouter = Router();
 const uploadRateLimits = uploadSessionRateLimitConfiguration();
 
 const uploadSessionMutationLimiter = rateLimit({
-  windowMs: uploadRateLimits.mutationWindowMinutes * 60 * 1000,
+  windowMs: uploadRateLimits.mutationWindowMs,
   max: uploadRateLimits.mutationMax,
   standardHeaders: true,
   legacyHeaders: false,
@@ -58,7 +58,7 @@ const uploadSessionMutationLimiter = rateLimit({
 // path segments cannot create unlimited limiter buckets. The client backs off
 // status polling, while this independent ceiling protects the API from abuse.
 const uploadSessionPollingLimiter = rateLimit({
-  windowMs: uploadRateLimits.pollingWindowMinutes * 60 * 1000,
+  windowMs: uploadRateLimits.pollingWindowMs,
   max: uploadRateLimits.pollingMax,
   standardHeaders: true,
   legacyHeaders: false,

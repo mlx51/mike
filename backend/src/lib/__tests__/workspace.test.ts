@@ -188,7 +188,7 @@ describe("workspace RPC argument", () => {
             (workspace) =>
                 buildProjectIdsOverviewRpcArgs({
                     ...base,
-                    pagination: page,
+                    pagination: { limit: page.limit, afterId: null },
                     workspace,
                 }),
         ],
@@ -201,7 +201,7 @@ describe("workspace RPC argument", () => {
             (workspace) =>
                 buildSkillIdsOverviewRpcArgs({
                     ...base,
-                    pagination: page,
+                    pagination: { limit: page.limit, afterId: null },
                     workspace,
                 }),
         ],
@@ -220,7 +220,7 @@ describe("workspace RPC argument", () => {
                 buildTabularReviewIdsOverviewRpcArgs({
                     ...base,
                     projectIdFilter: null,
-                    pagination: page,
+                    pagination: { limit: page.limit, afterId: null },
                     workspace,
                 }),
         ],
@@ -271,7 +271,7 @@ describe("list services hand the workspace to their RPC", () => {
     it("tabular reviews and their select-all ids", async () => {
         const fake = scriptedDb([
             { rpc: "get_tabular_reviews_overview", data: [] },
-            { rpc: "get_tabular_review_ids_overview", data: [] },
+            { rpc: "get_tabular_review_ids_overview_after", data: [] },
         ]);
         await listTabularReviews(fake.db, {
             ...who,
@@ -299,7 +299,7 @@ describe("list services hand the workspace to their RPC", () => {
     it("skill filter options and select-all ids", async () => {
         const fake = scriptedDb([
             { rpc: "get_skill_filter_options", data: [{}] },
-            { rpc: "get_skill_ids_overview", data: [] },
+            { rpc: "get_skill_ids_overview_after", data: [] },
         ]);
         await getSkillFilterOptions(fake.db, {
             ...who,
@@ -362,9 +362,9 @@ describe("workspace filter SQL", () => {
         const scoped = candidates.filter((body) =>
             body.includes("p_workspace text default null"),
         );
-        expect(scoped, `${name} should have one workspace-aware definition`)
-            .toHaveLength(1);
-        return scoped[0];
+        // An appended migration can replace an older definition with the same signature.
+        expect(scoped.length, `${name} should have a workspace-aware definition`).toBeGreaterThan(0);
+        return scoped.at(-1)!;
     }
 
     describe.each(Object.entries(SOURCES))("%s", (_source, sql) => {

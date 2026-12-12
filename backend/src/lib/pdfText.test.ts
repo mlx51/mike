@@ -406,12 +406,12 @@ describe("extractPdfText layout reconstruction", () => {
     );
   });
 
-  it("returns an empty string when pdfjs cannot read the buffer", async () => {
+  it("throws when pdfjs cannot read the buffer", async () => {
     (globalThis as { __fakePdf?: unknown }).__fakePdf = {
       getDocument: () => ({ promise: Promise.reject(new Error("bad pdf")) }),
     };
 
-    await expect(extractPdfText(new ArrayBuffer(8))).resolves.toBe("");
+    await expect(extractPdfText(new ArrayBuffer(8))).rejects.toThrow("document_text_pdf_unreadable");
   });
 });
 
@@ -481,7 +481,7 @@ describe("text layer detection", () => {
   it("reports an unreadable PDF as unknown, not as fully readable", async () => {
     unreadable();
     await expect(countPagesWithoutText(new ArrayBuffer(8))).resolves.toBeNull();
-    await expect(extractPdfTextForModel(new ArrayBuffer(8))).resolves.toBe("");
+    await expect(extractPdfTextForModel(new ArrayBuffer(8))).rejects.toThrow("document_text_pdf_unreadable");
   });
 
   it("destroys the pdfjs loading task after reading, and after a failure", async () => {
@@ -499,7 +499,7 @@ describe("text layer detection", () => {
         destroy,
       }),
     };
-    await extractPdfText(new ArrayBuffer(8));
+    await expect(extractPdfText(new ArrayBuffer(8))).rejects.toThrow();
     expect(destroy).toHaveBeenCalledTimes(2);
   });
 });

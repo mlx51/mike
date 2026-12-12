@@ -83,7 +83,13 @@ export function logAssistantMessageFailure(args: {
     args.cause instanceof AppError
       ? args.cause
       : new AppError(args.kind, args.label, { cause: args.cause });
-  reportError(failure, { tags: { component: args.component } });
-  console.error(args.label, failure);
+  const tags = { component: args.component };
+  if (failure.kind === "project_chat.chat_missing") {
+    reportError(failure, { level: "warning", tags });
+    console.warn(args.label, failure);
+  } else {
+    reportError(failure, { tags });
+    console.error(args.label, failure);
+  }
   return failure;
 }

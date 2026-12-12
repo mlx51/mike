@@ -1,4 +1,6 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { TextButtonUI } from "@mike/ui";
+import { collectUploadOutcomes } from "@mike/client";
 import type { Document } from "../../types";
 import {
   deleteSkillAsset,
@@ -24,47 +26,46 @@ export function SkillAssets({
   const versionUploadRef = useRef<HTMLInputElement>(null);
   const versionUploadTarget = useRef<Document | null>(null);
 
-  const reload = async (): Promise<void> => {
-    setFiles(await listSkillAssets(skillId));
-  };
+  const [listError, setListError] = useState<string | null>(null);
+  const request = useRef(0);
+  const reload = useCallback(async (afterWrite = false): Promise<void> => {
+    const current = ++request.current;
+    try {
+      const rows = await listSkillAssets(skillId);
+      if (request.current !== current) return;
+      setFiles(rows);
+      setListError(null);
+    } catch (reason) {
+      if (request.current !== current) return;
+      const fallback = afterWrite
+        ? "Your change was saved, but Mike couldn't reload the files."
+        : "Mike couldn't load this skill's files.";
+      reportFault(reason, { fallback, operation: "skills.run" });
+      setListError(fallback);
+    }
+  }, [skillId]);
 
   useEffect(() => {
-    // Guard against out-of-order responses when the user switches skills
-    // quickly, and surface failures instead of rendering an empty list.
-    let cancelled = false;
-    listSkillAssets(skillId)
-      .then((rows) => {
-        if (!cancelled) {
-          setFiles(rows);
-          setError(null);
-        }
-      })
-      .catch((reason: unknown) => {
-        if (!cancelled) {
-          setFiles([]);
-          setError(
-            reportFault(reason, {
-              fallback: "Mike couldn't load this skill's files. Try again.",
-              operation: "skills.run",
-            }).message,
-          );
-        }
-      });
+    void reload();
     return () => {
-      cancelled = true;
+      request.current++;
     };
-  }, [skillId]);
+  }, [reload]);
+
+  // A failed read must never invite the user to repeat a successful write.
+  const refreshAfterWrite = async () => {
+    setError(null);
+    await reload(true);
+  };
 
   const upload = async (file: File): Promise<void> => {
     setBusy(true);
     try {
-      const outcomes = await uploadSkillAssets(skillId, [file]);
-      await reload();
-      setError(
-        outcomes.some((outcome) => outcome.status === "error")
-          ? `${file.name} could not be uploaded. Please try again.`
-          : null,
+      const { failureMessage } = await collectUploadOutcomes(
+        uploadSkillAssets(skillId, [file]),
       );
+      if (failureMessage) setError(failureMessage);
+      else await refreshAfterWrite();
     } catch (reason) {
       setError(
         reportFault(reason, {
@@ -82,8 +83,7 @@ export function SkillAssets({
     setBusy(true);
     try {
       await uploadSkillAssetVersion(versionUploadTarget.current.id, file);
-      await reload();
-      setError(null);
+      await refreshAfterWrite();
     } catch (reason) {
       setError(
         reportFault(reason, {
@@ -138,7 +138,12 @@ export function SkillAssets({
           if (file) void uploadVersion(file);
         }}
       />
-      {files.length === 0 ? (
+      {listError ? (
+        <div role="alert" className="mt-2 text-[11px] text-red-500">
+          {listError}{" "}
+          <TextButtonUI onClick={() => void reload()}>Retry</TextButtonUI>
+        </div>
+      ) : files.length === 0 ? (
         <p className="mt-2 text-[11px] text-gray-400">No assets.</p>
       ) : (
         <div className="mt-2 max-h-24 space-y-1 overflow-y-auto">
@@ -184,7 +189,7 @@ export function SkillAssets({
                     type="button"
                     onClick={() =>
                       void deleteSkillAsset(skillId, file.id)
-                        .then(reload)
+                        .then(refreshAfterWrite)
                         .catch((reason: unknown) =>
                           setError(
                             reportFault(reason, {

@@ -16,14 +16,17 @@ begin
   insert into auth.users(id,email) values(actor,actor||'@example.test');
   insert into public.projects(id,user_id,name) values(project,actor,'Folders');
   insert into public.project_subfolders(project_id,user_id,name) select project,actor,'Folder '||n from generate_series(1,3000) n;
-  insert into public.project_subfolders(project_id,user_id,name) values(project,actor,' Evidence '),(project,actor,'evidence (2)'),(project,actor,'Evidence (4)');
+  insert into public.project_subfolders(project_id,user_id,name) values
+    (project,actor,' evidence '),(project,actor,'evidence (2)'),(project,actor,'Evidence (3)'),(project,actor,'evidence (4)');
   insert into public.library_folders(user_id,library_kind,name) select actor,'file','Folder '||n from generate_series(1,3000) n;
-  insert into public.library_folders(user_id,library_kind,name) values(actor,'file','Evidence'),(actor,'file','EVIDENCE (2)');
+  insert into public.library_folders(user_id,library_kind,name) values
+    (actor,'file','evidence'),(actor,'file','evidence (2)'),(actor,'file','Evidence (3)');
   analyze public.project_subfolders; analyze public.library_folders;
   before:=pg_temp.rel_work('public.project_subfolders');
   result:=public.resolve_project_folder_path(project,actor,null,array['evidence'],'error');
   reads:=pg_temp.rel_work('public.project_subfolders')-before;
-  -- The lowest free suffix, not one past the highest: (4) exists, (3) is free.
+  -- Suffixes are case-sensitive. "Evidence (3)" leaves "evidence (3)"
+  -- available even though "evidence (4)" is already taken.
   assert result->>'conflict'='true' and result->>'suggested_name'='evidence (3)',format('project conflict changed: %s',result);
   assert reads<50,format('one project path segment read %s folder rows',reads);
   before:=pg_temp.rel_work('public.project_subfolders');
@@ -36,6 +39,12 @@ begin
   reads:=pg_temp.rel_work('public.library_folders')-before;
   assert result->>'suggested_name'='evidence (3)',format('library conflict changed: %s',result);
   assert reads<50,format('one library path segment read %s folder rows',reads);
+
+  -- A case-only variant must not reuse the existing lowercase folder.
+  result:=public.resolve_project_folder_path(project,actor,null,array['Evidence'],'reuse');
+  assert result->'folders'->0->>'name'='Evidence',format('project reused a different case: %s',result);
+  result:=public.resolve_library_folder_path(actor,'file',null,array['Evidence'],'reuse');
+  assert result->'folders'->0->>'name'='Evidence',format('library reused a different case: %s',result);
 end;
 $$;
 rollback;

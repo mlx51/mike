@@ -8,7 +8,7 @@ import {
 } from "@/app/lib/mikeApi";
 
 const PAGE_SIZE = 25;
-const MAX_REFRESH = 100;
+const MAX_PAGE_SIZE = 100;
 
 /**
  * The caller's playbook runs in the active workspace, newest first, a page at
@@ -35,13 +35,22 @@ export function usePlaybookRunHistory() {
             setHasMore(true);
             setLoading(true);
         }
-        const limit = Math.min(
-            Math.max(same ? loaded.current!.count : 0, PAGE_SIZE),
-            MAX_REFRESH,
-        );
+        const limit = Math.max(same ? loaded.current!.count : 0, PAGE_SIZE);
         try {
-            const page = await listPlaybookRunHistory({ workspace, limit });
-            if (request !== version.current) return;
+            const page: PlaybookRunHistoryItem[] = [];
+            while (page.length < limit) {
+                const last = page.at(-1);
+                const size = Math.min(limit - page.length, MAX_PAGE_SIZE);
+                const batch = await listPlaybookRunHistory({
+                    workspace,
+                    before: last?.startedAt,
+                    beforeId: last?.id,
+                    limit: size,
+                });
+                if (request !== version.current) return;
+                page.push(...batch);
+                if (batch.length < size) break;
+            }
             loaded.current = { workspace: key, count: page.length };
             setRuns(page);
             setHasMore(page.length === limit);
@@ -68,6 +77,7 @@ export function usePlaybookRunHistory() {
             const page = await listPlaybookRunHistory({
                 workspace,
                 before: last.startedAt,
+                beforeId: last.id,
                 limit: PAGE_SIZE,
             });
             if (request !== version.current) return;

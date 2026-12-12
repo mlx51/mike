@@ -83,7 +83,7 @@ export interface SkillIdsOverviewRpcArgs {
     p_language: string | null;
     p_jurisdiction: string | null;
     p_limit: number;
-    p_offset: number;
+    p_after_id: string | null;
     p_workspace?: string;
 }
 
@@ -102,7 +102,7 @@ export function buildSkillIdsOverviewRpcArgs(params: {
     language?: string | null;
     jurisdiction?: string | null;
     workspace?: WorkspaceFilter;
-    pagination: { limit: number; offset: number };
+    pagination: { limit: number; afterId: string | null };
 }): SkillIdsOverviewRpcArgs {
     return {
         p_user_id: params.userId,
@@ -114,7 +114,7 @@ export function buildSkillIdsOverviewRpcArgs(params: {
         p_language: params.language ?? null,
         p_jurisdiction: params.jurisdiction ?? null,
         p_limit: params.pagination.limit,
-        p_offset: params.pagination.offset,
+        p_after_id: params.pagination.afterId,
         ...workspaceRpcArg(params.workspace),
     };
 }

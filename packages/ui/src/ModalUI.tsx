@@ -2,6 +2,7 @@
 
 import {
     useEffect,
+    useInsertionEffect,
     useRef,
     useState,
     type ReactNode,
@@ -61,9 +62,18 @@ export function ModalUI({
         onCloseRef.current = onClose;
     }, [onClose]);
 
+    // React applies autoFocus during the layout phase. Record the opener
+    // before that happens, even when the dialog mounts already open.
+    const openerRef = useRef<HTMLElement | null>(null);
+    useInsertionEffect(() => {
+        if (!open) return;
+        const active = document.activeElement;
+        openerRef.current = active instanceof HTMLElement ? active : null;
+    }, [open]);
+
     useEffect(() => {
         if (!open) return;
-        const previouslyFocused = document.activeElement as HTMLElement | null;
+        const previouslyFocused = openerRef.current;
         const dialog = dialogRef.current;
         const focusable = (): HTMLElement[] =>
             dialog
@@ -74,7 +84,7 @@ export function ModalUI({
                   ).filter((element) => !element.hasAttribute("hidden"))
                 : [];
 
-        window.requestAnimationFrame(() => {
+        const frame = window.requestAnimationFrame(() => {
             // React's `autoFocus` prop focuses the element on mount but never
             // writes an `autofocus` attribute, so the attribute probe below
             // never matched and this frame stole focus from the intended
@@ -123,6 +133,7 @@ export function ModalUI({
 
         window.addEventListener("keydown", onKeyDown);
         return () => {
+            window.cancelAnimationFrame(frame);
             window.removeEventListener("keydown", onKeyDown);
             previouslyFocused?.focus();
         };

@@ -1,15 +1,19 @@
-/** Keep one cached projection per content event, not every streamed prefix. */
-export function createCitationPreprocessor<T>(project: (text: string, citations: T[], targets: T[]) => string) {
-    const entries = new Map<number, {text: string; citations: T[]; start: number; result: string; targets: T[]}>();
-    return (index: number, text: string, citations: T[], targets: T[]) => {
-        const previous = entries.get(index);
-        if (previous?.text === text && previous.citations === citations && previous.start === targets.length) {
-            targets.push(...previous.targets);
-            return previous.result;
-        }
-        const start = targets.length;
-        const result = project(text, citations, targets);
-        entries.set(index, {text, citations, start, result, targets: targets.slice(start)});
-        return result;
+import type { Element, RootContent, Root } from "hast";
+import { citationMarkers } from "./citationUtils";
+
+/** Project citations in parsed prose only. Code, math and links keep their own syntax. */
+export function rehypeCitations(citations: readonly { ref: number }[]) {
+    const refs = new Set(citations.map((citation) => citation.ref));
+    function visit(parent: Root | Element) {
+        parent.children = parent.children.flatMap((child): RootContent[] => {
+            if (child.type === "text") return citationMarkers(child.value, refs);
+            if (child.type === "element" && !["pre", "code", "a", "math"].includes(child.tagName)) {
+                visit(child);
+            }
+            return [child];
+        });
+    }
+    return () => (tree: Root) => {
+        if (refs.size) visit(tree);
     };
 }

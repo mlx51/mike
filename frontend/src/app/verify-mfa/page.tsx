@@ -1,17 +1,18 @@
 "use client";
 
+
 import { useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Loader2 } from "lucide-react";
 import { SiteLogo } from "@/app/components/site-logo";
 import { PillButtonUI, authGlassCardUIClassName } from "@mike/ui";
+import { safeMfaNext } from "@/app/lib/authRedirects";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { challengeAndVerifyMfa, listMfaFactors } from "@/app/lib/authApi";
 import {
     needsMfaVerification,
     VerificationCodeInput,
 } from "@/app/components/popups/MfaVerificationPopup";
-import { markMfaVerifiedForGate } from "@/app/components/shared/MfaLoginGate";
 import { reportFault,
     UserVisibleError,
     describeError,
@@ -63,7 +64,7 @@ export default function VerifyMfaPage() {
         : selectedFactorId;
     const displayedLoading = isMfaPreview ? false : loading;
 
-    const nextPath = safeNextPath(searchParams.get("next"));
+    const nextPath = safeMfaNext(searchParams.get("next"));
     const canVerify =
         !displayedLoading &&
         !verifying &&
@@ -155,7 +156,6 @@ export default function VerifyMfaPage() {
 
         setVerifying(false);
         setCode("");
-        markMfaVerifiedForGate();
         router.replace(nextPath);
     }
 
@@ -275,12 +275,4 @@ export default function VerifyMfaPage() {
             </div>
         </div>
     );
-}
-
-function safeNextPath(value: string | null) {
-    if (!value || !value.startsWith("/") || value.startsWith("//")) {
-        return "/assistant";
-    }
-    if (value.startsWith("/verify-mfa")) return "/assistant";
-    return value;
 }

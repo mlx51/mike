@@ -7,6 +7,7 @@ import { BACKEND_REPORTING_OWNER } from "@mike/client";
  */
 
 import * as Sentry from "@sentry/nextjs";
+import { browserFrameAttribution } from "./browserFrameAttribution";
 import {
     privacyBoundaryIntegration,
     eventBudget,
@@ -18,6 +19,7 @@ import {
     firstVersion,
     sentryEnvironment,
     installKind,
+    isAbortError,
     normalizeApiPath,
     parseSampleRate,
     releaseName,
@@ -100,6 +102,7 @@ export function markErrorHandled(error: unknown): void {
  * suppresses a duplicate. Codes and statuses alone do not prove ownership.
  */
 export function reportApiFailure(failure: {
+    responseKind?: "non_json";
     path: string;
     status: number;
     code?: string | null;
@@ -126,6 +129,7 @@ export function reportApiFailure(failure: {
                 http_route: route,
                 request_id: failure.requestId,
                 error_code: failure.code,
+                response_kind: failure.responseKind,
                 ...(route === "/observability/sentry-test" ? { diagnostic_test: "true" } : {}),
             },
             fingerprint: ["api-5xx", method, route, String(failure.status)],
@@ -248,57 +252,82 @@ function pageIsBeingLeft(): boolean {
 }
 
 /**
- * How long one "API unreachable" report stands for further unreachable
- * failures on the same page. When the backend is down, every screen fires
- * several requests at mount (profile, models, projects, chats…) and each
- * one fails with the same bare TypeError in the same second (MIKE-FRONTEND
- * -C and -G: /api/models/:id and /api/projects/:id failed 5 ms apart). Per
- * route, that is five issues and five events for one outage, and none of
- * them points at a route because no route is at fault: the server is.
+ * When the page last came to the foreground (load, tab shown again,
+ * back/forward restore), or null while hidden. A request that fails moments
+ * after a laptop wakes or a tab is reopened is the device's connection coming
+ * back, not the API going away.
  *
- * So the first unreachable failure reports, and the ones that follow within
- * this window are only counted; the count rides on the next report (tag
- * `network_failure_count`). One minute matches the scrubber's per-issue
- * throttle window, so a sustained outage costs one event per page per
- * minute instead of up to ten per route per minute.
+ * Kept on the page's own clock (performance.now), start to finish. The wall
+ * clock moves when the device sleeps or its time is corrected, and a
+ * difference of two wall-clock readings would count a night's sleep as time
+ * in the foreground.
+ *
+ * A page that is visible when this module first runs has been visible since
+ * it was opened, not since the bundle finished downloading. Browsers that
+ * keep visibility history (Chromium) say when it was last shown, which also
+ * covers a tab opened in the background and brought forward before this ran.
  */
-export const API_UNREACHABLE_WINDOW_MS = 60_000;
-let unreachableReportedAt: number | null = null;
-let unreachableSuppressed = 0;
+let visibleSince: number | null =
+    typeof document !== "undefined" && document.visibilityState === "visible"
+        ? (performance.getEntriesByType?.("visibility-state").findLast((entry) => entry.name === "visible")?.startTime ?? 0)
+        : null;
+if (hasWindow() && typeof document !== "undefined") {
+    const onVisibility = () => {
+        visibleSince = document.visibilityState === "visible" ? performance.now() : null;
+    };
+    // Every navigation fires pageshow once the page has loaded. Only a restore
+    // from the back/forward cache brings the page back to the foreground; an
+    // ordinary one must not restart the clock on a tab that has been visible
+    // all along.
+    window.addEventListener("pageshow", (event) => {
+        if (event.persisted) onVisibility();
+    });
+    document.addEventListener("visibilitychange", onVisibility);
+}
 
-/** Test seam: forget the current outage window. */
-export function resetApiUnreachableWindow(): void {
-    unreachableReportedAt = null;
-    unreachableSuppressed = 0;
+/** A duration as one of a few fixed labels: the event never carries a timing. */
+function durationBucket(ms: number): string {
+    if (ms < 100) return "lt_100ms";
+    if (ms < 1_000) return "lt_1s";
+    if (ms < 5_000) return "lt_5s";
+    if (ms < 30_000) return "lt_30s";
+    return "gte_30s";
 }
 
 /**
- * Fetch failed without an HTTP response. Browser errors alone cannot tell
- * whether the request reached the server, or distinguish TLS, CORS, a dropped
- * connection, and a failed response read.
- *
- * The fetch spec rejects every network-level failure with a TypeError (the
- * message differs per browser: "Failed to fetch", "Load failed",
- * "NetworkError…"). That is reported as ONE "API unreachable" issue per
- * outage window per page, not one per endpoint (API_UNREACHABLE_WINDOW_MS).
- * It is sent without the exception's stack: the privacy boundary groups by
- * the default (stack) hash plus the route tag, and the stack of a failed
- * fetch is only whichever screen asked, so either would split one outage
- * into an issue per caller. Anything else the request layer throws is a
- * bug, not an outage, and keeps its per-route issue. Real HTTP 5xx
- * responses go through reportApiFailure, per route, unaffected.
- *
- * Not reported while the page is being left (cancellations of the old
- * page's requests) or while the browser says it is offline (the user's
- * connection, not the server). The error is still marked so a screen's
- * later console.error of it is not bridged either.
+ * Coalesce background fan-out on a page. A failed sign-in gets its own window
+ * so a session probe cannot hide the user’s failed attempt. Both still belong
+ * to the same Sentry issue, with at most one event per window from each group.
+ */
+export const API_UNREACHABLE_WINDOW_MS = 60_000;
+type FailureWindow = { reportedAt: number | null; suppressed: number };
+const unreachableWindows: Record<"general" | "signIn", FailureWindow> = {
+    general: { reportedAt: null, suppressed: 0 },
+    signIn: { reportedAt: null, suppressed: 0 },
+};
+
+/** Test seam for the page-local report windows. */
+export function resetApiUnreachableWindow(): void {
+    for (const window of Object.values(unreachableWindows)) {
+        window.reportedAt = null;
+        window.suppressed = 0;
+    }
+}
+
+/**
+ * Called on rejection of a validated fetch, before any response exists.
+ * Callers exclude aborts and handle HTTP errors and response reads separately.
+ * A browser TypeError here means no response was available. The browser does
+ * not say whether the cause was TLS, CORS, the server or a local connection.
  */
 export function reportNetworkFailure(
     error: unknown,
-    request: { method: string; url: string; operation?: Operation },
+    /** `startedAt` is a performance.now() reading: the wall clock can move while a request is pending. */
+    request: { method: string; url: string; operation?: Operation; startedAt?: number },
 ): string | null {
     markReported(error);
     if (!Sentry.isEnabled() || pageIsBeingLeft()) return null;
+    const now = Date.now();
     const route = normalizeApiPath(request.url);
     let networkState = "unknown";
     let requestOrigin = "unknown";
@@ -315,18 +344,16 @@ export function reportNetworkFailure(
     }
     if (networkState === "offline") return null;
     if (error instanceof TypeError) {
-        const now = Date.now();
-        if (
-            unreachableReportedAt !== null &&
-            now - unreachableReportedAt < API_UNREACHABLE_WINDOW_MS
-        ) {
-            unreachableSuppressed += 1;
+        const signIn = request.operation === "auth.signin";
+        const window = unreachableWindows[signIn ? "signIn" : "general"];
+        if (window.reportedAt !== null && now - window.reportedAt < API_UNREACHABLE_WINDOW_MS) {
+            window.suppressed += 1;
             return null;
         }
         // This failure plus every one folded into the previous window.
-        const failureCount = unreachableSuppressed + 1;
-        unreachableReportedAt = now;
-        unreachableSuppressed = 0;
+        const failureCount = window.suppressed + 1;
+        window.reportedAt = now;
+        window.suppressed = 0;
         return Sentry.withScope((scope) => {
             applyContext(scope, {
                 level: "warning",
@@ -334,21 +361,24 @@ export function reportNetworkFailure(
                     component: "mike-api",
                     operation: request.operation,
                     stage: "api-unreachable",
+                    failure_code: "fetch_failed",
                     network: true,
                     network_state: networkState,
                     request_origin: requestOrigin,
                     network_failure_count: failureCount,
+                    // A refusal fails at once, a hung connection only after seconds.
+                    request_elapsed: request.startedAt !== undefined
+                        ? durationBucket(performance.now() - request.startedAt) : undefined,
+                    visible_for: visibleSince !== null
+                        ? durationBucket(performance.now() - visibleSince) : "hidden",
                 },
                 fingerprint: ["api-unreachable"],
             });
-            // captureEvent, not captureException/captureMessage: neither the
-            // error's stack nor attachStacktrace's synthetic call-site stack
-            // may reach the grouping hash. The hint still carries the error
-            // so the scrubber derives failure_code (fetch_failed) from it.
-            return Sentry.captureEvent(
-                { message: "API unreachable", level: "warning" },
-                { originalException: error },
-            );
+            // The fetch boundary owns this condition. Its original error text and
+            // call-site stack cannot add a cause or improve grouping.
+            // Sentry's client deduplication compares consecutive messages before
+            // the privacy boundary rebuilds the outbound title and fingerprint.
+            return Sentry.captureEvent({ message: signIn ? "Sign-in request unreachable" : "API unreachable", level: "warning" });
         });
     }
     return Sentry.withScope((scope) => {
@@ -367,6 +397,28 @@ export function reportNetworkFailure(
         });
         return Sentry.captureException(error);
     });
+}
+
+/**
+ * Record the effect of repeated session failures on this browser. The primary
+ * availability signal comes from the external monitor. Return true once capture
+ * was attempted so a continuing streak doesn't send another event.
+ */
+export function reportSessionOutage(error: unknown): boolean {
+    if (pageIsBeingLeft() || (typeof navigator !== "undefined" && navigator.onLine === false)) return false;
+    try {
+        return reportError(error, {
+            level: "error",
+            tags: {
+                component: "mike-api",
+                operation: "auth.session",
+                stage: "session-unavailable",
+            },
+        }) !== null;
+    } catch {
+        // A broken telemetry client must never interrupt session recovery.
+        return true;
+    }
 }
 
 /** Attach (or clear) the signed-in user's id — never the email. */
@@ -418,8 +470,17 @@ export function browserSentryOptions(env: {
             stackFrameVariables: false,
             frameContextLines: 0,
         },
+        // Keep destination hostnames out of third-party error messages.
+        enhanceFetchErrorMessages: false,
         attachStacktrace: true,
-        integrations: [privacyBoundaryIntegration(), Sentry.captureConsoleIntegration({ levels: ["error"] })],
+        integrations: defaults => {
+            // Keep the SDK's existing filters/deduplication on their original
+            // inputs, then classify the URLs before Next erases their origins.
+            const next = defaults.findIndex(integration => integration.name === "NextjsClientStackFrameNormalization");
+            const ordered = [...defaults];
+            ordered.splice(next < 0 ? 0 : next, 0, browserFrameAttribution);
+            return [...ordered, privacyBoundaryIntegration(), Sentry.captureConsoleIntegration({ levels: ["error"] })];
+        },
         initialScope: {
             tags: {
                 service: "mike-frontend",
@@ -429,7 +490,20 @@ export function browserSentryOptions(env: {
                 install: installKind(env.install),
             },
         },
-        beforeSend: scrubEvent,
+        beforeSend: (event, hint) => {
+            // An abort that reaches the global handlers is a cancelled
+            // request (an unmount, a superseded load), not a failure.
+            // With a `cause`, Sentry lists the cause first and marks it
+            // handled; the abort itself comes after it.
+            if (event.exception?.values?.some((value) => value.mechanism?.handled === false) && isAbortError(hint.originalException)) {
+                return null;
+            }
+            const safe = scrubEvent(event, hint);
+            // Nested console errors can add a raw stack here, after SDK
+            // processors. Use the classified SDK frames for browser reports.
+            if (safe?.extra) delete safe.extra.error_stack;
+            return safe;
+        },
     };
 }
 

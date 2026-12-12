@@ -58,7 +58,7 @@ import { can, roleFromLoaded } from "@/app/lib/permissions";
 import { LIQUID_GLASS_FLAT_CLASS } from "@/app/components/ui/liquid-surface";
 import { cn } from "@/app/lib/utils";
 import { userFacingApiError } from "@/app/lib/userFacingError";
-import type { MessageExcerpt } from "@mike/client";
+import { modelDisplayName, type MessageExcerpt } from "@mike/client";
 
 const ICON_SIZE = 28;
 const GAP = 14;
@@ -883,6 +883,17 @@ export function ProjectChatPanel({
                                         awaitingInput={
                                             i === pendingAskInputIndex
                                         }
+                                        modelLabel={
+                                            (messages[i - 1]?.model ?? chatModel)
+                                                ? modelDisplayName(
+                                                      (messages[i - 1]?.model ?? chatModel) as string,
+                                                  )
+                                                : null
+                                        }
+                                        onSwitchModel={() => {
+                                            cancel();
+                                            chatInputRef.current?.openModelPicker();
+                                        }}
                                         isError={!!msg.error}
                                         citations={msg.citations}
                                         activeCitation={activeCitation}

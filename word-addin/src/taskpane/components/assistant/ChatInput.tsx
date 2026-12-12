@@ -17,6 +17,8 @@ import {
   skillSlashCommandFromTitle,
 } from "@mike/ui";
 import {
+  collectUploadOutcomes,
+  createUploadDocumentHandler,
   serializeExcerpts,
   type MessageExcerpt,
   NO_MODELS_MESSAGES,
@@ -28,13 +30,10 @@ import { PlaybookModal, playbookTitle } from "../playbooks/PlaybookModal";
 import { ChatInput as ChatInputShell } from "../../../shared/chat/ChatInput";
 import {
   getApiKeyStatus,
-  failedUploadMessage,
   getUserProfile,
   listSkills,
   uploadStandaloneDocuments,
-  UploadBatchError,
   type ApiKeyStatus,
-  type UploadOutcome,
   type UploadProgress,
 } from "../../api/mikeApi";
 import { useSelectedModel } from "../../hooks/useSelectedModel";
@@ -42,6 +41,7 @@ import type { Document, Skill } from "../../types";
 import {
   partitionSupportedDocumentFiles,
   SUPPORTED_DOCUMENT_ACCEPT,
+  combineUploadWarnings,
 } from "../../lib/documentUpload";
 import { EditApplyModeMenu } from "./EditApplyModeMenu";
 import type { WordEditApplyMode } from "../../lib/wordChatSettings";
@@ -125,6 +125,7 @@ export const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(
     ref,
   ): React.ReactElement {
     const { workspaceId } = useAddinWorkspace();
+    const inOrganization = workspaceId !== "personal";
     const [input, setInput] = useState("");
     const [attachedDocuments, setAttachedDocuments] = useState<Document[]>([]);
     const [excerpts, setExcerpts] = useState<MessageExcerpt[]>([]);
@@ -375,11 +376,7 @@ export const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(
       setDocumentUploadError(
         unsupported.length > 0 ? "Unsupported files were skipped." : null,
       );
-      // Documents that finished are kept even when the batch as a whole did
-      // not: attach them as they land, and again from whatever accounting the
-      // upload returns (or carries on an UploadBatchError).
-      const attachDocuments = (documents: Document[]): void => {
-        if (documents.length === 0) return;
+      const attachDocuments = createUploadDocumentHandler<Document>((documents) => {
         if (!mountedRef.current || generation !== uploadGenerationRef.current) {
           return;
         }
@@ -390,51 +387,36 @@ export const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(
             ...documents.filter((document) => !existing.has(document.id)),
           ];
         });
-      };
-      const completedDocuments = (
-        outcomes: UploadOutcome<Document>[],
-      ): Document[] =>
-        outcomes.flatMap((outcome) =>
-          outcome.status === "completed" && outcome.result
-            ? [outcome.result]
-            : [],
-        );
+      });
 
       try {
-        const outcomes = await uploadStandaloneDocuments(supported, {
-          workspace: workspaceId,
-          onProgress: (progress: UploadProgress<Document>) => {
-            if (progress.status === "completed" && progress.result) {
-              attachDocuments([progress.result]);
-            }
-          },
-        });
+        const { uploaded, failureMessage } = await collectUploadOutcomes(
+          uploadStandaloneDocuments(supported, {
+            workspace: workspaceId,
+            onProgress: (progress: UploadProgress<Document>) => {
+              if (progress.status === "completed" && progress.result) {
+                attachDocuments([progress.result]);
+              }
+            },
+          }),
+        );
 
         if (!mountedRef.current || generation !== uploadGenerationRef.current) {
           return;
         }
-        attachDocuments(completedDocuments(outcomes));
-        if (outcomes.some((outcome) => outcome.status === "error")) {
-          setDocumentUploadError(failedUploadMessage(outcomes));
+        attachDocuments(uploaded);
+        if (failureMessage) {
+          setDocumentUploadError((current) => combineUploadWarnings(current, failureMessage));
         }
       } catch (reason) {
         if (!mountedRef.current || generation !== uploadGenerationRef.current) {
           return;
         }
-        if (reason instanceof UploadBatchError) {
-          const outcomes = reason.outcomes as UploadOutcome<Document>[];
-          attachDocuments(completedDocuments(outcomes));
-          setDocumentUploadError(
-            failedUploadMessage(outcomes, reason.message),
-          );
-        } else {
-          setDocumentUploadError(
-            reportFault(reason, {
-              fallback: "Documents could not be uploaded. Try again.",
-              operation: "documents.upload",
-            }).message,
-          );
-        }
+        const message = reportFault(reason, {
+          fallback: "Documents could not be uploaded. Try again.",
+          operation: "documents.upload",
+        }).message;
+        setDocumentUploadError((current) => combineUploadWarnings(current, message));
       } finally {
         if (
           mountedRef.current &&
@@ -734,7 +716,7 @@ export const ChatInput = forwardRef<ChatInputHandle, ChatInputProps>(
                     onNoModelsClick={() => {
                       setModelError(
                         NO_MODELS_MESSAGES[
-                          noModelsReason(keyStatus, routerSelections ?? {})
+                          noModelsReason(keyStatus, routerSelections ?? {}, inOrganization)
                         ],
                       );
                     }}

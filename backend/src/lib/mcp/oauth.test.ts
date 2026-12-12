@@ -31,12 +31,16 @@ vi.mock("./client", async (importOriginal) => {
 });
 
 import {
+    completeMcpConnectorOAuthAuthorization,
     DbMcpOAuthProvider,
     McpOAuthRequiredError,
     providerAuthorizationParams,
+    refreshOAuthAccessToken,
     startUserMcpConnectorOAuth,
 } from "./oauth";
-import type { ConnectorRow, Db } from "./types";
+import { authConfigPatch, decryptAuthConfig, encryptString } from "./client";
+import type { ConnectorRow, Db, OAuthTokenRow } from "./types";
+import { tableDb } from "../../__tests__/helpers/tableDb";
 
 // The provider methods exercised here only read connector.server_url and the
 // mode, and never touch the database, so an empty stub satisfies the type.
@@ -247,6 +251,39 @@ function makeRowStoreDb() {
     } as unknown as Db;
     return { db, store };
 }
+
+describe("completeMcpConnectorOAuthAuthorization", () => {
+    afterEach(() => vi.unstubAllEnvs());
+
+    it("only exchanges the initiating user's state and PKCE verifier", async () => {
+        vi.clearAllMocks();
+        vi.stubEnv("MCP_CONNECTORS_ENCRYPTION_SECRET", "test-key");
+        const connector = makeConnector("https://mcp.example.test");
+        const redirectUri = "https://api.example.test/callback";
+        const { db, tables } = tableDb({});
+        const provider = new DbMcpOAuthProvider(
+            db, connector, connector.user_id, "initiate", redirectUri, "state",
+        );
+        await provider.saveCodeVerifier("pkce");
+        await expect(
+            completeMcpConnectorOAuthAuthorization("other", "state", "code", db),
+        ).rejects.toThrow(/invalid or expired/);
+        expect(loadConnectorMock).not.toHaveBeenCalled();
+        expect(authMock).not.toHaveBeenCalled();
+        expect(tables.user_mcp_oauth_states).toHaveLength(1);
+
+        loadConnectorMock.mockResolvedValueOnce(connector);
+        authMock.mockImplementationOnce(async (provider: DbMcpOAuthProvider) => {
+            expect(provider.redirectUrl).toBe(redirectUri);
+            expect(await provider.codeVerifier()).toBe("pkce");
+            return "AUTHORIZED";
+        });
+        await expect(
+            completeMcpConnectorOAuthAuthorization(connector.user_id, "state", "code", db),
+        ).resolves.toEqual({ userId: connector.user_id, connectorId: connector.id });
+        expect(tables.user_mcp_oauth_states).toHaveLength(0);
+    });
+});
 
 describe("startUserMcpConnectorOAuth", () => {
     // Any real deployment that reaches these flows has a Google OAuth client
@@ -540,6 +577,7 @@ describe("startUserMcpConnectorOAuth", () => {
 
         expect(result.alreadyAuthorized).toBe(false);
         expect(result.authorizationUrl).toContain("access_type=offline");
+        expect(result.stateTtlMs).toBe(10 * 60_000);
         // Without nulling the token columns, `oauthConnected`
         // (!!encrypted_access_token) would stay true on a dead token and the
         // frontend poll would resolve on a phantom success, closing the consent
@@ -654,6 +692,49 @@ describe("startUserMcpConnectorOAuth", () => {
 describe("OAuth approval grant identity", () => {
     afterEach(() => vi.unstubAllEnvs());
 
+    function grantDb() {
+        const token: Record<string, unknown> = {
+            grant_id: "original-grant",
+            client_id: "client-1",
+        };
+        const chain = {
+            select: () => chain,
+            eq: () => chain,
+            maybeSingle: async () => ({ data: { ...token }, error: null }),
+            upsert: async (patch: Record<string, unknown>) => {
+                Object.assign(token, patch);
+                return { error: null };
+            },
+            update: vi.fn(() => chain),
+            then: (resolve: (result: { error: null }) => unknown) =>
+                Promise.resolve({ error: null }).then(resolve),
+        };
+        return { db: { from: () => chain } as unknown as Db, token, update: chain.update };
+    }
+
+    it("rejects an incomplete header configuration before saving a new grant", async () => {
+        vi.stubEnv("MCP_CONNECTORS_ENCRYPTION_SECRET", "test-only-oauth-grant-secret");
+        const connector = {
+            ...makeConnector("https://mcp.example.com/mcp"),
+            ...authConfigPatch({ headers: { "X-Tenant": "42" } }),
+            auth_config_tag: null,
+        };
+        const { db, token, update } = grantDb();
+        const provider = new DbMcpOAuthProvider(
+            db,
+            connector,
+            connector.user_id,
+            "initiate",
+            "https://app.test/callback",
+        );
+        await expect(provider.saveTokens({
+            access_token: "access",
+            token_type: "Bearer",
+        })).rejects.toMatchObject({ kind: "mcp.decrypt_failed" });
+        expect(token.grant_id).toBe("original-grant");
+        expect(update).not.toHaveBeenCalled();
+    });
+
     it.each(["initiate", "use"] as const)(
         "%s mode preserves or replaces the grant appropriately",
         async (mode) => {
@@ -661,23 +742,7 @@ describe("OAuth approval grant identity", () => {
                 "MCP_CONNECTORS_ENCRYPTION_SECRET",
                 "test-only-oauth-grant-secret",
             );
-            const token: Record<string, unknown> = {
-                grant_id: "original-grant",
-                client_id: "client-1",
-            };
-            const chain = {
-                select: () => chain,
-                eq: () => chain,
-                maybeSingle: async () => ({ data: { ...token }, error: null }),
-                upsert: async (patch: Record<string, unknown>) => {
-                    Object.assign(token, patch);
-                    return { error: null };
-                },
-                update: () => chain,
-                then: (resolve: (result: { error: null }) => unknown) =>
-                    Promise.resolve({ error: null }).then(resolve),
-            };
-            const db = { from: () => chain } as unknown as Db;
+            const { db, token } = grantDb();
             const provider = new DbMcpOAuthProvider(
                 db,
                 makeConnector("https://mcp.example.com/mcp"),
@@ -695,4 +760,41 @@ describe("OAuth approval grant identity", () => {
             else expect(token.grant_id).toMatch(/^[0-9a-f-]{36}$/);
         },
     );
+});
+
+it("refreshes the access token without overwriting the connector's custom headers", async () => {
+    vi.stubEnv("MCP_CONNECTORS_ENCRYPTION_SECRET", "test-secret");
+    try {
+        const connector = {
+            ...makeConnector("https://mcp.example.com/mcp"),
+            ...authConfigPatch({ headers: { "X-Tenant": "42" } }),
+        };
+        const secret = encryptString("refresh");
+        const row = {
+            connector_id: connector.id, grant_id: "grant",
+            encrypted_refresh_token: secret.encrypted,
+            refresh_token_iv: secret.iv,
+            refresh_token_tag: secret.tag,
+            token_endpoint: "https://auth.example.com/token",
+            client_id: "client",
+        } as OAuthTokenRow;
+        guardedFetchMock.mockResolvedValueOnce(Response.json({ access_token: "new", token_type: "Bearer" }));
+        const saved = { ...row };
+        const rpc = vi.fn(async (name: string, args: { p_patch?: object }) => {
+            if (name === "finish_mcp_refresh") Object.assign(saved, args.p_patch);
+            return { data: true, error: null };
+        });
+        const chain = {
+            select: () => chain,
+            eq: () => chain,
+            maybeSingle: async () => ({ data: saved }),
+        };
+        const from = vi.fn(() => chain);
+        await refreshOAuthAccessToken(row, { from, rpc } as unknown as Db);
+        expect(rpc.mock.calls.map(([name]) => name)).toEqual(["claim_mcp_refresh", "finish_mcp_refresh"]);
+        expect(from.mock.calls).toEqual([["user_mcp_oauth_tokens"]]);
+        expect(decryptAuthConfig(connector).headers).toEqual({ "X-Tenant": "42" });
+    } finally {
+        vi.unstubAllEnvs();
+    }
 });

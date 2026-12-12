@@ -1,3 +1,13 @@
+/** Opaque token for a skill's exact prompt. Older servers omit it. */
+export type SkillPromptRevision = { prompt_revision?: string };
+
+/** PATCH /skills/:id. Send the token for the prompt the editor started from. */
+export type SkillPromptUpdate = {
+    skill_md: string;
+    expected_prompt_revision?: string;
+};
+
+
 /** Boundary that has taken responsibility for reporting or handling a failure. */
 export type ReportingOwner = "backend";
 
@@ -630,7 +640,7 @@ export type AssistantEvent =
         version_id: string;
       }[];
     }
-  | { type: "skill_applied"; skill_id: string; title: string }
+  | { type: "skill_applied"; skill_id: string; title: string; shared?: boolean }
   | {
       type: "doc_edited";
       filename: string;
@@ -697,7 +707,7 @@ export type AssistantEvent =
       reporting_owner?: ReportingOwner;
     };
 
-export type AssistantErrorCode = "invalid_api_key" | "provider_account_refused";
+export type AssistantErrorCode = "rate_limited" | "invalid_api_key" | "provider_account_refused";
 
 export type WordEditApplyMode = "direct" | "approval";
 

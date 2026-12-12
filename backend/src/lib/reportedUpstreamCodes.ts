@@ -4,7 +4,7 @@ import type { ReportingOwner } from "@mike/contracts";
 export const BACKEND_REPORTING_OWNER = "backend" satisfies ReportingOwner;
 
 /**
- * The two 503 answers whose Sentry event the server side has already filed,
+ * The 5xx answers whose Sentry event the server side has already filed,
  * and the sentence each shows. The web app and the Word add-in recognise the
  * codes through the same table in packages/client/src/reportedUpstream.ts
  * and show the same sentences; frontend/src/app/lib/reportedUpstreamParity.test.ts
@@ -31,3 +31,11 @@ export const SCHEMA_OUT_OF_DATE_CODE = "schema_out_of_date";
 export const SCHEMA_OUT_OF_DATE_MESSAGE =
   "The server's database needs an update before this can load. " +
   "Please contact your administrator.";
+
+export const API_KEYS_UNAVAILABLE_CODE = "api_keys_unavailable";
+export const API_KEYS_UNAVAILABLE_MESSAGE =
+  "This server cannot save API keys yet. Ask your administrator to configure key encryption.";
+
+export const PROVIDER_CATALOG_UNAVAILABLE_CODE = "provider_catalog_unavailable";
+export const PROVIDER_CATALOG_UNAVAILABLE_MESSAGE =
+  "Could not load models from your provider. Check your connection and API key, then try again.";

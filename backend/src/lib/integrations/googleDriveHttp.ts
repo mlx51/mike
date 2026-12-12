@@ -51,6 +51,47 @@ export function googleDriveHttpError(status: number): GoogleDriveUserError {
     );
 }
 
+/** Google also uses 403 for quota and export limits. Never show the raw
+ * error body. Bound it even for streamed downloads, before writing a file. */
+export async function googleLimitError(response: Response): Promise<GoogleDriveUserError | null> {
+    if (response.status !== 403 || !response.body) return null;
+    const reader = response.body.getReader();
+    try {
+        const chunks: Uint8Array[] = [];
+        let size = 0;
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            size += value.byteLength;
+            if (size > 64 * 1024) return null;
+            chunks.push(value);
+        }
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        switch (body?.error?.errors?.[0]?.reason) {
+            case "rateLimitExceeded":
+            case "userRateLimitExceeded":
+            case "dailyLimitExceeded":
+            case "quotaExceeded":
+                return new GoogleDriveUserError("Google rate limit reached. Try again later.", {
+                    kind: "google.api_failed", status: response.status,
+                });
+            case "exportSizeLimitExceeded":
+                return new GoogleDriveUserError("This file exceeds Google's export size limit. Open it in Google Drive.", {
+                    status: response.status,
+                });
+        }
+    } catch {
+        // Unrecognized 403 responses keep the normal permission message.
+    } finally {
+        void reader.cancel().catch(() => {});
+    }
+    return null;
+}
+
+export async function driveResponseError(response: Response) {
+    return (await googleLimitError(response)) ?? googleDriveHttpError(response.status);
+}
+
 async function consumeGoogleResponse(
     url: string | URL,
     init: RequestInit,
@@ -94,6 +135,11 @@ async function consumeGoogleResponse(
                     signal: controller.signal,
                 });
                 options.onResponse?.(response);
+                if (options.download && !response.ok) {
+                    const error = await driveResponseError(response);
+                    if (!response.bodyUsed) await response.body?.cancel();
+                    throw error;
+                }
                 reader = response.body?.getReader();
                 const tooLarge = () =>
                     new GoogleDriveUserError(
@@ -106,10 +152,6 @@ async function consumeGoogleResponse(
                     throw new GoogleDriveUserError(
                         "Google Drive took too long to respond. Please try again.",
                     );
-                }
-                if (options.download && !response.ok) {
-                    await reader?.cancel();
-                    throw googleDriveHttpError(response.status);
                 }
                 if (Number(response.headers.get("content-length")) > maxBytes) {
                     await reader?.cancel();

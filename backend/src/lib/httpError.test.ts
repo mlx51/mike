@@ -151,6 +151,27 @@ describe("sendInternalError", () => {
     },
   );
 
+  it("reports a provider warning with its cause without printing the provider payload", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const provider = Object.assign(new Error("rejected"), { responseBody: "private-model-output" });
+    const failure = new Error("Column prompt could not be generated", { cause: provider });
+    const app = express();
+    app.post("/prompt", (_req, res) => void sendInternalError(res, failure, 502, {
+      level: "warning",
+      answer: { code: "upstream_unavailable", detail: "Try again later." },
+    }));
+
+    const response = await request(app).post("/prompt");
+    expect(response.status).toBe(502);
+    expect(response.body).toEqual({
+      reporting_owner: "backend", code: "upstream_unavailable", detail: "Try again later.",
+    });
+    expect(reportError).toHaveBeenCalledExactlyOnceWith(failure, expect.objectContaining({ level: "warning" }));
+    expect(warn).toHaveBeenCalledWith("[http/internal-error]", {
+      method: "POST", requestId: null, route: "/prompt", status: 502,
+    });
+  });
+
   it("reads options.report as !== false: omitted or undefined reports, false only logs", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const answer = { code: "custom_failure", detail: "Custom." };

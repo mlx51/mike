@@ -107,3 +107,12 @@ it("does not retry or publish a precomputation that exceeds parser limits", asyn
   expect(mocks.uploadFile).not.toHaveBeenCalled();
   fake.done();
 });
+it("does not cache an empty legacy Office extraction", async () => {
+  const fake = scriptedDb([
+    { table: "document_versions", data: { id: "v" } },
+    { table: "document_versions", data: { id: "v" } },
+  ]);
+  mocks.extractLegacyOfficeText.mockResolvedValueOnce("");
+  await handleDocumentPrecomputeText(fake.db, job);
+  expect(mocks.uploadFile).not.toHaveBeenCalled();
+});

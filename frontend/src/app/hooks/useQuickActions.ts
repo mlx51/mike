@@ -76,9 +76,9 @@ export function useQuickActions(enabled = true) {
         return () => { currentIdentity.current = null; };
     }, [identity]);
     const [state, setState] = useState<{
-        identity: string;
+        identity: string | null;
         actions: QuickAction[];
-    }>({ identity, actions: [] });
+    }>({ identity: null, actions: [] });
     const quickActions = state.identity === identity ? state.actions : [];
     const setQuickActions = useCallback((update: QuickAction[] | ((actions: QuickAction[]) => QuickAction[])) => {
         if (currentIdentity.current !== identity) return;
@@ -89,6 +89,10 @@ export function useQuickActions(enabled = true) {
                 : update,
         }));
     }, [identity]);
+    const [failedIdentity, setFailedIdentity] = useState<string | null>(null);
+    const [retryVersion, setRetryVersion] = useState(0);
+    const retry = useCallback(() => setRetryVersion(version => version + 1), []);
+    const loadFailed = failedIdentity === identity;
     const [requested, setRequested] = useState(enabled);
     if (enabled && !requested) setRequested(true);
 
@@ -101,15 +105,17 @@ export function useQuickActions(enabled = true) {
                 return workspace === "personal" ? migrateLegacyVisibility(actions) : { actions, complete: true };
             })
             .then(({ actions }) => {
-                if (!cancelled) setQuickActions(actions);
+                if (cancelled) return;
+                setFailedIdentity(null);
+                setQuickActions(actions);
             })
             .catch(() => {
-                if (!cancelled) setQuickActions([]);
+                if (!cancelled) setFailedIdentity(identity);
             });
         return () => {
             cancelled = true;
         };
-    }, [requested, identity, workspace, setQuickActions]);
+    }, [requested, identity, workspace, setQuickActions, retryVersion]);
 
     const saveQuickAction = useCallback(async (action: QuickAction) => {
         const updated = await updateQuickAction(action.id, {
@@ -145,5 +151,6 @@ export function useQuickActions(enabled = true) {
         [quickActions.length, setQuickActions],
     );
 
-    return { quickActions, saveQuickAction, addQuickAction };
+    const loading = state.identity !== identity && !loadFailed;
+    return { quickActions, saveQuickAction, addQuickAction, loading, loadFailed, retry };
 }

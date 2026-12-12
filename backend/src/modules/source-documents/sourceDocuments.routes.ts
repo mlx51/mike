@@ -47,6 +47,17 @@ sourceDocumentsRouter.get("/:documentId", asyncRoute(async (req, res) => {
     if (result.kind === "credentials") {
       return res.status(400).json({ detail: result.detail });
     }
+    if (result.kind === "rate_limited") {
+      const wait = result.retryAfter;
+      if (wait !== null) res.set("Retry-After", String(wait));
+      return res.status(429).json({
+        code: result.kind,
+        retry_after: wait,
+        detail: wait === null
+          ? "This source is temporarily rate limited. Please try again shortly."
+          : `This source is temporarily rate limited. Please try again in about ${wait} seconds.`,
+      });
+    }
     return sendInternalError(res, result.error, 502);
   } catch (error) {
     // Obtaining the database handle is the only step outside the service's

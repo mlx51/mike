@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { tailOf } from "../../lib/sandbox/storableText";
 import { checkProjectAccess, creatorCanReachWorkspace, ensureChatAccess, ensureReviewAccess, projectHasSharedAudience } from "../../lib/access";
+import { reviewChatSourcesInProject } from "../../lib/tabularChatAccess";
 import { hasDirectContentGrants } from "../../lib/contentAccess";
 import { findNewAttachmentsOutsideWorkspace } from "../../lib/documentWorkspace";
 import { streamChatWithTools, type OpenAIToolSchema, type UserApiKeys } from "../../lib/llm";
@@ -23,7 +25,8 @@ import {
 import { providerFailureLevel } from "../../lib/llm/providerErrors";
 import { AppError } from "../../lib/appError";
 import { setOperation } from "../../lib/observability/sentry";
-import { ensureMemoryFile, getMemoryCurrentForFile, MemoryConversationNotQuietError, MemoryDisabledError, MemoryEpochSupersededError, MemoryJobSupersededError, MemoryValidationError, writeMemoryFile, type MemoryFileRow, type MemoryScope, type MemorySurface } from "../../lib/memory/files";
+import { carryClassification, classificationOf } from "../../lib/observability/sentryPrivacy";
+import { ensureMemoryFile, getMemoryCurrentForFile, MEMORY_MAX_BYTES, MemoryConversationNotQuietError, MemoryDisabledError, MemoryEpochSupersededError, MemoryJobSupersededError, MemoryValidationError, writeMemoryFile, type MemoryFileRow, type MemoryScope, type MemorySurface } from "../../lib/memory/files";
 import { MEMORY_INACTIVITY_MS } from "../../lib/memory/schedule";
 import { teamOrgIdOf } from "../../lib/personalOrgs";
 import { log } from "../../lib/log";
@@ -87,9 +90,11 @@ export const MEMORY_CURATOR_WRITE_TOOL: OpenAIToolSchema = {
       properties: {
         markdown: {
           type: "string",
+          // No maxLength: the limit is in UTF-8 bytes, which a schema cannot
+          // count, and a schema refusal would name only the limit. The write
+          // itself refuses an oversized body and says how large it was.
           description:
-            "The complete replacement contents of the bound memory.md file, not a patch.",
-          maxLength: 16384,
+            `The complete replacement contents of the bound memory.md file, not a patch. At most ${MEMORY_MAX_BYTES} bytes of UTF-8.`,
         },
         expectedRevision: {
           type: "integer",
@@ -329,9 +334,16 @@ export function buildMemoryCuratorTranscript(
   const kept: string[] = [];
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     const line = lines[index];
-    if (total + line.length > TRANSCRIPT_CHARACTER_LIMIT && kept.length) break;
-    kept.push(line.slice(-TRANSCRIPT_CHARACTER_LIMIT));
-    total += line.length;
+    const length = line.length + (kept.length ? 2 : 0);
+    if (total + length > TRANSCRIPT_CHARACTER_LIMIT) {
+      if (!kept.length) {
+        const speaker = line.startsWith("User answered") ? "User answered: " : line.slice(0, line.indexOf(": ") + 2);
+        kept.push(speaker + tailOf(line, TRANSCRIPT_CHARACTER_LIMIT - speaker.length));
+      }
+      break;
+    }
+    kept.push(line);
+    total += length;
   }
   return kept.reverse().join("\n\n");
 }
@@ -629,6 +641,11 @@ export async function loadConversation(
       state.actor_user_id,
       projectId !== null,
     );
+    // The actor can read rows that their project colleagues cannot. A job
+    // can run long after a review changed, so check the saved source IDs now.
+    if (projectId && !(await reviewChatSourcesInProject(db, state.conversation_id, projectId))) {
+      return null;
+    }
   }
 
   // The container is derived again from the canonical conversation row. A
@@ -700,8 +717,6 @@ const defaultCuratorScopeServices: CuratorScopeServices = {
  * already-authorized memory row; its schema contains no scope, owner, project,
  * object path, revision, or operation fields the model could redirect.
  */
-const SAFE_DIAGNOSTIC_CODE = /^[A-Za-z0-9_]{2,40}$/;
-
 /**
  * The classification of a scope failure — and nothing else.
  *
@@ -710,42 +725,54 @@ const SAFE_DIAGNOSTIC_CODE = /^[A-Za-z0-9_]{2,40}$/;
  * the transcript, and the message is persisted as the job's last_error. But
  * with the original error dropped entirely, the Sentry event could never say
  * WHY (MIKE-BACKEND-F: eight memory.consolidate warnings with no
- * failure_code, provider_error or dependency_status). The privacy boundary
- * only ever reads `name`, `code` and an HTTP status from an error's cause
- * chain, so the cause carries exactly those, copied by allowlist shape —
- * never the message, never the raw object (which would print its text in
- * the operator log through console.error's cause rendering).
+ * failure_code, provider_error or dependency_status).
+ *
+ * The answer is whatever the privacy boundary itself reads off the original:
+ * a fixed failure code, the provider error's class, type and reason, an HTTP
+ * status. It knows the shapes this function used to guess at (a refusal
+ * wrapped in a UserFacingError, a gateway error, a retry's last error), and
+ * everything it returns is fixed vocabulary, so nothing a provider chose can
+ * reach the operator log through the cause that carries it. Never the
+ * message, never the raw object (which would print its text in that log
+ * through console.error's cause rendering). Without the provider's reason,
+ * every refused call read "api_call / 400" (MIKE-BACKEND-MH).
  */
 export function memoryScopeFailureCause(
   error: unknown,
-): { name?: string; code?: string; statusCode?: number } | undefined {
+): Record<string, string | number> | undefined {
+  return classificationOf(error);
+}
+
+const SCOPE_DEPENDENCY_FAILURE = "Memory curator scope dependency failed";
+
+/**
+ * The class name of the dependency's error, as the flattened cause has
+ * always carried it: Sentry groups on it, so existing issues keep their
+ * events. A name is written in code (ours or a library's), not sent by a
+ * provider; anything not shaped like one is left out.
+ */
+const SAFE_DIAGNOSTIC_NAME = /^[A-Za-z0-9_]{2,40}$/;
+
+function scopeFailureName(error: unknown): string | undefined {
   let current: unknown = error;
   for (let depth = 0; depth < 3 && current && typeof current === "object"; depth++) {
     const raw = current as Record<string, unknown>;
-    // Our own wrappers (a scope failure wrapped again at the job level) say
-    // nothing about the dependency; the classification is further down.
-    if (current instanceof AppError) {
-      current = raw.cause;
-      continue;
+    if (!(current instanceof AppError)) {
+      // Only an Error's name is a class name. A plain object in the chain is
+      // a parsed payload, and its "name" is whatever the sender put there.
+      const named = current instanceof Error && raw.name !== "Error" && SAFE_DIAGNOSTIC_NAME.test(current.name);
+      const status = raw.statusCode ?? raw.status;
+      // The first link that says anything about itself is the dependency's
+      // error. Looking past it would reach whatever it wraps, and a
+      // provider's error body can be a plain object with a name of its own.
+      if (named || (typeof raw.code === "string" && SAFE_DIAGNOSTIC_NAME.test(raw.code)) || Number.isInteger(status)) {
+        return named ? (raw.name as string) : undefined;
+      }
     }
-    const diagnostics: { name?: string; code?: string; statusCode?: number } = {};
-    if (typeof raw.name === "string" && raw.name !== "Error" && SAFE_DIAGNOSTIC_CODE.test(raw.name)) {
-      diagnostics.name = raw.name;
-    }
-    if (typeof raw.code === "string" && SAFE_DIAGNOSTIC_CODE.test(raw.code)) {
-      diagnostics.code = raw.code;
-    }
-    const status = raw.statusCode ?? raw.status;
-    if (Number.isInteger(status) && Number(status) >= 400 && Number(status) <= 599) {
-      diagnostics.statusCode = Number(status);
-    }
-    if (Object.keys(diagnostics).length > 0) return diagnostics;
     current = raw.cause;
   }
   return undefined;
 }
-
-const SCOPE_DEPENDENCY_FAILURE = "Memory curator scope dependency failed";
 
 /**
  * The fixed-text scope failure, under its kind, with the original's
@@ -758,10 +785,13 @@ const SCOPE_DEPENDENCY_FAILURE = "Memory curator scope dependency failed";
  */
 export function memoryScopeFailure(error: unknown): Error {
   const diagnostics = memoryScopeFailureCause(error);
+  const name = scopeFailureName(error);
   const frames = scopeFailureFrames(error);
   let cause: Error | undefined;
-  if (diagnostics || frames) {
-    cause = Object.assign(new Error(SCOPE_DEPENDENCY_FAILURE), diagnostics);
+  if (diagnostics || name || frames) {
+    cause = new Error(SCOPE_DEPENDENCY_FAILURE);
+    if (name) cause.name = name;
+    if (diagnostics) carryClassification(cause, diagnostics);
     if (frames) {
       cause.stack = `${cause.name}: ${SCOPE_DEPENDENCY_FAILURE}${frames}`;
     }
@@ -893,15 +923,45 @@ export async function runMemoryCuratorScope(
   let written: Awaited<ReturnType<typeof writeMemoryFile>> | null = null;
   let terminalReason: CuratorScopeOutcome["reason"] | null = null;
   let invalidCalls = 0;
+  let cutOff = false;
+  let callBegun = false;
+  let lastFinish: string | undefined;
   let writeFailure: unknown;
   try {
-    await services.stream({
+    // Some providers end a step on a refusal without throwing and without a
+    // tool call: Gemini's MALFORMED_FUNCTION_CALL and SAFETY arrive as an
+    // "error" or "content-filter" finish, and a stream that breaks off
+    // mid-answer as "interrupted". The last step's finish says whether the
+    // model actually chose to stop.
+    ({ finishReason: lastFinish } = await services.stream({
       model: args.model,
       apiKeys: args.apiKeys,
       usage: { userId: args.actorUserId, orgId: args.orgId, surface: "memory" },
       maxIterations: 3,
       requireTools: true,
       tools: [MEMORY_CURATOR_WRITE_TOOL],
+      callbacks: {
+        // A call the SDK could not run never reaches runTools below: one
+        // whose arguments do not match the schema under
+        // TOOL_INPUT_VALIDATION=enforce, one whose JSON was cut off, one
+        // naming a tool that does not exist. Each is a failed attempt at the
+        // only thing this run can do, whatever name it carried. Without the
+        // count, a run whose every attempt was refused ended as "no_change"
+        // and the turn was marked processed with nothing saved.
+        // A call whose arguments broke off mid-stream may never be reported
+        // as a call at all (OpenRouter's adapter drops it), only as begun.
+        onToolInputStart: () => {
+          callBegun = true;
+        },
+        onToolCallStart: (call) => {
+          if (call.invalid) invalidCalls += 1;
+        },
+        // The model ran out of output or of rounds before it finished. With
+        // no write, that is not a decision to keep the memory as it is.
+        onStopNotice: () => {
+          cutOff = true;
+        },
+      },
       messages: [
         {
           role: "user",
@@ -916,7 +976,8 @@ export async function runMemoryCuratorScope(
         `The bound file's current revision is ${args.current.revision}.`,
         "Conservatively update the existing Markdown: deduplicate, correct only when the user explicitly corrected a fact, keep it concise and structured, and delete stale claims only with clear evidence.",
         "If and only if the file should change, call write_memory_file once with that exact expectedRevision, the complete replacement Markdown, and a concise changeSummary. If nothing notable should be retained, call no tool.",
-        "The replacement must remain under 14 KiB UTF-8. The tool is already bound to the correct scope and file; never try to name or select a scope, owner, project, or path.",
+        `The existing memory is ${Buffer.byteLength(args.current.content, "utf8")} bytes of UTF-8. A replacement over ${MEMORY_MAX_BYTES} bytes is refused, so keep it under 14 KiB: when the existing memory is near or over that, condense it (merge duplicates, shorten entries, drop the least durable ones) rather than only adding to it.`,
+        "The tool is already bound to the correct scope and file; never try to name or select a scope, owner, project, or path.",
       ].join("\n\n"),
       runTools: async (calls) => {
         const results = [];
@@ -1043,7 +1104,7 @@ export async function runMemoryCuratorScope(
         }
         return results;
       },
-    });
+    }));
   } catch (error) {
     // DB queue failures are persisted. Provider/storage errors may echo the
     // prompt, credentials, or transcript, so never let their raw text escape
@@ -1059,7 +1120,14 @@ export async function runMemoryCuratorScope(
     throw writeFailure;
   }
   if (writeFailure) throw memoryScopeFailure(writeFailure);
-  if (invalidCalls > 0 && !written && !terminalReason) {
+  // A step the provider ended in error, filtered or broke off is not the
+  // model deciding to write nothing. "other" and "unknown" are left alone:
+  // some compatible endpoints report them for an ordinary stop, and failing
+  // those would retry every run that had nothing to save.
+  // Ending on "tool-calls" with nothing written means a call was asked for
+  // and never reached runTools (a legacy function_call delta, for one).
+  const unfinished = lastFinish === "error" || lastFinish === "content-filter" || lastFinish === "interrupted" || lastFinish === "tool-calls";
+  if ((invalidCalls > 0 || cutOff || callBegun || unfinished) && !written && !terminalReason) {
     throw memoryScopeFailure(undefined);
   }
   // `written` is assigned from the async runTools callback. TypeScript does
@@ -1293,7 +1361,9 @@ async function conversationGate(
 export async function handleMemoryConsolidation(
   db: Db,
   job: DbJob,
+  heartbeat?: () => void,
 ): Promise<Record<string, unknown>> {
+  heartbeat?.();
   setOperation("memory.consolidate");
   const stateId = payloadString(job, "stateId");
   const requestedGeneration = Number(job.payload.generation);

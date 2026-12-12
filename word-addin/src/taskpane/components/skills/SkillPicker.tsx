@@ -1,3 +1,5 @@
+import { TextButtonUI, SkillPromptConflictUI } from "@mike/ui";
+import { createSkillPromptAutosave, type SkillPromptAutosave } from "@mike/client";
 import React, { lazy, Suspense, useEffect, useRef, useState } from "react";
 import type { Skill } from "../../types";
 import { Spinner } from "../../../shared/ui/spinner";
@@ -17,21 +19,38 @@ const SkillPromptEditor = lazy(() =>
   }))
 );
 
-function withoutLeadingTitle(markdown: string): string {
-  const value = markdown.trimStart();
-  const withoutHashHeading = value.replace(/^#\s+[^\r\n]*(?:\r?\n|$)/, "");
-  if (withoutHashHeading !== value) return withoutHashHeading.trimStart();
-  return value
-    .replace(/^[^\r\n]+\r?\n={3,}(?:\r?\n|$)/, "")
-    .trimStart();
+/** Hide a redundant title in the pane, preserving its exact Markdown on save. */
+function editorContent(skill: Skill, markdown = skill.skill_md ?? "") {
+  const heading = /^\s*(?:#[ \t]+([^\r\n]+)|([^\r\n]+)\r?\n={3,}[ \t]*)(?:\r?\n|$)(?:[ \t]*\r?\n)*/.exec(markdown);
+  const title = heading?.[1] ?? heading?.[2];
+  const prefix = heading && title?.trim() === skill.metadata.title.trim()
+    ? heading[0]
+    : "";
+  return { prefix, body: markdown.slice(prefix.length) };
+}
+
+export function createAddinPromptSession() {
+  return createSkillPromptAutosave({
+    write: (id, update) => updateSkill(id, update),
+    failed: (id, error, retry) => {
+      notifyError(error, {
+        action: "save skill instructions",
+        operation: "skills.run",
+        dedupeKey: `skill-autosave:${id}`,
+        onRetry: retry,
+      });
+    },
+  });
 }
 
 interface SkillPickerProps {
+  session?: SkillPromptAutosave;
   selectedSkill: Skill | null;
   onSelectedSkillChange: (skill: Skill | null) => void;
 }
 
 export function SkillPicker({
+  session,
   selectedSkill,
   onSelectedSkillChange,
 }: SkillPickerProps): React.ReactElement {
@@ -49,46 +68,49 @@ export function SkillPicker({
     "idle" | "saving" | "saved"
   >("idle");
   const [saveError, setSaveError] = useState<string | null>(null);
-  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const statusResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
-    null
-  );
-  // The latest not-yet-persisted edit, so navigating away can flush it
-  // instead of silently discarding what the user typed.
-  const pendingSaveRef = useRef<{
-    skillId: string;
-    skillMd: string;
-  } | null>(null);
-  // The skill the detail view is currently showing. In-flight saves
-  // compare against this before touching state, so a response that lands
-  // after a deselect or switch cannot navigate the user back.
+  const statusResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const selectedIdRef = useRef<string | null>(null);
+  const prefixRef = useRef("");
+  const promptRevision = useRef<string | undefined>(undefined);
+  const [promptConflict, setPromptConflict] = useState(false);
+  const [autosave] = useState(() => session ?? createAddinPromptSession());
 
-  const flushPendingSave = (): void => {
-    if (saveTimerRef.current) {
-      clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    const pending = pendingSaveRef.current;
-    pendingSaveRef.current = null;
-    if (!pending) return;
-    // Fire-and-forget: the detail view is going away, so there is no
-    // surface left to report progress or errors on — but the edit itself
-    // must still reach the server.
-    void updateSkill(pending.skillId, {
-      skill_md: pending.skillMd,
-    }).catch(() => {
-      // Deliberately silent: this is the flush of an unmounted editor's last
-      // autosave. There is no longer a surface to report on, and the next
-      // edit to this skill saves the full text again.
-    });
-  };
+  useEffect(() => autosave.subscribe({
+    saved: (id, prompt) => {
+      // Preserve any edits to metadata which landed during the PATCH.
+      setSkills((rows) => rows.map((row) =>
+        row.id === id ? { ...row, ...prompt } : row,
+      ));
+      if (selectedIdRef.current !== id) return;
+      promptRevision.current = prompt.prompt_revision;
+      setSaveError(null);
+      setSaveStatus("saved");
+      statusResetTimerRef.current = setTimeout(() => {
+        statusResetTimerRef.current = null;
+        setSaveStatus("idle");
+      }, 2000);
+    },
+    failed: (id, reason, conflict) => {
+      if (selectedIdRef.current !== id) return false;
+      setSaveStatus("idle");
+      if (conflict) {
+        setPromptConflict(true);
+      } else {
+        setSaveError(reportFault(reason, {
+          fallback: "Mike couldn't save these instructions. Try again.",
+          operation: "skills.run",
+        }).message);
+      }
+      return true;
+    },
+  }), [autosave]);
 
   useEffect(() => {
     let cancelled = false;
+    const read = autosave.beginRead();
     listSkills("assistant", workspaceId)
       .then((all) => {
-        const data = (all ?? []).filter(
+        const data = (all ?? []).map(read.reconcile).filter(
           (skill) =>
             skill.metadata.type === "assistant" &&
             (skill.skill_md ?? "").trim()
@@ -111,10 +133,12 @@ export function SkillPicker({
         });
       })
       .finally(() => {
+        read.done();
         if (!cancelled) setFetchLoading(false);
       });
     return () => {
       cancelled = true;
+      read.done();
     };
   }, [fetchAttempt, workspaceId]);
 
@@ -126,36 +150,37 @@ export function SkillPicker({
       );
       if (!exists) return [selectedSkill, ...current];
       return current.map((skill) =>
-        skill.id === selectedSkill.id ? selectedSkill : skill
+        skill.id === selectedSkill.id
+          ? {
+              ...selectedSkill,
+              skill_md: skill.skill_md,
+              prompt_revision: skill.prompt_revision,
+            }
+          : skill
       );
     });
   }, [selectedSkill]);
 
   useEffect(() => {
-    selectedIdRef.current = selectedSkill?.id ?? null;
-    setPromptMd(
-      selectedSkill
-        ? withoutLeadingTitle(selectedSkill.skill_md ?? "")
-        : ""
-    );
-    setSaveStatus("idle");
-    setSaveError(null);
+    const id = selectedSkill?.id;
+    selectedIdRef.current = id ?? null;
+    const draft = id ? autosave.draft(id) : undefined;
+    const content = selectedSkill ? editorContent(selectedSkill, draft?.markdown) : null;
+    prefixRef.current = content?.prefix ?? "";
+    promptRevision.current = selectedSkill?.prompt_revision;
+    setPromptConflict(!!draft?.conflict);
+    setPromptMd(content?.body ?? "");
+    setSaveStatus(draft && !draft.failed ? "saving" : "idle");
+    setSaveError(draft?.failed && !draft.conflict ? "Mike couldn't save these instructions. Try again." : null);
     return () => {
-      // Runs on deselect, on switching skills, and on unmount. A debounce
-      // timer still pending here holds an edit the user typed; flushing it
-      // (instead of just clearing the timer) keeps navigation from being a
-      // silent data-loss path.
-      flushPendingSave();
+      selectedIdRef.current = null;
+      if (id && !autosave.draft(id)?.failed) autosave.flush(id);
       if (statusResetTimerRef.current) {
         clearTimeout(statusResetTimerRef.current);
         statusResetTimerRef.current = null;
       }
-      // Cleared synchronously before any newer selection re-sets it, so an
-      // in-flight save that resolves after this point sees a mismatch and
-      // stays silent.
-      selectedIdRef.current = null;
     };
-  }, [selectedSkill?.id]);
+  }, [selectedSkill?.id, autosave]);
 
   const readOnly =
     !!selectedSkill &&
@@ -164,61 +189,22 @@ export function SkillPicker({
   const handlePromptChange = (next: string): void => {
     if (!selectedSkill || readOnly) return;
     setPromptMd(next);
-    setSaveStatus("saving");
+    if (!promptConflict) setSaveStatus("saving");
     setSaveError(null);
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     if (statusResetTimerRef.current) {
-      // A stale "Saved → idle" reset must not stamp "idle" over the newer
-      // "Saving…" status this edit just set.
       clearTimeout(statusResetTimerRef.current);
       statusResetTimerRef.current = null;
     }
-    const skillAtChange = selectedSkill;
-    pendingSaveRef.current = { skillId: skillAtChange.id, skillMd: next };
-    saveTimerRef.current = setTimeout(() => {
-      saveTimerRef.current = null;
-      pendingSaveRef.current = null;
-      void updateSkill(skillAtChange.id, { skill_md: next })
-        .then((updated) => {
-          // Bail if the user deselected or switched skills while the
-          // request was in flight: onSelectedSkillChange feeds straight
-          // into setSkillPageSelection in App, so resolving late would
-          // re-open the detail view for a skill the user already left.
-          if (selectedIdRef.current !== skillAtChange.id) return;
-          onSelectedSkillChange({
-            ...skillAtChange,
-            ...updated,
-            metadata: {
-              ...skillAtChange.metadata,
-              ...updated.metadata,
-            },
-            skill_md: updated.skill_md ?? next,
-          });
-          setSaveStatus("saved");
-          statusResetTimerRef.current = setTimeout(() => {
-            statusResetTimerRef.current = null;
-            setSaveStatus("idle");
-          }, 2000);
-        })
-        .catch((reason: unknown) => {
-          if (selectedIdRef.current !== skillAtChange.id) return;
-          setSaveStatus("idle");
-          setSaveError(
-            reportFault(reason, {
-              fallback:
-                "Mike couldn't save these instructions. Try again.",
-              operation: "skills.run",
-            }).message
-          );
-        });
-    }, 800);
+    const prefix = prefixRef.current;
+    const separator = prefix && !prefix.endsWith("\n") && next ? "\n\n" : "";
+    autosave.edit(selectedSkill.id, prefix + separator + next, promptRevision.current);
   };
 
   const openSkill = (skill: Skill): void => {
     // Populate the prompt before mounting the already-loaded editor. Waiting
     // for the selected-skill effect leaves one render where a revisited
     // skill can initialize Tiptap with an empty document.
-    setPromptMd(withoutLeadingTitle(skill.skill_md ?? ""));
+    setPromptMd(editorContent(skill, autosave.draft(skill.id)?.markdown).body);
     onSelectedSkillChange(skill);
   };
 
@@ -269,7 +255,31 @@ export function SkillPicker({
                 ? "Saved"
                 : "")}
         </span>
+        {saveError && (
+          <TextButtonUI
+            className="text-xs underline"
+            onClick={() => {
+              setSaveError(null);
+              setSaveStatus("saving");
+              autosave.flush(selectedSkill.id);
+            }}
+          >
+            Retry
+          </TextButtonUI>
+        )}
       </div>
+
+      {promptConflict && (
+        <SkillPromptConflictUI
+          onDiscard={() => {
+            autosave.discardConflict(selectedSkill.id);
+            onSelectedSkillChange(null);
+            setFetchLoading(true);
+            setSkills([]);
+            setFetchAttempt((count) => count + 1);
+          }}
+        />
+      )}
 
       <div className="mt-3 flex min-h-0 flex-1 flex-col">
         <section
@@ -296,6 +306,7 @@ export function SkillPicker({
           </div>
         </section>
         <SkillAssets
+          key={selectedSkill.id}
           skillId={selectedSkill.id}
           readOnly={readOnly}
         />

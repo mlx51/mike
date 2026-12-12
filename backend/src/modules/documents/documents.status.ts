@@ -1,10 +1,9 @@
 import type { Db } from "../../lib/supabase";
 import { chunkArray } from "../../lib/arrays";
 import { mapWithConcurrency } from "../../lib/concurrency";
-import { createDocumentAccessChecker } from "../../lib/access";
+import { canManageDocument, createDocumentAccessChecker } from "../../lib/access";
 import { attachActiveVersionPaths, attachLatestVersionNumbers } from "../../lib/documentVersions";
 import { failure, internalFailure, ok, type ServiceResult } from "../../lib/serviceResult";
-import { canManageDocument } from "./documents.access";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** A polling batch discloses only readable, active documents, just like detail. */

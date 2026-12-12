@@ -1,6 +1,7 @@
 import type { ErrorKind } from "../appError";
 import { UserFacingError } from "../userFacingError";
 import { asInvalidApiKeyError, InvalidApiKeyError, isInvalidApiKeyError } from "./apiKeyErrors";
+import { azureDeploymentName } from "./models";
 
 /** An actionable setup instruction authored at the provider configuration boundary. */
 export class ProviderConfigurationError extends UserFacingError {}
@@ -59,6 +60,15 @@ function providerKeySource(error: unknown): ProviderKeySource | undefined {
   for (const current of failureChain(error)) {
     const source = (current as { keySource?: unknown }).keySource;
     if (source === "user" || source === "org" || source === "deployment") return source;
+  }
+  return undefined;
+}
+
+/** The provider a failed call was sent to, as withKeySource recorded it. */
+function providerKeyProvider(error: unknown): string | undefined {
+  for (const current of failureChain(error)) {
+    const provider = (current as { keyProvider?: unknown }).keyProvider;
+    if (typeof provider === "string") return provider;
   }
   return undefined;
 }
@@ -150,6 +160,16 @@ function isModelAccessRefusal(error: ApiCallErrorLike): boolean {
   // wrong base URL answers "Route /v1/models/chat not found", which is a
   // deployment fault. Gemini's "models/<id> is not found" still matches.
   return /(?:\b(?:do(?:es)? not|don't|doesn't) have access to (?:(?:the|this|requested) )?model\b|(?<![/\w.-])models?\b[^\n]{0,160}\b(?:not found|not available|does not exist|do(?:es)? not have access)\b|\bno endpoints found for\b)/i.test(body);
+}
+
+/**
+ * Azure OpenAI reaches a model by the resource's endpoint and the deployment's
+ * name, both saved with the key. A 404 says one of them is not there, and not
+ * always as "DeploymentNotFound": a path the resource does not serve answers
+ * "Resource not found" (MIKE-BACKEND-M9). Whoever owns the key corrects it.
+ */
+function isAzureDeploymentNotFound(error: ApiCallErrorLike, provider: string | undefined): boolean {
+  return provider === "azure" && error.statusCode === 404;
 }
 
 // Set by @ai-sdk/gateway on every error it throws.
@@ -316,6 +336,7 @@ export function providerFailureKind(error: unknown): ErrorKind {
   if (response) {
     const apiError = findApiCallError(error)!;
     if (isInvalidApiKeyError(apiError) || isModelAccessRefusal(apiError)) return "chat.provider_rejected";
+    if (isAzureDeploymentNotFound(apiError, providerKeyProvider(error))) return "chat.provider_rejected";
     // The account behind the key was refused: the same condition and the same
     // owner as a rejected key, told apart by dependency_status and provider_error_type.
     if (gatewayRefusalReason(apiError) !== null) return "chat.provider_rejected";
@@ -358,7 +379,11 @@ export function isUserProviderRefusal(error: unknown): boolean {
   if (kind === "chat.provider_out_of_credits") return true;
   if (kind !== "chat.provider_rejected") return false;
   const apiError = findApiCallError(error);
-  return !apiError || gatewayRefusalReason(apiError) === null;
+  if (!apiError) return true;
+  if (gatewayRefusalReason(apiError) !== null) return false;
+  // An Azure 404 without Azure's own verdict could as well be an address we
+  // built wrong: the person is told what to check, and it stays reported.
+  return isModelAccessRefusal(apiError) || !isAzureDeploymentNotFound(apiError, providerKeyProvider(error));
 }
 
 /**
@@ -381,6 +406,16 @@ export function isDeterministicProviderRefusal(error: unknown): boolean {
   if (kind === "chat.provider_rejected" || kind === "chat.provider_out_of_credits") return true;
   const status = providerFailureStatus(error);
   return status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
+/**
+ * A provider failure the same request can get past later: a rate limit that
+ * is not a quota verdict, a 5xx outage, a stalled stream or a dropped
+ * connection. The client offers Retry for it, not support.
+ */
+export function isTransientProviderFailure(error: unknown): boolean {
+  const kind = providerFailureKind(error);
+  return kind === "chat.provider_rate_limited" || kind === "chat.provider_unavailable";
 }
 
 /** Unknown ownership and shared credential failures remain actionable errors. */
@@ -411,6 +446,14 @@ const OUT_OF_CREDITS: Record<ProviderKeySource | "unknown", (label: string) => s
   unknown: (label) => `The ${label} account is out of credits. Top up, or select another model.`,
 };
 
+// A missing Azure deployment names whoever keeps the settings it came from.
+const AZURE_DEPLOYMENT_REMEDY: Record<ProviderKeySource | "unknown", string> = {
+  user: "Check the deployment name and the endpoint in Settings → API Keys, or select another model.",
+  org: "Ask an organization admin to check the deployment name and the Azure OpenAI endpoint, or select another model.",
+  deployment: "Select another model, or contact support.",
+  unknown: "Select another model, or check the deployment name and the Azure OpenAI endpoint.",
+};
+
 function accessFailureMessage(
   error: ApiCallErrorLike,
   context: ProviderContext,
@@ -420,6 +463,9 @@ function accessFailureMessage(
   const quota = quotaRefusal(error);
   if (statusCode === 402 || quota === "credits") {
     return OUT_OF_CREDITS[keySource ?? "unknown"](label);
+  }
+  if (isAzureDeploymentNotFound(error, context.provider)) {
+    return `${label} found no deployment named "${azureDeploymentName(modelId)}". ${AZURE_DEPLOYMENT_REMEDY[keySource ?? "unknown"]}`;
   }
   if (isModelAccessRefusal(error)) {
     return `${modelId} isn't available with the ${label} API key. Select another model.`;
@@ -489,6 +535,14 @@ function classifyProviderStreamError(error: unknown, context: ProviderContext): 
   if (invalidKey) return invalidKey;
   const message = apiError && accessFailureMessage(apiError, context);
   if (message) return new UserFacingError(message, { cause: error });
+  // The provider answered 5xx on every attempt (Gemini's "model is
+  // overloaded"): its outage, which the user can wait out or route around.
+  if (apiError && apiError.statusCode >= 500) {
+    return new UserFacingError(
+      `${context.label} is overloaded or unavailable right now. Wait a moment and try again, or select another model.`,
+      { cause: error },
+    );
+  }
   if (error instanceof Error && error.message) return error;
   return new Error(streamErrorMessage(error, context.label), { cause: error });
 }

@@ -1,3 +1,4 @@
+import { reportFault } from "@/app/lib/userFacingError";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { EditCardsSectionUI, PillButtonUI } from "@mike/ui";
 import { RESPONSE_GLASS_SURFACE } from "./messageStyles";
@@ -78,10 +79,7 @@ function BulkEditActions({
                 try {
                     revert = applyOptimisticResolution(annotation, verb);
                 } catch (e) {
-                    console.error(
-                        "[BulkEditActions] optimistic update threw",
-                        e,
-                    );
+                    reportFault(e, { operation: "documents.edit" });
                 }
                 try {
                     const data = await resolveDocumentEdit(
@@ -100,14 +98,11 @@ function BulkEditActions({
                         downloadUrl: data.download_url,
                     });
                 } catch (e) {
-                    console.error("[BulkEditActions] resolve failed", e);
+                    reportFault(e, { operation: "documents.edit" });
                     try {
                         revert?.();
                     } catch (revertErr) {
-                        console.error(
-                            "[BulkEditActions] revert threw",
-                            revertErr,
-                        );
+                        reportFault(revertErr, { operation: "documents.edit" });
                     }
                     onError?.({
                         editId: annotation.edit_id,

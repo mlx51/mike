@@ -251,6 +251,35 @@ describe("ChatInput skill slash commands", () => {
         expect(input).toHaveValue("Document Quick Action prompt");
     });
 
+    it("requires a choice when two skills share the exact command", async () => {
+        vi.mocked(listSkills).mockResolvedValueOnce([skill, { ...skill, id: "duplicate", access_scope: "shared" }]);
+        const onSubmit = vi.fn();
+        const user = userEvent.setup();
+        render(<ChatInput onSubmit={onSubmit} onCancel={vi.fn()} isLoading={false} />);
+        const input = screen.getByRole("combobox");
+        await user.type(input, "/contract-intake{Enter}");
+        expect(screen.getByText("Private (Shared)")).toBeVisible();
+        expect(input).toHaveValue("/contract-intake");
+        await user.click(screen.getByRole("button", { name: "Send message" }));
+        expect(input).toHaveValue("/contract-intake");
+        expect(onSubmit).not.toHaveBeenCalled();
+        await user.click(input);
+        await user.keyboard("{ArrowDown}{Enter}");
+        expect(input).toHaveValue("");
+    });
+
+    it("retries slash skills after a failed lookup", async () => {
+        vi.mocked(listSkills).mockRejectedValueOnce(new Error("offline"));
+        const user = userEvent.setup();
+        render(<ChatInput onSubmit={vi.fn()} onCancel={vi.fn()} isLoading={false} />);
+        const input = screen.getByRole("combobox");
+        await user.type(input, "/");
+        expect(await screen.findByRole("alert")).toHaveTextContent("Couldn’t load skills");
+        await user.clear(input);
+        await user.type(input, "/cont");
+        expect(await screen.findByText("Contract Intake")).toBeInTheDocument();
+    });
+
     it("treats slash as ordinary input when skill titles cannot form commands", async () => {
         let resolveSkills!: (skills: Skill[]) => void;
         vi.mocked(listSkills).mockReturnValue(

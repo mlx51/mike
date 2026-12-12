@@ -1,3 +1,7 @@
+import { inspectApiRequestInit } from "@/__tests__/inspectApiRequestInit";
+
+inspectApiRequestInit();
+
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { getSessionMock } = vi.hoisted(() => ({ getSessionMock: vi.fn() }));
@@ -1003,10 +1007,34 @@ describe("direct upload sessions", () => {
         expect(reporting.reportError.mock.calls[0]![1]).toMatchObject({ level: "warning", tags: { operation: "upload_session.storage", network: true } });
     });
 
+    function configureWordUploads() {
+        configureMikeApiClient({
+            baseUrl: "https://word-api.test",
+            getAuthHeaders: async () => ({}),
+            fetchImpl: (input, init) => fetchMock(String(input).replace("https://word-api.test", "/api"), init),
+        });
+    }
+
+    it("keeps the Word picker's identifiers for same-name files through completion", async () => {
+        installSuccessfulSessionServer();
+        configureWordUploads();
+        const completed: string[] = [];
+        const outcomes = await uploadWordDocuments([
+            { clientId: "one", file: new File(["a"], "contract.pdf") },
+            { clientId: "two", file: new File(["b"], "contract.pdf") },
+        ], {
+            onProgress: (progress) => {
+                if (progress.status === "completed") completed.push(progress.clientId);
+            },
+        });
+        expect(completed.sort()).toEqual(["one", "two"]);
+        expect(outcomes.map((outcome) => outcome.clientId)).toEqual(["one", "two"]);
+    });
+
     it.each([true, false])("Word reports only exhausted storage retries (recovers: %s)", async recovers => {
         let attempts = 0;
         installSuccessfulSessionServer({ storageUpload: async () => new Response(null, { status: ++attempts > 1 && recovers ? 200 : 503 }) });
-        configureMikeApiClient({ baseUrl: "https://word-api.test", getAuthHeaders: async () => ({}), fetchImpl: (input, init) => fetchMock(String(input).replace("https://word-api.test", "/api"), init) });
+        configureWordUploads();
         const outcomes = await uploadWordDocuments([new File(["a"], "contract.pdf")]);
         expect(outcomes).toMatchObject([{ status: recovers ? "completed" : "error" }]);
         expect(attempts).toBe(recovers ? 2 : 3);

@@ -1,3 +1,4 @@
+import { TEST_USAGE } from "../../__tests__/helpers/modelUsage";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { guardedFetch, vertexAuthClient } = vi.hoisted(() => ({
@@ -10,7 +11,7 @@ const { guardedFetch, vertexAuthClient } = vi.hoisted(() => ({
 vi.mock("./vertexAuth", () => ({ vertexAuthClient }));
 vi.mock("../mcp/client", () => ({ guardedFetch }));
 
-import { completeWithProvider } from "./providers";
+import { completeWithProvider, streamWithProvider } from "./providers";
 import { UserFacingError } from "../userFacingError";
 import { isUserProviderRefusal, providerFailureLevel, providerFailureStatus } from "./providerErrors";
 
@@ -112,6 +113,26 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   vi.clearAllMocks();
+});
+
+describe("provider credential header validation", () => {
+  it.each(["first\nsecond", "first\u200bsecond"])("rejects malformed credentials before generating or streaming", async (claude) => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const options = { usage: TEST_USAGE, model: "claude-opus-5-5", apiKeys: { claude } };
+    const calls = [
+      () => completeWithProvider({ ...options, user: "x" }),
+      () => streamWithProvider({ ...options, systemPrompt: "x", messages: [{ role: "user", content: "x" }] }),
+    ];
+    for (const call of calls) {
+      const failure = await call().catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(UserFacingError);
+      expect(String(failure)).toMatch(/Anthropic API key/);
+      expect(String(failure)).not.toContain("first");
+      expect(providerFailureLevel(failure)).toBe("warning");
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });
 
 describe("Google Vertex AI adapter", () => {

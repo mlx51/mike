@@ -205,6 +205,13 @@ describe("GET /single-documents/:documentId", () => {
         ensureDocAccess.mockResolvedValue(access("viewer", false));
     });
 
+    it("rejects a malformed document id before querying", async () => {
+        errors.documents = { message: "invalid input syntax for type uuid" };
+        const res = await request(app).get("/single-documents/bad-id").set(...AUTH);
+        expect(res.status).toBe(404);
+        expect(res.body).toEqual({ detail: "Document not found" });
+    });
+
     it("returns the file metadata with read-only permissions for a viewer", async () => {
         const res = await request(app).get(`/single-documents/${DOC}`).set(...AUTH);
         expect(res.status).toBe(200);
@@ -478,6 +485,16 @@ describe("DELETE /single-documents/:documentId/versions/:versionId", () => {
 
         expect(res.status).toBe(404);
         expect(res.body.detail).toBe("Document not found");
+        expect(rpcCalls).toEqual([]);
+    });
+
+    it("rejects a malformed version id before the deletion RPC", async () => {
+        ensureDocAccess.mockResolvedValue(access("editor", true));
+        rows.documents[0].user_id = "u1";
+        rpcResult = { data: null, error: { code: "22P02", message: "invalid uuid" } };
+        const res = await request(app).delete(`/single-documents/${DOC}/versions/bad-id`).set(...AUTH);
+        expect(res.status).toBe(404);
+        expect(res.body.detail).toBe("Version not found");
         expect(rpcCalls).toEqual([]);
     });
 

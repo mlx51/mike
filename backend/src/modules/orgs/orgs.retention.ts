@@ -1,6 +1,7 @@
 import type {
     OrgDeparture, OrgDepartureArchive, OrgDepartureArchivePage, OrgDepartureList, OrgDepartureResolution,
 } from "@mike/contracts";
+import { queryFailureCause, selectAllPages } from "../../lib/batchedQuery";
 import { AppError } from "../../lib/appError";
 import { getOrgRole } from "../../lib/access";
 import { failure, internalFailure, ok, type ServiceResult } from "../../lib/serviceResult";
@@ -45,11 +46,16 @@ interface DepartureWorkRow extends OrgDepartureArchive {
 export async function listDepartures(db: Db, actor: ArchiveActor): Promise<ServiceResult<OrgDepartureList>> {
     const denied = await requireOwner(db, actor);
     if (denied) return denied;
-    const { data, error } = await db.rpc("list_org_departure_work", {
-        p_org_id: actor.orgId, p_actor_id: actor.userId, p_limit: DEPARTURE_ITEM_LIMIT + 1,
-    });
-    if (error) return internalFailure(error);
-    const rows = (data ?? []) as DepartureWorkRow[];
+    let rows: DepartureWorkRow[];
+    try {
+        rows = await selectAllPages<DepartureWorkRow>("archived work", (_, limit, offset) =>
+            db.rpc("list_org_departure_work", {
+                p_org_id: actor.orgId, p_actor_id: actor.userId, p_limit: DEPARTURE_ITEM_LIMIT + 1,
+            }).range(offset, offset + limit - 1),
+        );
+    } catch (error) {
+        return internalFailure(queryFailureCause(error));
+    }
     const departures = new Map<string, OrgDeparture>();
     for (const row of rows.slice(0, DEPARTURE_ITEM_LIMIT)) {
         // A departure archives everything in one transaction, so its rows

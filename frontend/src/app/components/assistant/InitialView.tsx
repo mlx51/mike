@@ -17,6 +17,7 @@ interface InitialViewProps {
     onDocumentClick?: (document: Document) => void;
     quickActions: QuickAction[];
     onEditQuickActions: () => void;
+    onRetryQuickActions?: () => void;
 }
 
 const ICON_SIZE = 30;
@@ -27,6 +28,7 @@ export function InitialView({
     inputRef,
     quickActions,
     onEditQuickActions,
+    onRetryQuickActions,
 }: InitialViewProps) {
     const { user } = useAuth();
     const { profile } = useUserProfile();
@@ -160,6 +162,14 @@ export function InitialView({
                             </button>
                         </div>
                         <div className="mt-3 flex flex-wrap justify-center gap-2 text-xs">
+                            {onRetryQuickActions && (
+                                <span role="alert">
+                                    Couldn’t load quick actions.{" "}
+                                    <button type="button" className="underline" onClick={onRetryQuickActions}>
+                                        Retry
+                                    </button>
+                                </span>
+                            )}
                             {visibleQuickActions.map((action) => (
                                 <button
                                     key={action.id}

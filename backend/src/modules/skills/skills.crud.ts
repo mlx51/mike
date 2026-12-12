@@ -1,14 +1,30 @@
 import { captureInlineDocumentCleanup, completeInlineDocumentCleanup } from "../documents/documents.service";
 // skills crud — implementation behind the module facade.
 import { type Db } from "../../lib/supabase";
-import { getOrgRole, parseContentVisibility } from "../../lib/access";
+import { isDeepStrictEqual } from "node:util";
+import { can, getOrgRole, parseContentVisibility } from "../../lib/access";
 import { isPersonalOrg } from "../../lib/personalOrgs";
 // devLog comes from lib/chat/types (a leaf file — importing the whole chat
 // barrel here just for a logger would be a heavy dependency edge).
 import { devLog } from "../../lib/log";
-import { SkillType, SkillMetadata, DEFAULT_SKILL_LANGUAGE, DEFAULT_SKILL_JURISDICTIONS, DEFAULT_SKILL_PRACTICE, SkillRecord } from "./skills.types";
+import {
+  DEFAULT_SKILL_LANGUAGE,
+  DEFAULT_SKILL_JURISDICTIONS,
+  DEFAULT_SKILL_PRACTICE,
+  type SkillAccess,
+  type SkillMetadata,
+  type SkillRecord,
+  type SkillType,
+} from "./skills.types";
 
-import { normalizeOptionalString, normalizeJurisdictions, withSkillAccess, withDatabaseSkill, withOpenSourceSubmission } from "./skills.serialization";
+import {
+  normalizeOptionalString,
+  normalizeJurisdictions,
+  withSkillAccess,
+  withDatabaseSkill,
+  withOpenSourceSubmission,
+  skillPromptRevision,
+} from "./skills.serialization";
 
 import { resolveSkillAccess, resolveCreatorScopedSkill } from "./skills.access";
 
@@ -90,6 +106,9 @@ export async function createSkill(
     .from("skills")
     .insert({
       user_id: userId,
+      // Both clients import Markdown through this endpoint. Only a blank
+      // skill starts with instructions known to come from its creator.
+      creator_authored: skill_md == null && columns_config == null,
       title: title.trim(),
       type,
       prompt_md: skill_md ?? null,
@@ -142,6 +161,7 @@ export async function createSkill(
       {
         role: "owner",
         allowEdit: true,
+        allowPublish: !!orgId,
         isOwner: true,
       },
     ),
@@ -151,6 +171,8 @@ export async function createSkill(
 export type UpdateSkillResult =
   | { ok: true; body: Record<string, unknown> }
   | { ok: false; kind: "not_editable" }
+  | { ok: false; kind: "prompt_conflict" }
+  | { ok: false; kind: "db_error"; error: unknown }
   | { ok: false; kind: "forbidden"; detail: string }
   | { ok: false; kind: "validation"; detail: string };
 
@@ -163,12 +185,24 @@ export async function updateSkill(
     body: {
       metadata?: Partial<SkillMetadata>;
       skill_md?: unknown;
+      expected_prompt_revision?: unknown;
       columns_config?: unknown;
       visibility?: unknown;
     };
   },
 ): Promise<UpdateSkillResult> {
   const { skillId, userId, userEmail, body } = params;
+  const expected = body.expected_prompt_revision;
+  if (
+    expected !== undefined &&
+    (typeof expected !== "string" || !expected.trim() || typeof body.skill_md !== "string")
+  ) {
+    return {
+      ok: false,
+      kind: "validation",
+      detail: "Provide a non-empty expected_prompt_revision together with skill_md text.",
+    };
+  }
   const updates: Record<string, unknown> = {};
   const metadata = body.metadata;
   if (metadata?.title != null) updates.title = metadata.title;
@@ -183,11 +217,11 @@ export async function updateSkill(
     updates.jurisdictions = normalizeJurisdictions(metadata.jurisdictions);
 
   const access = await resolveSkillAccess(db, skillId, userId, userEmail);
-  if (!access || !access.allowEdit) {
+  if (!access || !can(access.role, "content.edit")) {
     return { ok: false, kind: "not_editable" };
   }
-  // Who can open a skill is an Owner's decision, unlike its content,
-  // which an Editor may change.
+  // A delegated Owner must not be able to unpublish a skill, change it
+  // privately, then publish it again under the creator's name.
   const requestedVisibility = parseContentVisibility(
     body.visibility,
     access.skill.org_id,
@@ -205,22 +239,80 @@ export async function updateSkill(
         kind: "forbidden",
         detail: "Only a skill owner can change who has access.",
       };
+    if (requestedVisibility.visibility !== access.skill.visibility && !access.allowPublish)
+      return {
+        ok: false,
+        kind: "forbidden",
+        detail: "Only the creator or an organization admin can publish or unpublish this skill.",
+      };
     updates.visibility = requestedVisibility.visibility;
   }
-  const { data, error } = await db
-    .from("skills")
-    .update(updates)
-    .eq("id", skillId)
-    .select("*")
-    .single();
-  if (error || !data) return { ok: false, kind: "not_editable" };
+  // Editors can still organize metadata. Clients may echo unchanged model
+  // fields (including JSONB with reordered keys). Never write those back
+  // over a concurrent edit.
+  const modelFields = ["title", "prompt_md", "columns_config"] as const;
+  if (!access.allowEdit) {
+    for (const field of modelFields) {
+      if (!(field in updates)) continue;
+      if (!isDeepStrictEqual(updates[field], access.skill[field]))
+        return {
+          ok: false,
+          kind: "forbidden",
+          detail: "Only the creator or an organization admin can edit a published skill's instructions, title or columns.",
+        };
+      delete updates[field];
+    }
+  }
+  // Trust is deliberately one-way. Re-saving a collaborator's instructions
+  // as the creator, or later removing their grant, cannot establish authorship.
+  if (!access.isCreator && modelFields.some((field) => field in updates))
+    updates.creator_authored = false;
+
+  const conflictOrRetry = (
+    current: NonNullable<SkillAccess>,
+  ): UpdateSkillResult => {
+    // A lost response can cause the exact same prompt to be sent twice. Never
+    // acknowledge unverified metadata or visibility changes as a retry.
+    if (
+      Object.keys(updates).every(key => key === "prompt_md" || key === "creator_authored") &&
+      current.skill.prompt_md === body.skill_md
+    ) {
+      return {
+        ok: true,
+        body: withSkillAccess(withDatabaseSkill(current.skill), current),
+      };
+    }
+    return { ok: false, kind: "prompt_conflict" };
+  };
+  if (
+    expected !== undefined &&
+    expected !== skillPromptRevision(access.skill)
+  ) {
+    return conflictOrRetry(access);
+  }
+
+  let query = db.from("skills").update(updates).eq("id", skillId);
+  // A private skill may have been published since the access check.
+  if (access.skill.org_id) query = query.eq("visibility", access.skill.visibility);
+  if (expected !== undefined) {
+    // Another writer (including an older client) can commit after the read.
+    // Check the guard on that same row as part of the UPDATE itself.
+    const revision = access.skill.prompt_revision_id;
+    query = revision == null
+      ? query.is("prompt_revision_id", null)
+      : query.eq("prompt_revision_id", revision);
+  }
+  const { data, error } = await query.select("*").maybeSingle();
+  if (error) return { ok: false, kind: "db_error", error };
+  if (!data) {
+    if (expected === undefined) return { ok: false, kind: "not_editable" };
+    const current = await resolveSkillAccess(db, skillId, userId, userEmail);
+    if (!current?.allowEdit) return { ok: false, kind: "not_editable" };
+    return conflictOrRetry(current);
+  }
   return {
     ok: true,
-    body: withSkillAccess(withDatabaseSkill(data as SkillRecord), {
-      role: access.role,
-      allowEdit: access.allowEdit,
-      isOwner: access.isOwner,
-    }),
+    body: withSkillAccess(withDatabaseSkill(data as SkillRecord), access),
   };
 }
 
@@ -279,11 +371,7 @@ export async function getSkillDetail(
     ok: true,
     body: {
       ...withOpenSourceSubmission(
-        withSkillAccess(withDatabaseSkill(access.skill), {
-          role: access.role,
-          allowEdit: access.allowEdit,
-          isOwner: access.isOwner,
-        }),
+        withSkillAccess(withDatabaseSkill(access.skill), access),
         openSourceSubmission,
       ),
       is_default: !!installation,

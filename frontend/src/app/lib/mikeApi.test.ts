@@ -1,3 +1,7 @@
+import { inspectApiRequestInit } from "@/__tests__/inspectApiRequestInit";
+
+inspectApiRequestInit();
+
 import { listOrgPrivateContent, setOrgPrivateContentPermission, openOrgPrivateContent, closeOrgPrivateContent } from "./mikeApi";
 import { setUserProfilePhoto, listDeletedOrganizations, restoreOrganization } from "./mikeApi";
 import { listOrgDepartures, reassignOrgDepartureArchives, deleteOrgDepartureArchives } from "./mikeApi";
@@ -29,6 +33,7 @@ import {
     SCHEMA_OUT_OF_DATE_MESSAGE,
     UPSTREAM_UNAVAILABLE_MESSAGE,
     addDocumentToProject,
+    apiRequest,
     clearTabularCells,
     completeUserOnboarding,
     copyDocumentVersionFromDocument,
@@ -276,6 +281,8 @@ const lastFetchCall = () => {
 };
 
 beforeEach(() => {
+    // A refusal can end pagination before the last queued response is read.
+    fetchMock.mockReset();
     vi.stubGlobal("fetch", fetchMock);
 });
 
@@ -403,10 +410,30 @@ describe("apiRequest plumbing (via thin wrappers)", () => {
         const { url, init } = lastFetchCall();
         expect(url).toBe("/api/user/profile");
         expect(init.cache).toBe("no-store");
-        expect(init.headers).toMatchObject({
-            Accept: "application/json",
-        });
+        expect(new Headers(init.headers).get("Accept")).toBe("application/json");
         expect(init.credentials).toBe("include");
+    });
+
+    it.each([
+        { kind: "record", headers: { aCcEpT: "text/plain", "X-Trace": "one" } },
+        { kind: "pairs", headers: [["ACCEPT", "text/plain"], ["X-Trace", "one"]] },
+        { kind: "Headers", headers: new Headers({ accept: "text/plain", "X-Trace": "one" }) },
+    ] satisfies { kind: string; headers: HeadersInit }[])("preserves $kind overrides case-insensitively", async ({ headers }) => {
+        fetchMock.mockResolvedValue(jsonResponse({}));
+        await apiRequest("settings.profile", "/user/profile", { headers });
+        const sent = new Headers(lastFetchCall().init.headers);
+        expect(sent.get("Accept")).toBe("text/plain");
+        expect(sent.get("X-Trace")).toBe("one");
+    });
+
+    it("applies defaults to a copy and leaves caller headers untouched", async () => {
+        fetchMock.mockResolvedValue(jsonResponse({}));
+        const headers = new Headers({ "X-Trace": "one" });
+        await apiRequest("settings.profile", "/user/profile", { headers });
+        const sent = new Headers(lastFetchCall().init.headers);
+        expect(sent.get("accept")).toBe("application/json");
+        expect(sent.get("x-trace")).toBe("one");
+        expect(headers.has("accept")).toBe(false);
     });
 
     it("never attaches an Authorization header", async () => {
@@ -415,9 +442,7 @@ describe("apiRequest plumbing (via thin wrappers)", () => {
         await listProjects();
 
         const { init } = lastFetchCall();
-        expect(
-            (init.headers as Record<string, string>).Authorization,
-        ).toBeUndefined();
+        expect(new Headers(init.headers).has("Authorization")).toBe(false);
         expect(init.credentials).toBe("include");
     });
 
@@ -448,6 +473,27 @@ describe("apiRequest plumbing (via thin wrappers)", () => {
             "/api/projects?workspace=org-1&limit=100&offset=0",
             "/api/projects?workspace=org-1&limit=100&offset=100",
         ]);
+    });
+
+    it("counts server rows for offsets but shows each project only once across overlapping pages", async () => {
+        const page = (start: number) => Array.from({ length: 100 }, (_, i) => ({ id: `p${i + start}` }));
+        fetchMock.mockResolvedValueOnce(jsonResponse(page(0)))
+            .mockResolvedValueOnce(jsonResponse(page(99)))
+            .mockResolvedValueOnce(jsonResponse([{ id: "p199" }]));
+
+        const projects = await listProjects({ workspace: "org-1" });
+        expect(projects.map(({ id }) => id)).toEqual(Array.from({ length: 200 }, (_, i) => `p${i}`));
+        expect(lastFetchCall().url).toBe("/api/projects?workspace=org-1&limit=100&offset=200");
+    });
+
+    it("stops a picker request if a full page repeats without progress", async () => {
+        const first = Array.from({ length: 100 }, (_, i) => ({ id: `p${i}` }));
+        fetchMock.mockResolvedValueOnce(jsonResponse(first))
+            .mockResolvedValueOnce(jsonResponse(first))
+            .mockResolvedValueOnce(jsonResponse([]));
+
+        await expect(listProjects({ includeDocuments: true })).rejects.toThrow("Project list did not advance");
+        expect(fetchMock).toHaveBeenCalledTimes(2);
     });
 
     it("loads all pages when documents are requested, including participating projects", async () => {
@@ -686,9 +732,33 @@ describe("apiRequest plumbing (via thin wrappers)", () => {
             path: "/user/profile",
             method: "GET",
             status: 502,
+            operation: "settings.profile",
+            code: null,
             requestId: null,
+            responseKind: "non_json",
             error: expect.any(MikeApiError),
         });
+    });
+
+    it("keeps the gateway id and rejects blank error fields", async () => {
+        fetchMock.mockResolvedValue(Response.json({
+            code: " ", request_id: " ", detail: "  ", reporting_owner: "proxy",
+        }, { status: 409, headers: { "X-Request-ID": "req-header" } }));
+        await expect(getUserProfile()).rejects.toMatchObject({
+            code: null,
+            requestId: "req-header",
+            reportingOwner: undefined,
+            message: "The request could not be completed. Please try again.",
+        });
+    });
+
+    it("propagates cancellation while reading an error response without reporting a server fault", async () => {
+        const response = new Response("", { status: 500 });
+        const abort = new DOMException("Aborted", "AbortError");
+        vi.spyOn(response, "json").mockRejectedValue(abort);
+        fetchMock.mockResolvedValue(response);
+        await expect(getUserProfile()).rejects.toBe(abort);
+        expect(reportApiFailure).not.toHaveBeenCalled();
     });
 
     // MIKE-FRONTEND-5/8: the browser-side "API 502" event must carry the id
@@ -742,8 +812,9 @@ describe("apiRequest plumbing (via thin wrappers)", () => {
         expect(reportNetworkFailure).toHaveBeenCalledOnce();
         expect(reportNetworkFailure).toHaveBeenCalledWith(failure, {
             method: "POST",
-            url: "/api/projects",
+            url: new URL("/api/projects", document.baseURI).href,
             operation: "projects.manage",
+            startedAt: expect.any(Number),
         });
         expect(reportApiFailure).not.toHaveBeenCalled();
     });
@@ -798,6 +869,17 @@ describe("blob requests (downloadUserExport)", () => {
 
         expect(filename).toBe("export.zip");
         expect(await blob.text()).toBe("zip-bytes");
+    });
+
+    it.each([
+        [`attachment; filename="Vertrag M_ller _ __.docx"; filename*=UTF-8''${encodeURIComponent("Vertrag Müller – 契約.docx")}`, "Vertrag Müller – 契約.docx"],
+        ['attachment; filename="Smith; Jones NDA.pdf"', "Smith; Jones NDA.pdf"],
+        ['attachment; filename=""', null],
+        [`attachment; filename*=ISO-8859-1''%A3.pdf; filename="fallback.pdf"`, "fallback.pdf"],
+        [`attachment; filename="fallback.pdf"; filename*=UTF-8''%FE`, "fallback.pdf"],
+    ])("parses the filename from %s", async (disposition, expected) => {
+        fetchMock.mockResolvedValue(new Response("x", { headers: { "content-disposition": disposition } }));
+        expect((await downloadUserExport("e1")).filename).toBe(expected);
     });
 
     it("parses unquoted filenames and returns null when absent", async () => {
@@ -955,7 +1037,10 @@ describe("audit history", () => {
 
         const { url, init } = lastFetchCall();
         expect(url).toBe(
-            "/api/audit?q=agreement&action=document.edited&status=completed&surface=project&from=2026-08-01&to=2026-08-12&sort_by=title&sort_dir=asc&page=3",
+            "/api/audit?q=agreement&action=document.edited&status=completed&surface=project" +
+            "&from=" + encodeURIComponent(new Date(2026, 7, 1).toISOString()) +
+            "&to=" + encodeURIComponent(new Date(2026, 7, 12, 23, 59, 59, 999).toISOString().replace("Z", "999Z")) +
+            "&sort_by=title&sort_dir=asc&page=3",
         );
         expect(init.signal).toBe(controller.signal);
     });
@@ -1268,8 +1353,9 @@ describe("API transport cancellation", () => {
 
         expect(reportNetworkFailure).toHaveBeenCalledExactlyOnceWith(error, {
             method: "POST",
-            url: "/api/chat",
+            url: new URL("/api/chat", document.baseURI).href,
             operation: "chat.turn",
+            startedAt: expect.any(Number),
         });
     });
 });
@@ -3643,9 +3729,7 @@ describe("thin endpoint wrappers", () => {
             expect(init.method ?? "GET").toBe(method ?? "GET");
             if (body !== undefined) {
                 expect(JSON.parse(init.body as string)).toEqual(body);
-                expect(init.headers).toMatchObject({
-                    "Content-Type": "application/json",
-                });
+                expect(new Headers(init.headers).get("Content-Type")).toBe("application/json");
             } else {
                 expect(init.body).toBeUndefined();
             }
@@ -3983,4 +4067,25 @@ describe("organization preferences", () => {
         await getOrgPreferences("org-1", controller.signal);
         expect(lastFetchCall().init.signal).toBe(controller.signal);
     });
+});
+
+it.each([
+    ["America/New_York", "2026-03-08", "2026-03-08T05:00:00.000Z", "2026-03-09T03:59:59.999999Z"],
+    ["America/Santiago", "2026-04-04", "2026-04-04T03:00:00.000Z", "2026-04-05T03:59:59.999999Z"],
+    ["America/Nuuk", "2026-03-28", "2026-03-28T02:00:00.000Z", "2026-03-29T00:59:59.999999Z"],
+])("uses identical local calendar boundaries for audit lists and exports in %s", async (zone, date, from, to) => {
+    const previous = process.env.TZ;
+    process.env.TZ = zone;
+    try {
+        fetchMock.mockImplementation(() => Promise.resolve(jsonResponse({})));
+        const dates = { from: date, to: date };
+        await getAuditHistory(dates);
+        const url = new URL(lastFetchCall().url, "https://example.com");
+        expect.soft(Object.fromEntries(url.searchParams)).toEqual({ from, to });
+        await startUserExport("audit-csv", dates);
+        expect(JSON.parse(String(lastFetchCall().init.body)).params).toEqual({ from, to });
+    } finally {
+        if (previous === undefined) delete process.env.TZ;
+        else process.env.TZ = previous;
+    }
 });

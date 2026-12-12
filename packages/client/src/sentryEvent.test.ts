@@ -406,6 +406,20 @@ describe("value-level redaction (due-diligence findings)", () => {
 });
 
 describe("automatic captures of an already-reported error", () => {
+    it("reads the outer mechanism when Sentry prepends a cause", () => {
+        const { markReported, scrubEvent } = createEventScrubber({ install: "official" });
+        const originalException = new Error("wrapper", { cause: new Error("cause") });
+        const event = (): ScrubbableEvent => ({
+            exception: { values: [
+                { mechanism: { type: "chained", handled: true } },
+                { mechanism: { type: "onunhandledrejection", handled: false } },
+            ] },
+        });
+        expect(scrubEvent(event(), { originalException })?.tags?.capture_source).toBe("unhandled");
+        markReported(originalException);
+        expect(scrubEvent(event(), { originalException })).toBeNull();
+    });
+
     it("drops the global handler's copy (handled: false) but keeps the explicit capture", () => {
         const { markReported, scrubEvent } = createEventScrubber({ install: "official" });
         const failure = new Error("API 502");

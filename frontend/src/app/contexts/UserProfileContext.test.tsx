@@ -288,6 +288,15 @@ it("saves one router's Model Selections under that router's profile field", asyn
 });
 
 describe("UserProfileProvider dark mode", () => {
+    it("keeps the theme and last known settings when a refresh fails", async () => {
+        render(<UserProfileProvider><ProfileSummary /></UserProfileProvider>);
+        await waitFor(() => expect(document.documentElement).toHaveClass("dark"));
+        getUserProfile.mockRejectedValue(new Error("down"));
+        fireEvent.click(screen.getByRole("button", { name: "reload" }));
+        await waitFor(() => expect(screen.getByTestId("degraded")).toHaveTextContent("true"), { timeout: 3000 });
+        expect(document.documentElement).toHaveClass("dark");
+    });
+
     it("switches from dark to light and back to dark", async () => {
         render(
             <UserProfileProvider>

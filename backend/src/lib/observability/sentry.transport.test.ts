@@ -9,7 +9,8 @@ import {
   TOOLS,
 } from "../llm/__tests__/mockLanguageModel";
 import { parseTextToolCalls } from "../llm/toolCallParsing";
-import { resetSentryForTests, scrubEvent } from "./sentry";
+import { AppError } from "../appError";
+import { isReported, reportError, resetSentryForTests, scrubEvent } from "./sentry";
 
 afterEach(async () => {
   await Sentry.close();
@@ -60,17 +61,16 @@ it("drops logged model bodies and positional content from real console envelopes
   }
 });
 
-it("drops the Vercel AI integration's own capture of a tool error (MIKE-BACKEND-5N, -3Q)", async () => {
-  // The real integration, not a hand-written mechanism string: @sentry 11.10
-  // renamed it from auto.vercelai.channel to auto.ai.vercelai, and the drop
-  // silently stopped matching.
+it.each(["pause", "failure"] as const)("keeps only the owner's event for a tool %s", async (outcome) => {
+  // Deliberately install the integration excluded by production. Its early
+  // capture must be suppressed even for a wrapped failure.
   const captured: Sentry.ErrorEvent[] = [];
   const sent: Sentry.Event[] = [];
-  resetSentryForTests("community");
+  resetSentryForTests("community", { initialized: true });
   Sentry.init({
     dsn: "https://test@sentry.invalid/1",
     defaultIntegrations: false,
-    integrations: [Sentry.vercelAIIntegration()],
+    integrations: [Sentry.vercelAIIntegration(), Sentry.linkedErrorsIntegration()],
     beforeSend: (event, hint) => {
       captured.push(event);
       return scrubEvent(event, hint);
@@ -85,7 +85,9 @@ it("drops the Vercel AI integration's own capture of a tool error (MIKE-BACKEND-
       flush: async () => true,
     }),
   });
-  const pause = new AssistantStreamAskInputsPause();
+  const error = outcome === "pause"
+    ? new AssistantStreamAskInputsPause()
+    : new Error("tool", { cause: new Error("underlying") });
   const model = await makeModel([callStep("c1", "read_document", { doc_id: "d" })]);
   await expect(
     streamAiSdk(
@@ -95,15 +97,19 @@ it("drops the Vercel AI integration's own capture of a tool error (MIKE-BACKEND-
         messages: [{ role: "user", content: "go" }],
         tools: TOOLS,
         runTools: async () => {
-          throw pause;
+          throw error;
         },
       },
       config(model),
     ),
-  ).rejects.toBe(pause);
+  ).rejects.toBe(error);
+  expect(isReported(error)).toBe(true);
+  if (outcome === "failure") {
+    reportError(new AppError("chat.stream_failed", "Model stream failed", { cause: error }));
+  }
   expect(await Sentry.flush(2000)).toBe(true);
-  // The integration did file the pause as unhandled...
-  expect(captured.map((event) => event.exception?.values?.[0]?.mechanism?.handled)).toEqual([false]);
-  // ...and that copy never leaves the process.
-  expect(sent).toEqual([]);
+  expect(captured.some(event => event.exception?.values?.at(-1)?.mechanism?.handled === false)).toBe(true);
+  expect(sent.map(event => event.tags?.error_kind)).toEqual(
+    outcome === "pause" ? [] : ["chat.stream_failed"],
+  );
 });

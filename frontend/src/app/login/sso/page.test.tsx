@@ -24,9 +24,20 @@ vi.mock("@/app/components/site-logo", () => ({
 
 describe("SsoLoginPage", () => {
     beforeEach(() => {
+        window.history.replaceState(null, "", "/login/sso");
         startSso.mockReset();
         replace.mockReset();
         startSso.mockResolvedValue({ url: "https://idp.example/saml" });
+    });
+
+    it("includes the original chat in the SSO callback", async () => {
+        const next = "/projects/p1/assistant/chat/c1?tab=files";
+        window.history.replaceState(null, "", "/login/sso?next=" + encodeURIComponent(next));
+        const user = userEvent.setup();
+        render(<SsoLoginPage />);
+        await user.type(screen.getByRole("textbox", { name: "Email" }), "lawyer@example.com");
+        await user.click(screen.getByRole("button", { name: "Continue" }));
+        expect(startSso).toHaveBeenCalledWith(next, "lawyer@example.com");
     });
 
     it("starts SSO with the company email", async () => {

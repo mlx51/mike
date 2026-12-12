@@ -18,7 +18,7 @@ vi.mock("../tools/documentOps", async (importOriginal) => {
     };
 });
 
-import { spotlight } from "../contextBuilders";
+import { spotlight, withDocumentList } from "../contextBuilders";
 import { runToolCalls } from "../tools/toolDispatcher";
 import type { TurnReadState } from "../tools/documentOps";
 import type { DocStore } from "../types";
@@ -198,4 +198,27 @@ describe("document tool spotlighting", () => {
         expect(content).not.toContain('"filename":');
         expect(readDocumentContent).not.toHaveBeenCalled();
     });
+});
+
+it("keeps project folders in both document listings for identical filenames", async () => {
+    const docs = new Map(["Draft", "Executed"].map((folder_path, i) => [
+        "doc-" + i, { folder_path, filename: "SPA.docx", file_type: "docx", storage_path: folder_path },
+    ] as const));
+    const result = await runToolCalls([
+        { id: "1", function: { name: "list_documents", arguments: "{}" } },
+    ], docs, "u1", {} as never, vi.fn());
+    expect.soft(JSON.parse(firstToolContent(result)).map((doc: { folder_path: string }) => doc.folder_path))
+        .toEqual(["Draft", "Executed"]);
+    expect(withDocumentList("Example", docs)).toContain("Executed / SPA.docx");
+});
+
+it("gives repeated or long ask_inputs ids distinct keys", async () => {
+    const long = "a".repeat(80);
+    const ids = ["term", "term", "term-2", long + "1", long + "2"];
+    const items = ids.map((id) => ({ id, kind: "text", question: "Term?" }));
+    const result = await runToolCalls([
+        { id: "1", function: { name: "ask_inputs", arguments: JSON.stringify({ items }) } },
+    ], new Map(), "u1", {} as never, vi.fn());
+    const keys = result.askInputsEvents[0].items.map((item) => item.id);
+    expect(new Set(keys).size).toBe(ids.length);
 });

@@ -1,5 +1,8 @@
 "use client";
 
+import { createUploadDocumentHandler, collectUploadOutcomes } from "@mike/client";
+import { appendMissingById } from "@/app/lib/idCollections";
+
 import {
     useState,
     useCallback,
@@ -24,6 +27,7 @@ import { AddDocButton } from "./AddDocButton";
 import { PlaybookPickerModal } from "../playbooks/PlaybookPickerModal";
 import {
     PlaybookPillUI,
+    TextButtonUI,
     COMPOSER_SEND_BUTTON_CLASS,
     ExcerptModalUI,
     ExcerptPillUI,
@@ -61,8 +65,6 @@ import type { DirectoryTab } from "../shared/useDirectoryData";
 import { cn } from "@/app/lib/utils";
 import { LIQUID_GLASS_TRANSLUCENT_CLASS } from "@/app/components/ui/liquid-surface";
 import {
-    UploadBatchError,
-    failedUploadMessage,
     listSkills,
     uploadProjectDocuments,
     uploadStandaloneDocuments,
@@ -95,6 +97,8 @@ export interface ChatInputHandle {
     ) => void;
     /** Attaches a playbook to run on the documents, as the picker does. */
     attachPlaybook: (playbook: { id: string; title: string }) => void;
+    /** Opens the model picker. */
+    openModelPicker: () => void;
 }
 
 interface Props {
@@ -214,7 +218,7 @@ function ChatInputForChatImpl(
     const apiKeys = useModelApiKeys();
     const configuredModels = useConfiguredModels();
     const configuredModelIds = useMemo(
-        () => configuredModels.map((model) => model.id),
+        () => (configuredModels ?? []).map((model) => model.id),
         [configuredModels],
     );
     // A degraded profile is the local fallback, whose router lists are empty
@@ -275,7 +279,8 @@ function ChatInputForChatImpl(
     const [slashSkills, setSlashSkills] = useState<Skill[] | null>(
         null,
     );
-    const [activeSlashIndex, setActiveSlashIndex] = useState(0);
+    const [activeSlashIndex, setActiveSlashIndex] = useState<number | null>(null);
+    const [slashLoadFailed, setSlashLoadFailed] = useState(false);
     const [slashMenuDismissed, setSlashMenuDismissed] = useState(false);
     const dragDepthRef = useRef(0);
     const localFileInputRef = useRef<HTMLInputElement>(null);
@@ -291,6 +296,7 @@ function ChatInputForChatImpl(
         };
     }, []);
 
+    const [modelPickerRequest, setModelPickerRequest] = useState<number>();
     const handleModelChange = useCallback(
         (nextModel: string) => {
             setModel(nextModel);
@@ -327,14 +333,15 @@ function ChatInputForChatImpl(
         slashSkills ?? [],
         slashQuery,
     );
-    const slashCommandsLoading = slashQuery !== null && slashSkills === null;
+    const exactSkill = slashQuery ? exactSlashSkill(matchingSkills, slashQuery) : undefined;
+    const slashCommandsLoading = slashQuery !== null && slashSkills === null && !slashLoadFailed;
     const slashMenuOpen =
         !slashMenuDismissed &&
         !selectedSkill &&
         slashQuery !== null &&
         matchingSkills.length > 0;
     const resolvedSlashIndex = Math.min(
-        activeSlashIndex,
+        activeSlashIndex ?? (exactSkill === null ? -1 : 0),
         Math.max(0, matchingSkills.length - 1),
     );
 
@@ -357,7 +364,7 @@ function ChatInputForChatImpl(
                 if (!cancelled) setSlashSkills(skills);
             })
             .catch(() => {
-                if (!cancelled) setSlashSkills([]);
+                if (!cancelled) setSlashLoadFailed(true);
             });
 
         return () => {
@@ -419,19 +426,10 @@ function ChatInputForChatImpl(
                     filename: file.name,
                 })),
             ]);
-            const addCompletedDocument = (document: Document) => {
-                if (!uploadGenerationActiveRef.current) return;
-                addAttachedDocuments([document]);
-                setDroppedDocuments((prev) => {
-                    const existing = new Set(
-                        prev.map((document) => document.id),
-                    );
-                    return [
-                        ...prev,
-                        ...(existing.has(document.id) ? [] : [document]),
-                    ];
-                });
-            };
+            const addCompletedDocuments = createUploadDocumentHandler<Document>((documents) => {
+                addAttachedDocuments(documents);
+                setDroppedDocuments((prev) => appendMissingById(prev, documents));
+            });
             const handleProgress = (progress: UploadProgress<Document>) => {
                 if (!uploadGenerationActiveRef.current) return;
                 if (
@@ -445,42 +443,30 @@ function ChatInputForChatImpl(
                     );
                 }
                 if (progress.status === "completed" && progress.result) {
-                    addCompletedDocument(progress.result);
+                    addCompletedDocuments([progress.result]);
                 }
             };
             try {
                 const uploadsToProject = dropUploadsToProject && !!projectId;
-                const outcomes = uploadsToProject
-                    ? await uploadProjectDocuments(projectId, uploadInputs, {
-                          onProgress: handleProgress,
-                      })
-                    : await uploadStandaloneDocuments(
-                          uploadInputs,
-                          { onProgress: handleProgress },
-                          workspace,
-                      );
-                if (!uploadGenerationActiveRef.current) return;
-                const uploaded = outcomes.flatMap((outcome) =>
-                    outcome.status === "completed" && outcome.result
-                        ? [outcome.result]
-                        : [],
+                const options = { onProgress: handleProgress };
+                const { uploaded, failureMessage } = await collectUploadOutcomes(
+                    uploadsToProject
+                        ? uploadProjectDocuments(projectId, uploadInputs, options)
+                        : uploadStandaloneDocuments(uploadInputs, options, workspace),
                 );
-                uploaded.forEach(addCompletedDocument);
+                if (!uploadGenerationActiveRef.current) return;
+                addCompletedDocuments(uploaded);
                 if (uploadsToProject && uploaded.length > 0) {
                     onDocumentsUploaded?.(uploaded);
                 }
-                if (outcomes.some((outcome) => outcome.status === "error")) {
-                    setUploadWarning(failedUploadMessage(outcomes));
-                }
+                if (failureMessage) setUploadWarning(failureMessage);
             } catch (error) {
                 if (!uploadGenerationActiveRef.current) return;
                 setUploadWarning(
-                    error instanceof UploadBatchError
-                        ? failedUploadMessage(error.outcomes)
-                        : userFacingApiError(
-                              error,
-                              "Documents could not be uploaded. Please try again.",
-                          ),
+                    userFacingApiError(
+                        error,
+                        "Documents could not be uploaded. Please try again.",
+                    ),
                 );
             } finally {
                 if (uploadGenerationActiveRef.current) {
@@ -502,6 +488,7 @@ function ChatInputForChatImpl(
     );
 
     useImperativeHandle(ref, () => ({
+        openModelPicker: () => setModelPickerRequest((n) => (n ?? 0) + 1),
         addDoc: (doc: Document) => {
             setAttachedDocs((prev) => {
                 if (prev.some((d) => d.id === doc.id)) return prev;
@@ -592,7 +579,8 @@ function ChatInputForChatImpl(
 
     const updateInput = (el: HTMLTextAreaElement) => {
         setValue(el.value);
-        setActiveSlashIndex(0);
+        setActiveSlashIndex(null);
+        if (slashCommandQuery(el.value) === null) setSlashLoadFailed(false);
         setSlashMenuDismissed(false);
         el.style.height = "auto";
         el.style.height = `${el.scrollHeight}px`;
@@ -680,11 +668,17 @@ function ChatInputForChatImpl(
     const handleSubmit = () => {
         const query = value.trim();
         if (!composerOpen || slashCommandsLoading) return;
-        const slashSkill = slashQuery
-            ? exactSlashSkill(slashSkills ?? [], slashQuery)
-            : undefined;
-        if (slashSkill) {
-            selectSlashSkill(slashSkill);
+        if (slashQuery && slashLoadFailed) {
+            setSlashLoadFailed(false);
+            return;
+        }
+        if (exactSkill === null) {
+            setSlashMenuDismissed(false);
+            textareaRef.current?.focus();
+            return;
+        }
+        if (exactSkill) {
+            selectSlashSkill(exactSkill);
             return;
         }
         submitMessage(query, selectedSkill);
@@ -710,14 +704,14 @@ function ChatInputForChatImpl(
             if (e.key === "ArrowUp") {
                 e.preventDefault();
                 setActiveSlashIndex(
-                    (resolvedSlashIndex - 1 + matchingSkills.length) %
+                    (Math.max(0, resolvedSlashIndex) - 1 + matchingSkills.length) %
                         matchingSkills.length,
                 );
                 return;
             }
             if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
-                selectSlashSkill(matchingSkills[resolvedSlashIndex]);
+                if (resolvedSlashIndex >= 0) selectSlashSkill(matchingSkills[resolvedSlashIndex]);
                 return;
             }
         }
@@ -735,10 +729,17 @@ function ChatInputForChatImpl(
     return (
         <>
             <div className="relative w-full">
+                {slashQuery && slashLoadFailed && (
+                    <div role="alert" className="mb-1 text-sm text-gray-600">
+                        Couldn’t load skills.{" "}
+                        <TextButtonUI onClick={() => setSlashLoadFailed(false)}>Retry</TextButtonUI>
+                    </div>
+                )}
                 {slashMenuOpen && (
                     <SkillSlashMenu
                         skills={matchingSkills}
                         activeIndex={resolvedSlashIndex}
+                        ambiguous={exactSkill === null}
                         onSelect={selectSlashSkill}
                     />
                 )}
@@ -863,7 +864,7 @@ function ChatInputForChatImpl(
                             }
                             aria-expanded={slashMenuOpen}
                             aria-activedescendant={
-                                slashMenuOpen && matchingSkills.length > 0
+                                slashMenuOpen && resolvedSlashIndex >= 0
                                     ? `${SKILL_SLASH_MENU_ID}-${resolvedSlashIndex}`
                                     : undefined
                             }
@@ -926,6 +927,7 @@ function ChatInputForChatImpl(
                                     onNoModelsClick={setNoModelsWarning}
                                     reasoningLevel={reasoningLevel}
                                     onReasoningChange={handleReasoningChange}
+                                    openRequest={modelPickerRequest}
                                 />
                             )}
                             <button

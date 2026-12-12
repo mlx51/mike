@@ -2,6 +2,8 @@
 
 import { useEffect, type ReactNode } from "react";
 import { usePathname, useRouter } from "next/navigation";
+import { TextButtonUI } from "@mike/ui";
+import { EmptyState } from "@/app/components/ui/empty-state";
 import { FullScreenLoader } from "@/app/components/shared/FullScreenLoader";
 import { useAuth } from "@/app/contexts/AuthContext";
 import { useUserProfile } from "@/app/contexts/UserProfileContext";
@@ -10,7 +12,7 @@ export function OnboardingGate({ children }: { children: ReactNode }) {
     const pathname = usePathname();
     const router = useRouter();
     const { user } = useAuth();
-    const { profile, loading } = useUserProfile();
+    const { profile, loading, apiKeysDegraded, reloadProfile } = useUserProfile();
     const isOnboardingRoute = pathname.startsWith("/onboarding");
     // Credential-recovery pages must stay reachable even when onboarding is
     // incomplete: a recovery link logs the user in, and bouncing them to
@@ -49,6 +51,20 @@ export function OnboardingGate({ children }: { children: ReactNode }) {
     ]);
 
     if (!user) return <>{children}</>;
+    if (!loading && !profile && apiKeysDegraded) {
+        // The first read failed before the app could determine onboarding
+        // status. Keep recovery links usable and allow a retry on every page.
+        if (isAuthTransitionRoute) return <>{children}</>;
+        return (
+            <div role="alert" className="flex min-h-dvh items-center justify-center bg-gray-50/80">
+                <EmptyState
+                    className="items-center text-center"
+                    title="Your profile couldn’t load"
+                    action={<TextButtonUI onClick={() => void reloadProfile()}>Retry</TextButtonUI>}
+                />
+            </div>
+        );
+    }
     if (loading || !profile) return <FullScreenLoader />;
     if (needsOnboarding && !isOnboardingRoute && !isAuthTransitionRoute) {
         return <FullScreenLoader />;

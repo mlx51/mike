@@ -20,15 +20,17 @@ import {
 } from "../../lib/storage";
 import { convertedPdfKey, docxToPdf } from "../../lib/convert";
 import { enqueueConversion } from "../../lib/queue/conversionQueue";
-import { contentSha256, loadActiveVersion } from "../../lib/documentVersions";
-import { creatorScopedAllowed } from "../../lib/access";
+import { contentSha256, loadActiveVersion, type ActiveVersion } from "../../lib/documentVersions";
+import { enqueueStorageCleanup } from "../../lib/dbq/enqueue";
+import { canManageDocument } from "../../lib/access";
 import { can, DOCUMENT_EDIT_FORBIDDEN } from "../../lib/permissions";
 import {
     documentSuffix,
+    documentVersionFilename,
     shouldConvertToPdf,
 } from "../../lib/documentTypes";
 import { deleteDocumentAndVersionFiles, type Db } from "./documents.shared";
-import { canManageDocument, ensureDocumentAccess } from "./documents.access";
+import { ensureDocumentAccess } from "./documents.access";
 
 // ---------------------------------------------------------------------------
 // Versions list
@@ -74,47 +76,34 @@ export async function listVersions(
 // Create version from another document
 // ---------------------------------------------------------------------------
 
-export async function createVersionFromDocument(
-    params: {
-        documentId: string;
-        sourceDocumentId: string;
-        requestedFilename: string | null;
-        userId: string;
-        userEmail: string | undefined;
-    },
-    db: Db,
-): Promise<
-    | { ok: true; version: unknown }
-    | {
-          ok: false;
-          kind:
-              | "target_not_found"
-              | "target_forbidden"
-              | "source_not_found"
-              | "source_not_owner"
-              | "source_no_active"
-              | "source_bytes"
-              | "source_bytes";
-          detail: string;
-      }
-    // Internal failures carry the cause as an AppError: the route hands it to
-    // sendInternalError, which reports it once with the kind and the code
-    // (a failed RPC's SQLSTATE, a storage SDK's error) on the event.
-    | {
-          ok: false;
-          kind: "storage_write" | "version_insert" | "source_delete";
-          detail: string;
-          error: AppError;
-      }
-> {
-    const {
-        documentId,
-        sourceDocumentId,
-        requestedFilename,
-        userId,
-        userEmail,
-    } = params;
+type VersionCopyParams = {
+    documentId: string;
+    sourceDocumentId: string;
+    requestedFilename: string | null;
+    userId: string;
+    userEmail: string | undefined;
+};
 
+type VersionCopyRefusal = {
+    ok: false;
+    kind:
+        | "target_not_found"
+        | "target_forbidden"
+        | "source_not_found"
+        | "source_forbidden"
+        | "source_changed"
+        | "source_no_active"
+        | "source_bytes";
+    detail: string;
+};
+
+type VersionCopy = { ok: true; willDeleteSource: boolean; active: ActiveVersion };
+
+async function loadVersionCopy(
+    { documentId, sourceDocumentId, userId, userEmail }: VersionCopyParams,
+    db: Db,
+    expected?: VersionCopy,
+): Promise<VersionCopy | VersionCopyRefusal> {
     const targetAccess = await ensureDocumentAccess(
         documentId,
         userId,
@@ -160,14 +149,13 @@ export async function createVersionFromDocument(
             !targetDoc.project_id &&
             sourceDoc.user_id === userId &&
             targetDoc.user_id === userId);
-    if (
-        willDeleteSource &&
-        !creatorScopedAllowed(sourceAccess, sourceDoc.user_id)
-    ) {
+    // A move destroys the source. Apply the same current permissions as DELETE
+    // before copying any bytes, even when the caller originally uploaded it.
+    if (willDeleteSource && !canManageDocument(sourceAccess, sourceDoc)) {
         return {
             ok: false,
-            kind: "source_not_owner",
-            detail: "Only the source document's creator can move it into a version.",
+            kind: "source_forbidden",
+            detail: "You do not have permission to move the source document into a version.",
         };
     }
 
@@ -178,6 +166,38 @@ export async function createVersionFromDocument(
             kind: "source_no_active",
             detail: "Source document has no active version.",
         };
+    // Replacing an existing version keeps its ID but changes its storage key.
+    if (expected && (willDeleteSource !== expected.willDeleteSource ||
+        active.id !== expected.active.id || active.storage_path !== expected.active.storage_path)) {
+        return {
+            ok: false,
+            kind: "source_changed",
+            detail: "The source document changed during the copy. Refresh and try again.",
+        };
+    }
+    return { ok: true, willDeleteSource, active };
+}
+
+export async function createVersionFromDocument(
+    params: VersionCopyParams,
+    db: Db,
+): Promise<
+    | { ok: true; version: unknown }
+    | VersionCopyRefusal
+    // Internal failures carry the cause as an AppError: the route hands it to
+    // sendInternalError, which reports it once with the kind and the code
+    // (a failed RPC's SQLSTATE, a storage SDK's error) on the event.
+    | {
+          ok: false;
+          kind: "storage_write" | "version_insert" | "source_delete";
+          detail: string;
+          error: AppError;
+      }
+> {
+    const { documentId, sourceDocumentId, requestedFilename, userId } = params;
+    const initial = await loadVersionCopy(params, db);
+    if (!initial.ok) return initial;
+    const { willDeleteSource, active } = initial;
     const sourceType = active.file_type ?? "";
 
     const bytes = await downloadFile(active.storage_path);
@@ -190,7 +210,7 @@ export async function createVersionFromDocument(
 
     const filename =
         requestedFilename && requestedFilename.trim()
-            ? requestedFilename.trim().slice(0, 200)
+            ? documentVersionFilename(requestedFilename, active)
             : active.filename?.trim() || "Untitled document";
     const suffix = sourceType || documentSuffix(filename);
     const versionSlug = crypto.randomUUID().replace(/-/g, "");
@@ -262,6 +282,14 @@ export async function createVersionFromDocument(
         }
     }
 
+    // Copying and conversion can outlast a grant or a concurrent edit.
+    const current = await loadVersionCopy(params, db, initial);
+    if (!current.ok) {
+        const keys = pdfStoragePath && pdfStoragePath !== key ? [key, pdfStoragePath] : [key];
+        await enqueueStorageCleanup(db, keys);
+        return current;
+    }
+
     const { data: versionRow, error: verErr } = await createDocumentVersion(
         db,
         {
@@ -303,10 +331,13 @@ export async function createVersionFromDocument(
         });
     }
 
-    if (willDeleteSource) {
+    // Inline indexing or conversion queueing may take time after the target
+    // commits. If the move is no longer safe, keep the successful copy.
+    if (willDeleteSource && (await loadVersionCopy(params, db, initial)).ok) {
         const { error: deleteErr } = await deleteDocumentAndVersionFiles(
             db,
             sourceDocumentId,
+            active.id,
         );
         if (deleteErr) {
             return {
@@ -372,10 +403,19 @@ export async function renameVersion(
     if (!can(access.projectRole, "content.edit"))
         return { ok: false, status: 403, detail: DOCUMENT_EDIT_FORBIDDEN };
 
-    const filename =
-        typeof rawFilename === "string" && rawFilename.trim()
-            ? rawFilename.trim().slice(0, 200)
-            : null;
+    if (typeof rawFilename !== "string" || !rawFilename.trim())
+        return { ok: false, status: 400, detail: "Filename is required" };
+
+    const { data: source, error: sourceError } = await db
+        .from("document_versions")
+        .select("filename, file_type")
+        .eq("id", versionId)
+        .eq("document_id", documentId)
+        .is("deleted_at", null)
+        .maybeSingle();
+    if (sourceError) throw sourceError;
+    if (!source) return { ok: false, detail: "Version not found" };
+    const filename = documentVersionFilename(rawFilename, source);
 
     const { data: updated, error } = await db
         .from("document_versions")

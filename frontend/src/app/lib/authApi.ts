@@ -1,8 +1,9 @@
-import { BACKEND_REPORTING_OWNER } from "@mike/client";
+import { fetchWithReporting, type FetchOptions } from "./fetchWithReporting";
+import type { BACKEND_REPORTING_OWNER } from "@mike/client";
+import { HttpError, readHttpFailure } from "./httpFailure";
 import {
     markErrorHandled,
     reportApiFailure,
-    reportNetworkFailure,
 } from "@/app/lib/errorReporting";
 import {
     reportedUpstreamMessage,
@@ -23,17 +24,8 @@ export interface MfaFactor {
     status?: string;
 }
 
-export class AuthApiError extends Error {
-    status: number;
-    code: string | null;
-    /**
-     * The id the API stamped on this request. Support cannot find an auth
-     * failure in the logs without it, and `describeError` reads it straight
-     * off the error, so it has to be carried here the way `MikeApiError`
-     * carries it.
-     */
-    requestId: string | null;
-    reportingOwner?: typeof BACKEND_REPORTING_OWNER;
+export class AuthApiError extends HttpError {
+    override name = "AuthApiError";
 
     constructor(
         status: number,
@@ -42,88 +34,49 @@ export class AuthApiError extends Error {
         requestId: string | null = null,
         reportingOwner?: typeof BACKEND_REPORTING_OWNER,
     ) {
-        super(message);
-        this.name = "AuthApiError";
-        this.status = status;
-        this.code = code;
-        this.requestId = requestId;
-        this.reportingOwner = reportingOwner;
+        super({ message, status, code, requestId, reportingOwner });
     }
 }
 
-/**
- * `report: false` marks a failure handled instead of sending it: a caller
- * retrying the same request (AuthContext's session check during an outage)
- * reports the first failure of its streak, not every attempt.
- */
+type AuthReporting = Pick<FetchOptions, "suppressFailure">;
+
 async function authRequest<T>(
     operation: Operation,
     path: string,
     init?: RequestInit,
-    { report = true }: { report?: boolean } = {},
+    { suppressFailure }: AuthReporting = {},
 ): Promise<T> {
     const url = `/api/auth${path}`;
     const method = init?.method ?? "GET";
-    let response: Response;
-    try {
-        response = await fetch(url, {
-            ...init,
-            credentials: "include",
-            cache: "no-store",
-            headers: {
-                ...(init?.body ? { "Content-Type": "application/json" } : {}),
-                ...(init?.headers as Record<string, string> | undefined),
-            },
-        });
-    } catch (error) {
-        // Same rule as mikeApi: a request that never got a response is one
-        // "API unreachable" event per outage, never one per auth screen. An
-        // abort is the caller's doing, not an outage.
-        if (!report) markErrorHandled(error);
-        else if (!init?.signal?.aborted) {
-            reportNetworkFailure(error, { method, url });
-        }
-        throw error;
-    }
+    const response = await fetchWithReporting(url, {
+        ...init,
+        credentials: "include",
+        cache: "no-store",
+    }, { operation, suppressFailure, defaultJsonHeader: init?.body ? "Content-Type" : undefined });
     if (!response.ok) {
-        const body = (await response.json().catch(() => ({}))) as {
-            code?: unknown;
-            detail?: unknown;
-            request_id?: unknown;
-            reporting_owner?: unknown;
-        };
-        const code = typeof body.code === "string" ? body.code : null;
-        // Mirrors mikeApi.toApiError: the body wins, the header is the
-        // fallback for a response that carried no JSON id.
-        const requestId =
-            typeof body.request_id === "string" && body.request_id
-                ? body.request_id
-                : response.headers.get("x-request-id");
+        const { status, code, detail, requestId, reportingOwner } = await readHttpFailure(response);
         const error = new AuthApiError(
-            response.status,
+            status,
             code,
-            (code && reportedUpstreamMessage(code)) ??
-                (response.status < 500 && typeof body.detail === "string"
-                    ? body.detail
-                    : "Authentication could not be completed."),
+            reportedUpstreamMessage(code) ?? detail ?? "Authentication could not be completed.",
             requestId,
-            body.reporting_owner === BACKEND_REPORTING_OWNER ? BACKEND_REPORTING_OWNER : undefined,
+            reportingOwner,
         );
         // A 4xx is the auth server's intentional answer (wrong password, a
         // spent link); a 5xx is a fault, reported under the same request id
         // the backend attached to its own event, unless the backend or the
         // gateway explicitly claims ownership in the response.
-        if (!report) markErrorHandled(error);
-        else if (response.status >= 500) {
+        if (suppressFailure?.(error)) markErrorHandled(error);
+        else if (status >= 500) {
             reportApiFailure({
                 operation,
                 path: url,
-                status: response.status,
+                status,
                 code,
                 requestId,
                 method,
                 error,
-                reportingOwner: error.reportingOwner,
+                reportingOwner,
             });
         }
         throw error;
@@ -133,7 +86,7 @@ async function authRequest<T>(
 }
 
 export async function getAuthSession(
-    options: { report?: boolean } = {},
+    options: AuthReporting = {},
 ): Promise<AuthUser | null> {
     try {
         return (

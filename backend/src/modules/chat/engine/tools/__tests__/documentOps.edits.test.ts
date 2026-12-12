@@ -51,14 +51,6 @@ const change = {
   contextAfter: "after",
   reason: "clarify",
 };
-const editRow = {
-  id: "edit",
-  change_id: "change",
-  deleted_text: "old",
-  inserted_text: "new",
-  context_before: "before",
-  context_after: "after",
-};
 beforeEach(() => {
   vi.resetAllMocks();
   mocks.docAccess.mockResolvedValue({
@@ -71,6 +63,7 @@ beforeEach(() => {
     id: "active",
     filename: "Renamed.docx",
     storage_path: "current",
+    content_sha256: "hash",
   });
   mocks.downloadFile.mockResolvedValue(new ArrayBuffer(4));
   mocks.apply.mockResolvedValue({
@@ -84,43 +77,25 @@ const initial = () => [
   { table: "documents", data: { id: "doc" } },
   { table: "user_profiles", data: { display_name: "Author" } },
 ];
-function newVersionDb(
-  options: {
-    editsFail?: boolean;
-    createFail?: boolean;
-    activation?: boolean;
-  } = {},
-) {
-  const fake = scriptedDb([
-    ...initial(),
-    { table: "document_versions", data: { filename: "Renamed.docx" } },
-    ...(!options.createFail
-      ? [
-          {
-            table: "document_edits",
-            op: "insert",
-            data: options.editsFail ? null : [editRow],
-            error: options.editsFail ? { message: "edit insert failed" } : null,
-          },
-        ]
-      : []),
-  ]);
+function publicationDb(options: { conflict?: boolean; errorCode?: string } = {}) {
+  const fake = scriptedDb(initial());
   const rpc = vi.fn(async (name: string, params: Record<string, unknown>) => {
-    if (name === "create_document_version") {
-      expect(fake.calls.some((call) => call.table === "document_edits")).toBe(
-        false,
-      );
-      expect(params.p_activate).toBe(false);
-      return options.createFail
-        ? { data: null, error: { message: "version insert failed" } }
-        : { data: { id: "version", version_number: 9 }, error: null };
-    }
-    expect(name).toBe("activate_document_version");
-    expect(fake.calls.at(-1)?.table).toBe("document_edits");
-    return { data: options.activation !== false, error: null };
+    expect(name).toBe("publish_document_edits");
+    if (options.errorCode)
+      return { data: null, error: { code: options.errorCode, message: "publication failed" } };
+    if (options.conflict)
+      return { data: { disposition: "source_changed" }, error: null };
+    return {
+      data: {
+        disposition: "published",
+        version_id: params.p_reuse ? params.p_expected_version_id : "version",
+        version_number: params.p_reuse ? 7 : 9,
+        filename: "Renamed.docx",
+      },
+      error: null,
+    };
   });
-  const db = { ...fake.db, rpc } as unknown as Db;
-  return { ...fake, db, rpc };
+  return { ...fake, db: { ...fake.db, rpc } as unknown as Db, rpc };
 }
 const run = (
   db: Db,
@@ -252,8 +227,8 @@ describe("assistant document-edit lifecycle", () => {
     fake.done();
   });
 
-  it("saves edit rows before activation and returns annotations with the allocated version and inherited filename", async () => {
-    const fake = newVersionDb();
+  it("publishes once against the exact source and returns annotations with the allocated version and inherited filename", async () => {
+    const fake = publicationDb();
     const result = await run(fake.db);
     expect(result).toMatchObject({
       ok: true,
@@ -263,7 +238,7 @@ describe("assistant document-edit lifecycle", () => {
       annotations: [
         {
           kind: "edit",
-          edit_id: "edit",
+          edit_id: expect.any(String),
           document_id: "doc",
           version_id: "version",
           version_number: 9,
@@ -275,24 +250,28 @@ describe("assistant document-edit lifecycle", () => {
       ],
     });
     if (result.ok) expect(result.download_url).toContain("Renamed.docx");
-    expect(fake.rpc.mock.calls[0][1].p_version).not.toHaveProperty(
-      "version_number",
-    );
-    expect(
-      fake.calls.find((call) => call.table === "document_edits")?.payload,
-    ).toEqual([
-      expect.objectContaining({
-        document_id: "doc",
-        version_id: "version",
+    expect(fake.rpc).toHaveBeenCalledExactlyOnceWith("publish_document_edits", {
+      p_document_id: "doc",
+      p_expected_version_id: "active",
+      p_expected_storage_path: "current",
+      p_expected_sha256: "hash",
+      p_reuse: false,
+      p_version: {
+        storage_path: mocks.uploadFile.mock.calls[0][0],
+        content_sha256: "hash",
+        size_bytes: 6,
+      },
+      p_edits: [expect.objectContaining({
+        id: result.ok && result.annotations[0].edit_id,
         change_id: "change",
         del_w_id: "del",
         ins_w_id: "ins",
-      }),
-    ]);
+      })],
+    });
     fake.done();
   });
   it("keeps a substitution's annotation in its stored shape, plus the ids it carries", async () => {
-    const fake = newVersionDb();
+    const fake = publicationDb();
     const result = await run(fake.db);
     if (!result.ok) throw new Error(result.error);
     expect(result.annotations[0]).not.toHaveProperty("op");
@@ -315,16 +294,8 @@ describe("assistant document-edit lifecycle", () => {
         steps: [{ op: "format", para: 5, start: 0, end: 13, whole: false, font: { bold: true, size: 14 } }],
       },
     });
-    const fake = scriptedDb([
-      ...initial(),
-      { table: "document_versions", data: { filename: "Renamed.docx" } },
-      { table: "document_edits", op: "insert", data: [{ ...editRow, deleted_text: "", inserted_text: "" }] },
-    ]);
-    const rpc = vi.fn(async (name: string) =>
-      name === "create_document_version"
-        ? { data: { id: "version", version_number: 9 }, error: null }
-        : { data: true, error: null });
-    const result = await run({ ...fake.db, rpc } as unknown as Db);
+    const fake = publicationDb();
+    const result = await run(fake.db);
     if (!result.ok) throw new Error(result.error);
     expect(result.annotations[0]).toMatchObject({
       op: "format", ins_w_id: "fmt", w_ids: ["fmt"],
@@ -332,7 +303,7 @@ describe("assistant document-edit lifecycle", () => {
       deleted_text: "", inserted_text: "",
     });
     // One id column still names the revision, so the card resolves it.
-    expect(fake.calls.find((call) => call.table === "document_edits")?.payload).toEqual([
+    expect(fake.rpc.mock.calls[0][1].p_edits).toEqual([
       expect.objectContaining({ ins_w_id: "fmt", del_w_id: null }),
     ]);
     expect(result.replay).toEqual({
@@ -341,47 +312,35 @@ describe("assistant document-edit lifecycle", () => {
     });
     fake.done();
   });
-  it("does not activate a new version if saving its edits fails", async () => {
-    const fake = newVersionDb({ editsFail: true });
-    expect(await run(fake.db)).toEqual({
-      ok: false,
-      error: "Failed to record edits.",
-    });
-    expect(fake.rpc.mock.calls.map((call) => call[0])).toEqual([
-      "create_document_version",
-    ]);
+  it("rejects downloaded bytes that disagree with the version's recorded hash", async () => {
+    mocks.active.mockResolvedValue({ id: "active", storage_path: "current", content_sha256: "other" });
+    const fake = scriptedDb([{ table: "documents", data: { id: "doc" } }]);
+    expect(await run(fake.db)).toMatchObject({ ok: false, error: expect.stringMatching(/changed/) });
+    expect(mocks.uploadFile).not.toHaveBeenCalled();
     fake.done();
   });
-  it("reports insertion failure without persisting edits or activating", async () => {
-    const fake = newVersionDb({ createFail: true });
-    expect(await run(fake.db)).toEqual({
-      ok: false,
-      error: "Failed to record document version.",
-    });
-    expect(fake.rpc).toHaveBeenCalledOnce();
+  it("retires an upload on a confirmed SQL rollback", async () => {
+    const fake = publicationDb({ errorCode: "23502" });
+    expect(await run(fake.db)).toMatchObject({ ok: false });
+    expect(mocks.deleteFileBestEffort).toHaveBeenCalledWith(mocks.uploadFile.mock.calls[0][0], "assistant-edit-rollback");
     fake.done();
   });
-  it("does not report success if the target was deleted before activation", async () => {
-    const fake = newVersionDb({ activation: false });
-    expect(await run(fake.db)).toEqual({
-      ok: false,
-      error: "Failed to activate document version.",
+  it("discards an uploaded object when stopped before publication", async () => {
+    const fake = publicationDb();
+    const controller = new AbortController();
+    mocks.uploadFile.mockImplementationOnce(async () => controller.abort());
+    const result = await runEditDocument({
+      db: fake.db, userId: "actor", documentId: "doc", edits: [], signal: controller.signal,
     });
+    expect(result).toMatchObject({ ok: false });
+    expect(fake.rpc).not.toHaveBeenCalled();
+    expect(mocks.deleteFileBestEffort).toHaveBeenCalledWith(mocks.uploadFile.mock.calls[0][0], "assistant-edit-stopped");
     fake.done();
   });
   it("reuses the same turn's version with immutable bytes and appends edits without allocating another version", async () => {
+    const fake = publicationDb();
     mocks.active.mockResolvedValue({ id: "reused", filename: "Renamed.docx", storage_path: "same-turn" });
-    const fake = scriptedDb([
-      ...initial(),
-      { table: "document_versions", op: "update", data: { id: "reused" } },
-      { table: "document_edits", op: "insert", data: [editRow] },
-    ]);
-    const rpc = vi.fn().mockResolvedValue({ data: true, error: null });
-    mocks.uploadFile.mockImplementation(async (path) => {
-      expect(path).not.toBe("same-turn");
-      expect(fake.calls.some((call) => call.op === "update")).toBe(false);
-    });
-    const result = await run({ ...fake.db, rpc } as unknown as Db, {
+    const result = await run(fake.db, {
       versionId: "reused",
       versionNumber: 7,
       storagePath: "same-turn",
@@ -393,20 +352,18 @@ describe("assistant document-edit lifecycle", () => {
       storage_path: expect.stringMatching(/^documents\/actor\/doc\/edits\/.*\.docx$/),
       annotations: [{ version_id: "reused", version_number: 7 }],
     });
-    expect(rpc).toHaveBeenCalledExactlyOnceWith("activate_document_version", {
-      p_document_id: "doc",
-      p_version_id: "reused",
-    });
-    expect(fake.calls[2].filters).toContainEqual(["eq", "storage_path", "same-turn"]);
-    expect(fake.calls[2].payload).toMatchObject({
-      storage_path: mocks.uploadFile.mock.calls[0][0],
-      content_sha256: "hash",
-      pdf_storage_path: null,
-    });
+    expect(fake.rpc).toHaveBeenCalledExactlyOnceWith("publish_document_edits", expect.objectContaining({
+      p_expected_version_id: "reused",
+      p_expected_storage_path: "same-turn",
+      p_expected_sha256: null,
+      p_reuse: true,
+      p_version: expect.objectContaining({ storage_path: mocks.uploadFile.mock.calls[0][0] }),
+      p_edits: [expect.objectContaining({ change_id: "change" })],
+    }));
     fake.done();
   });
   it("does not overwrite a superseded same-turn version", async () => {
-    const fake = scriptedDb(initial());
+    const fake = scriptedDb([{ table: "documents", data: { id: "doc" } }]);
     expect(
       await run(fake.db, {
         versionId: "gone",
@@ -417,23 +374,34 @@ describe("assistant document-edit lifecycle", () => {
     expect(mocks.uploadFile).not.toHaveBeenCalled();
     fake.done();
   });
-  it("retires only the new object when a concurrent edit wins publication", async () => {
-    mocks.active.mockResolvedValue({ id: "reused", filename: "Renamed.docx", storage_path: "same-turn" });
-    const fake = scriptedDb([...initial(), { table: "document_versions", op: "update", data: null }]);
-    expect(await run(fake.db, { versionId: "reused", versionNumber: 7, storagePath: "same-turn" })).toMatchObject({ ok: false });
-    const uploadedPath = mocks.uploadFile.mock.calls[0][0];
-    expect(uploadedPath).not.toBe("same-turn");
-    expect(mocks.deleteFileBestEffort).toHaveBeenCalledWith(uploadedPath, "assistant-edit-conflict");
-    fake.done();
-  });
+  describe.each([false, true])("publication with reuse=%s", (reuse) => {
+    const previous = reuse ? { versionId: "active", versionNumber: 7, storagePath: "current" } : undefined;
 
-  it("preserves the uploaded object when an update error leaves commit success unknown", async () => {
-    mocks.active.mockResolvedValue({ id: "reused", filename: "Renamed.docx", storage_path: "same-turn" });
-    const fake = scriptedDb([...initial(), { table: "document_versions", op: "update", data: null, error: { message: "connection lost after commit" } }]);
-    expect(await run(fake.db, { versionId: "reused", versionNumber: 7, storagePath: "same-turn" })).toMatchObject({ ok: false });
-    expect(mocks.uploadFile).toHaveBeenCalledOnce();
-    expect(mocks.deleteFileBestEffort).not.toHaveBeenCalled();
-    fake.done();
-  });
+    it("uses a concurrent rename returned by the publication transaction for the download link", async () => {
+      const fake = publicationDb();
+      mocks.active.mockResolvedValue({ id: "active", filename: "Before.docx", storage_path: "current" });
+      const result = await run(fake.db, previous);
+      if (!result.ok) throw new Error(result.error);
+      expect(result.download_url).toContain("Renamed.docx");
+      expect(fake.rpc.mock.calls[0][1].p_version).not.toHaveProperty("filename");
+      fake.done();
+    });
 
+    it("retires only the new object when a concurrent edit wins publication", async () => {
+      const fake = publicationDb({ conflict: true });
+      expect(await run(fake.db, previous)).toMatchObject({ ok: false, error: expect.stringMatching(/changed/) });
+      const uploadedPath = mocks.uploadFile.mock.calls[0][0];
+      expect(uploadedPath).not.toBe("current");
+      expect(mocks.deleteFileBestEffort).toHaveBeenCalledExactlyOnceWith(uploadedPath, "assistant-edit-conflict");
+      fake.done();
+    });
+
+    it("preserves the uploaded object when a transport error leaves commit success unknown", async () => {
+      const fake = publicationDb({ errorCode: "08006" });
+      expect(await run(fake.db, previous)).toMatchObject({ ok: false });
+      expect(mocks.uploadFile).toHaveBeenCalledOnce();
+      expect(mocks.deleteFileBestEffort).not.toHaveBeenCalled();
+      fake.done();
+    });
+  });
 });

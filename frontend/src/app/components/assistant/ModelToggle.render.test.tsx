@@ -8,7 +8,8 @@ import type {
     ConfiguredModelOption,
 } from "@/app/lib/mikeApi";
 
-const { configuredModels, workspace } = vi.hoisted(() => ({
+const { configuredModels, workspace, catalog } = vi.hoisted(() => ({
+    catalog: { failed: false, retry: vi.fn() },
     configuredModels: [] as ConfiguredModelOption[],
     // Personal unless a test says otherwise.
     workspace: {
@@ -20,7 +21,8 @@ vi.mock("@/app/hooks/useOllamaModels", () => ({
     useOllamaModels: () => [],
 }));
 vi.mock("@/app/hooks/useConfiguredModels", () => ({
-    useConfiguredModels: () => configuredModels,
+    useConfiguredModels: () => catalog.failed ? null : configuredModels,
+    retryConfiguredModels: catalog.retry,
 }));
 
 vi.mock("@/app/contexts/WorkspaceContext", () => ({
@@ -30,6 +32,8 @@ vi.mock("@/app/contexts/WorkspaceContext", () => ({
 
 beforeEach(() => {
     configuredModels.splice(0);
+    catalog.failed = false;
+    catalog.retry.mockClear();
     workspace.workspaceId = "personal";
 });
 
@@ -84,13 +88,13 @@ describe("ModelToggle responsive trigger", () => {
             name: "Reasoning level",
         });
         expect(reasoning).toHaveAttribute("min", "0");
-        expect(reasoning).toHaveAttribute("max", "4");
-        expect(reasoning).toHaveValue("3");
+        expect(reasoning).toHaveAttribute("max", "2");
+        expect(reasoning).toHaveValue("2");
         expect(reasoning).toHaveAttribute("aria-valuetext", "High");
 
-        fireEvent.change(reasoning, { target: { value: "4" } });
+        fireEvent.change(reasoning, { target: { value: "1" } });
 
-        expect(onReasoningChange).toHaveBeenLastCalledWith("xhigh");
+        expect(onReasoningChange).toHaveBeenLastCalledWith("medium");
         expect(
             screen.getByRole("slider", { name: "Reasoning level" }),
         ).toBeInTheDocument();
@@ -166,8 +170,8 @@ describe("ModelToggle responsive trigger", () => {
         });
         expect(reasoning).toHaveFocus();
 
-        await user.keyboard("{ArrowRight}");
-        expect(onReasoningChange).toHaveBeenLastCalledWith("xhigh");
+        await user.keyboard("{ArrowLeft}");
+        expect(onReasoningChange).toHaveBeenLastCalledWith("medium");
     });
 
     it("uses the Settings2 icon in a compact chat input", () => {
@@ -250,6 +254,15 @@ describe("ModelToggle responsive trigger", () => {
 });
 
 describe("ModelToggle availability states", () => {
+    it("offers a retry after the deployment catalog fails", async () => {
+        catalog.failed = true;
+        render(<ModelToggle value="deployment-only" onChange={vi.fn()} apiKeys={keys({})} />);
+        const trigger = screen.getByRole("button", { name: "Retry loading configured models" });
+        expect(trigger).toHaveTextContent("Couldn’t load models. Retry");
+        await userEvent.click(trigger);
+        expect(catalog.retry).toHaveBeenCalledOnce();
+    });
+
     it("offers an authenticated deployment-configured model", async () => {
         configuredModels.push({
             id: "local-qwen",

@@ -1,6 +1,6 @@
 import { eventBudget } from "./sentryVolume";
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { identifyApplicationError, diagnosticEnvelope, diagnosticErrorTags, diagnosticEvent, diagnosticRoute, privacyBoundaryIntegration } from './sentryPrivacy';
+import { carryClassification, classificationOf, identifyApplicationError, diagnosticEnvelope, diagnosticErrorTags, diagnosticEvent, diagnosticRoute, privacyBoundaryIntegration } from './sentryPrivacy';
 
 const id = '8f1c2a3e-1234-4bcd-9e0f-1234567890ab';
 const eventId = '1234567890abcdef1234567890abcdef';
@@ -447,9 +447,21 @@ it('keeps only a registry adapter id as the provider tag', () => {
   expect(diagnosticEvent({ tags: { provider: 'https://llm.private.example/v1' } }).tags).toEqual({});
 });
 
+it('reads back a carried classification, and only its fixed vocabulary', () => {
+  const original = { name: 'AI_APICallError', statusCode: 400, message: 'prompt is too long: PRIVATE_', data: { error: { type: 'invalid_request_error' } } };
+  const classification = classificationOf(original)!;
+  expect(classification).toEqual({ provider_error: 'api_call', provider_error_type: 'invalid_request_error', provider_reason: 'prompt_too_long', dependency_status: 400 });
+  expect(diagnosticErrorTags({ cause: carryClassification(new Error('fixed'), classification) })).toEqual(classification);
+  expect(classificationOf(new Error('nothing to say'))).toBeUndefined();
+  const forged = carryClassification(new Error('fixed'), { provider_error_type: 'PRIVATE_type', provider_reason: 'PRIVATE_reason', failure_code: 'PRIVATE_code', dependency_status: 99, error_kind: 'private.kind' });
+  expect(diagnosticErrorTags(forged)).toEqual({});
+});
+
 it('allows only bounded network context and known model endpoints', () => {
   expect(diagnosticEvent({ tags: { network_state: 'offline', request_origin: 'cross-origin' } }).tags).toEqual({ network_state: 'offline', request_origin: 'cross-origin' });
   expect(diagnosticEvent({ tags: { network_state: 'private-network', request_origin: 'https://private.example', provider_error: 'private' } }).tags).toEqual({});
+  expect(diagnosticEvent({ tags: { request_elapsed: 'lt_100ms', visible_for: 'hidden' } }).tags).toEqual({ request_elapsed: 'lt_100ms', visible_for: 'hidden' });
+  expect(diagnosticEvent({ tags: { request_elapsed: '1234ms', visible_for: 42 } }).tags).toEqual({});
   for (const operation of ['configured', 'ollama', 'openrouter', 'vercel', 'opencode-go']) {
     expect(diagnosticRoute(`/api/models/${operation}?key=private`)).toBe(`/api/models/${operation}`);
   }

@@ -1,3 +1,7 @@
+import { inspectApiRequestInit } from "@/__tests__/inspectApiRequestInit";
+
+inspectApiRequestInit();
+
 /**
  * SSE consumption tests for useAssistantChat — the frontend half of the SSE
  * contract. The backend streams `data: <json>\n\n` lines over a chunked
@@ -68,8 +72,8 @@ const userMessage = (content = "hello"): Message => ({
     content,
 });
 
-const sendAndGetAssistant = async (chunks: string[]) => {
-    fetchMock.mockResolvedValue(sseResponse(chunks));
+const sendAndGetAssistant = async (chunks: string[], complete = true) => {
+    fetchMock.mockResolvedValue(sseResponse(complete ? [...chunks, "data: [DONE]\n\n"] : chunks));
     const { result } = renderHook(() => useAssistantChat());
     let returnedChatId: string | null = null;
     await act(async () => {
@@ -454,7 +458,6 @@ describe("useAssistantChat SSE parsing", () => {
             'data: {"type":"content_delta","te',
             'xt":"Hello"}\n\n',
             'data: {"type":"content_delta","text":" world"}\n\n',
-            "data: [DONE]\n\n",
         ]);
 
         expect(assistant?.events).toEqual([
@@ -565,10 +568,11 @@ describe("useAssistantChat SSE parsing", () => {
             // EOF right after the JSON — no \n. The done-branch decoder flush
             // plus final buffer parse must still deliver this event.
             'data: {"type":"content_delta","text":"tail"}',
-        ]);
+        ], false);
 
+        expect(assistant?.error).toBeTruthy();
         expect(assistant?.events).toEqual([
-            { type: "content", text: "head tail", isStreaming: true },
+            { type: "content", text: "head tail" },
         ]);
     });
 

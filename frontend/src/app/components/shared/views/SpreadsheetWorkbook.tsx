@@ -134,6 +134,7 @@ export function SpreadsheetWorkbook({
     }, []);
 
     useLayoutEffect(() => {
+        const container = containerRef.current;
         let frame = 0;
         if (saved) {
             frame = requestAnimationFrame(() => {
@@ -148,10 +149,10 @@ export function SpreadsheetWorkbook({
                 });
             });
         }
-        return () => {
-            cancelAnimationFrame(frame);
+        // The DOM container belongs to this mount. Fortune-sheet replaces its
+        // imperative handle after edits and zooms, so snapshot the latest one.
+        function saveSession() {
             const workbook = workbookRef.current;
-            const container = containerRef.current;
             if (!workbook || !container) return;
             onSessionSave({
                 sourceSheets: sheets,
@@ -172,6 +173,10 @@ export function SpreadsheetWorkbook({
                         ".luckysheet-scrollbar-y",
                     )?.scrollTop ?? 0,
             });
+        }
+        return () => {
+            cancelAnimationFrame(frame);
+            saveSession();
         };
     }, [saved, sheets, workbookRef, onSessionSave]);
 

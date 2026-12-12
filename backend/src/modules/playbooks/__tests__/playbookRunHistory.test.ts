@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { tableDb } from "../../../__tests__/helpers/tableDb";
-import { listPlaybookRunHistory } from "../playbooks.operations";
+import { listPlaybookRunHistory, listPlaybookRuns, blankPlaybookContent } from "../playbooks.operations";
 
 const run = (id: string, playbook_id: string, n: number) => {
   const at = new Date(Date.UTC(2026, 9, 18) + n * 1000).toISOString();
@@ -127,4 +127,57 @@ describe("playbook run history", () => {
     const page = await listPlaybookRunHistory("owner", fake.db, { limit: 2 });
     expect(page.map((entry) => entry.id)).toEqual(["r2", "r1"]);
   });
+});
+
+function withRuns(count: number) {
+  return tableDb({
+    playbooks: [{ id: "pb", user_id: "owner", org_id: null, visibility: "private", name: "Guide",
+        content_json: blankPlaybookContent("Guide"), updated_at: "2026-10-01" }],
+    playbook_runs: Array.from({ length: count }, (_, i) => run("run-" + i, "pb", i)),
+  });
+}
+
+it("does not drop a tied timestamp at a history page boundary", async () => {
+  const fake = withRuns(1);
+  fake.tables.playbook_runs.push(run("run-1", "pb", 0));
+  const [first] = await listPlaybookRunHistory("owner", fake.db, { limit: 1 });
+  const page = await listPlaybookRunHistory("owner", fake.db,
+    { limit: 1, before: first.startedAt, beforeId: first.id });
+  expect(page.map((item) => item.id)).toEqual(["run-0"]);
+});
+
+it("keeps the history cursor in database order when PostgreSQL omits zero fractions", async () => {
+  const fake = withRuns(0);
+  fake.tables.playbook_runs.push(
+    { ...run("newest", "pb", 0), started_at: "2026-10-18T10:00:00.2+00:00" },
+    { ...run("middle", "pb", 0), started_at: "2026-10-18T10:00:00+00:00" },
+    { ...run("oldest", "pb", 0), started_at: "2026-10-18T09:59:59+00:00" },
+  );
+  const first = await listPlaybookRunHistory("owner", fake.db, { limit: 2 });
+  const second = await listPlaybookRunHistory("owner", fake.db, {
+    limit: 2, before: first[1].startedAt, beforeId: first[1].id,
+  });
+  expect([...first, ...second].map((item) => item.id)).toEqual(["newest", "middle", "oldest"]);
+});
+
+it("includes the requested older run, scoped to this user and playbook", async () => {
+  const fake = withRuns(80);
+  fake.tables.playbook_runs.push({ ...run("private", "pb", 0), user_id: "other" });
+  const runs = await listPlaybookRuns("owner", "pb", fake.db, null, "run-0");
+  expect(runs.at(-1)?.id).toBe("run-0");
+  expect((await listPlaybookRuns("owner", "pb", fake.db, null, "private")).length).toBe(50);
+});
+
+it("batches current edit status across all runs", async () => {
+  const fake = withRuns(50);
+  fake.tables.document_edits = [];
+  for (const row of fake.tables.playbook_runs) {
+    row.findings_json = Array.from({ length: 15 }, (_, i) => {
+      const id = row.id + "-" + i;
+      fake.tables.document_edits.push({ id, status: "accepted" });
+      return { edit: { edit_id: id, status: "pending" } };
+    });
+  }
+  const runs = await listPlaybookRuns("owner", "pb", fake.db);
+  expect(runs.flatMap((row) => row.findings).filter((item) => item.edit?.status === "accepted")).toHaveLength(750);
 });

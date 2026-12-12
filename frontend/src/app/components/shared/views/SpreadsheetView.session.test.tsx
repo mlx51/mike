@@ -22,6 +22,7 @@ const state = vi.hoisted(() => ({
     fetch: vi.fn(),
     parse: vi.fn(),
     mounts: vi.fn(),
+    activateSheet: vi.fn(),
 }));
 vi.mock("@/app/hooks/useFetchDocxBytes", () => ({
     useFetchDocxBytes: (...args: unknown[]) => {
@@ -75,7 +76,7 @@ vi.mock("@fortune-sheet/react", () => ({
                         ),
                     getSelection: () => [{ row: [2, 2], column: [3, 3] }],
                     setSelection: vi.fn(),
-                    activateSheet: vi.fn(),
+                    activateSheet: state.activateSheet,
                     scroll: ({
                         scrollLeft,
                         scrollTop,
@@ -344,4 +345,28 @@ it("opens LuckyExcel sheets with keyed images and preserves them when reopening 
         screen.getByRole("img", { name: "Embedded spreadsheet image" }),
     ).toHaveAttribute("src", "data:image/png;base64,iVBORw0KGgo=");
     expect(state.parse).toHaveBeenCalledTimes(1);
+});
+
+it("matches a cited sheet without case and never falls back from an unknown sheet", async () => {
+    vi.useFakeTimers();
+    try {
+        state.parse.mockImplementation((_file, done) =>
+            done({ sheets: ["Budget", "Summary"].map((name) => ({
+                id: name, name, celldata: [], config: {},
+            })) }),
+        );
+        const view = (sheet: string) => (
+            <SpreadsheetView documentId="workbook" highlightCells={[{ sheet, cell: "A1" }]} />
+        );
+        const { rerender } = render(view("summary"));
+        await act(async () => {});
+        await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+        expect.soft(state.activateSheet).toHaveBeenCalledWith({ index: 1 });
+        state.activateSheet.mockClear();
+        rerender(view("Missing"));
+        await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+        expect(state.activateSheet).not.toHaveBeenCalled();
+    } finally {
+        vi.useRealTimers();
+    }
 });

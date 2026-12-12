@@ -78,6 +78,8 @@ begin
     (project_review,org,member_id,project,'Project review',null);
   insert into public.tabular_review_rows(id,review_id,label,row_type,document_id) values(row_id,project_review,'Row','document',d[6]);
   insert into public.tabular_review_row_sources(row_id,document_id) values(row_id,d[7]);
+  perform public.backfill_tabular_sources(review);
+  perform public.backfill_tabular_sources(project_review);
   perform public.open_org_private_content(org,owner_id,'project',project);
   perform public.open_org_private_content(org,owner_id,'skill',skill);
   perform public.open_org_private_content(org,owner_id,'chat',chat);

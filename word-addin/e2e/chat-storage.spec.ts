@@ -88,6 +88,7 @@ test("cloud is default and local mode persists document chats in IndexedDB", asy
   const request = await requestPromise;
   const body = request.postDataJSON();
   expect(body.storage).toBe("local");
+  expect(body.request_key).toBeUndefined();
   expect(body.chat_id).toBeTruthy();
   expect(body.document_id).toBeTruthy();
 
@@ -300,6 +301,7 @@ test("a clean SSE cancellation finalizes and persists a partial local turn", asy
 }) => {
   const chatId = "3bcd6af0-ff49-41a0-b0a5-fac156eb650e";
   const assistantMessageId = "3c20ca34-a6db-492d-b4d1-79c86c36ffad";
+  const introduction = "I found a typo.";
   const partialRedline =
     '<EDITS>[{"type":"edit_data","kind":"edit","deleted_text":' +
     '"The Suplier shall deliver the goods.","inserted_text":"The Supplier';
@@ -353,7 +355,7 @@ test("a clean SSE cancellation finalizes and persists a partial local turn", asy
     {
       persistedChatId: chatId,
       persistedAssistantId: assistantMessageId,
-      streamedRedline: partialRedline,
+      streamedRedline: `${introduction}\n\n${partialRedline}`,
     },
   );
 
@@ -372,6 +374,9 @@ test("a clean SSE cancellation finalizes and persists a partial local turn", asy
     .getByPlaceholder("How can I help?")
     .fill("Finish this change locally");
   await page.getByRole("button", { name: "Send" }).click();
+  // The edit card stays hidden while streaming. Wait for prose from the
+  // same event so Stop cannot fire before the partial edit arrives.
+  await expect(page.getByText(introduction)).toBeVisible();
   await expect(page.getByText("Receiving change…")).toHaveCount(0);
 
   await page.getByRole("button", { name: "Stop" }).click();
@@ -388,6 +393,7 @@ test("a clean SSE cancellation finalizes and persists a partial local turn", asy
     .getByRole("menuitem", { name: /Finish this change locally/ })
     .click();
 
+  await expect(page.getByText(introduction)).toBeVisible();
   await expect(page.getByText("Historical change.")).toHaveCount(0);
   await expect(page.locator("body")).not.toContainText("<EDITS>");
 });

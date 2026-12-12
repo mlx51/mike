@@ -2,6 +2,7 @@
 
 import {
   COURTLISTENER_TOKEN_REQUIRED_MESSAGE,
+  CourtlistenerRateLimitError,
   getCourtlistenerCaseOpinions,
 } from "../../lib/courtlistener";
 import { getUserModelSettings } from "../user/user.service";
@@ -40,8 +41,6 @@ async function fetchCase(args: SourceProviderFetchArgs): Promise<SourceDocumentR
     const fetched: unknown = await getCourtlistenerCaseOpinions({
       clusterId,
       db: args.db,
-      includeFullText: true,
-      maxChars: 50000,
       apiToken: settings.api_keys.courtlistener,
     });
     const value =
@@ -67,6 +66,9 @@ async function fetchCase(args: SourceProviderFetchArgs): Promise<SourceDocumentR
       }),
     };
   } catch (error) {
+    if (error instanceof CourtlistenerRateLimitError) {
+      return { ok: false, kind: "rate_limited", retryAfter: error.retryAfter };
+    }
     if (isCourtlistenerCredentialError(error)) {
       return {
         ok: false,

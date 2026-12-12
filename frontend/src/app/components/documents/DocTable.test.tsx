@@ -60,10 +60,14 @@ function Harness({
     initialDocuments,
     tableOperations,
     folderViewId = "folder-1",
+    search = "",
+    onSelectAllMatching,
 }: {
     initialDocuments: Document[];
     tableOperations: DocTableOperations;
     folderViewId?: string | null;
+    search?: string;
+    onSelectAllMatching?: ComponentProps<typeof DocTable>["onSelectAllMatching"];
 }) {
     const [documents, setDocuments] = useState(initialDocuments);
     const [folders, setFolders] = useState<DocTableFolder[]>([
@@ -96,7 +100,8 @@ function Harness({
                 folders={folders}
                 setFolders={setFolders}
                 loading={false}
-                search=""
+                search={search}
+                onSelectAllMatching={onSelectAllMatching}
                 operations={tableOperations}
                 emptyStateTitle="Documents"
                 canDo={allowAll}
@@ -106,6 +111,39 @@ function Harness({
         </>
     );
 }
+
+describe("DocTable selection during a library id request", () => {
+    it.each(["search", "row click"])("discards a late response after a new %s", async (gesture) => {
+        const ids = Promise.withResolvers<string[]>();
+        const selectAll = vi.fn<NonNullable<ComponentProps<typeof DocTable>["onSelectAllMatching"]>>()
+            .mockReturnValue(ids.promise);
+        const view = (search: string) => <Harness
+            initialDocuments={[
+                { ...document("doc-1", "One.pdf"), folder_id: null },
+                { ...document("doc-2", "Two.pdf"), folder_id: null },
+            ]}
+            tableOperations={operations(vi.fn())}
+            folderViewId={null}
+            search={search}
+            onSelectAllMatching={selectAll}
+        />;
+        const { rerender } = render(view(""));
+        const checkbox = screen.getByLabelText("Select all files and folders");
+        fireEvent.click(checkbox);
+        expect(checkbox).toBeDisabled();
+        if (gesture === "search") rerender(view("One"));
+        else fireEvent.click(screen.getByLabelText("Select One.pdf"));
+        expect(selectAll.mock.calls[0][1].aborted).toBe(true);
+        expect(checkbox).toBeEnabled();
+        await act(async () => ids.resolve(["doc-1", "doc-2"]));
+        expect(checkbox).not.toBeChecked();
+        if (gesture === "search") expect(screen.getByLabelText("Select One.pdf")).not.toBeChecked();
+        else {
+            expect(screen.getByLabelText("Select One.pdf")).toBeChecked();
+            expect(screen.getByLabelText("Select Two.pdf")).not.toBeChecked();
+        }
+    });
+});
 
 describe("DocTable remove-from-folder failures", () => {
     beforeEach(() => {

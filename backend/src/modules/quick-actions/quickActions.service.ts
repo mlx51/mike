@@ -301,7 +301,8 @@ export async function updateQuickAction(
     .eq("user_id", args.userId)
     .select("*")
     .maybeSingle();
-  if (error || !data) return failure("not_found", "Quick action not found");
+  if (error) return internalFailure(error);
+  if (!data) return failure("not_found", "Quick action not found");
   const [result] = await withSkillDetails(
     [data as QuickActionRow],
     args.userId,

@@ -1,5 +1,6 @@
 "use client";
 
+import { reportFault } from "@/app/lib/userFacingError";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Loader2, ZoomIn, ZoomOut } from "lucide-react";
 import {
@@ -515,7 +516,7 @@ export function PdfView({
                                         (e as { name?: string })?.name !==
                                         "RenderingCancelledException"
                                     ) {
-                                        console.error("PDF render error", e);
+                                        reportFault(e, { operation: "documents.open" });
                                     }
                                     return;
                                 } finally {

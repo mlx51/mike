@@ -49,42 +49,27 @@ export function readCurrentDocumentName(): string {
   }
 }
 
-/**
- * The identity UUID lives in Office document settings, which are embedded in
- * the .docx — so "Save As"/file-copy carries it into the copy, silently
- * pointing the copy at the ORIGINAL document's chat history and edit anchors.
- * Storing the document URL alongside the UUID lets us detect that: when both
- * the stored and current URLs are known and differ, the file is a copy and
- * gets a fresh identity. If either URL is empty (unsaved doc, host quirk) we
- * conservatively keep the existing identity.
- */
-async function getOrCreateWordDocumentId(): Promise<string> {
+// Settings travel with the file. A changed URL alone cannot distinguish
+// moving the original from making a copy, so wait before mutating settings.
+type LocationChange = "moved" | "copy";
+
+async function getOrCreateWordDocumentId(change?: LocationChange): Promise<string | null> {
   const settings = Office.context.document.settings;
   const currentUrl = readCurrentDocumentUrl();
   const existing = settings.get(WORD_DOCUMENT_ID_SETTING);
   const storedUrl = normalizeDocumentUrl(settings.get(WORD_DOCUMENT_URL_SETTING));
 
   if (typeof existing === "string" && existing.trim()) {
-    const isCopy = storedUrl !== "" && currentUrl !== "" && storedUrl !== currentUrl;
-    if (!isCopy) {
-      if (currentUrl !== "" && storedUrl !== currentUrl) {
-        // Adopt the URL: identity predates URL tracking, or an unsaved
-        // document just gained its first save location.
+    const differentUrl = storedUrl && currentUrl && storedUrl !== currentUrl;
+    if (differentUrl && !change) return null;
+    if (!differentUrl || change === "moved") {
+      if (currentUrl && currentUrl !== storedUrl) {
         settings.set(WORD_DOCUMENT_URL_SETTING, currentUrl);
         await saveSettings(settings);
       }
       return existing;
     }
-
-    // Copy detected: mint a fresh identity so the copy does not inherit the
-    // original's chat history, and drop the stale edit-anchor registry (its
-    // entries reference the original document's messages).
-    const documentId = createSecureUuid();
-    settings.set(WORD_DOCUMENT_ID_SETTING, documentId);
-    settings.set(WORD_DOCUMENT_URL_SETTING, currentUrl);
     clearWordEditAnchorRegistry(settings);
-    await saveSettings(settings);
-    return documentId;
   }
 
   const documentId = createSecureUuid();
@@ -98,14 +83,16 @@ export function useWordDocumentIdentity(): {
   documentId: string | null;
   loading: boolean;
   error: string | null;
+  identify: (change: LocationChange) => void;
 } {
+  const [change, setChange] = useState<LocationChange>();
   const [documentId, setDocumentId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    void getOrCreateWordDocumentId()
+    void getOrCreateWordDocumentId(change)
       .then((id) => {
         if (!cancelled) setDocumentId(id);
       })
@@ -125,7 +112,11 @@ export function useWordDocumentIdentity(): {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [change]);
 
-  return { documentId, loading, error };
+  const identify = (choice: LocationChange) => {
+    setLoading(true);
+    setChange(choice);
+  };
+  return { documentId, loading, error, identify };
 }

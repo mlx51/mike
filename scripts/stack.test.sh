@@ -118,7 +118,7 @@ STOPPED_ID="$(docker ps -aq --filter "label=com.docker.compose.project=$STOPPED"
 GONE_ID="$(docker ps -aq --filter "label=com.docker.compose.project=$GONE" | head -1)"
 OUT="$(cd "$ROOT" && bash "$STACK" gc --dry-run)"
 check "dry run plans the stopped stack"   '[ "$(containers $STOPPED)" = 2 ] && grep -q "docker rm $STOPPED_ID" <<<"$OUT"'
-check "dry run plans the orphan"          '[ "$(containers $GONE)" = 2 ] && grep -q "docker rm $GONE_ID" <<<"$OUT"'
+check "dry run leaves an unverifiable stack alone"          '[ "$(containers $GONE)" = 2 ] && ! grep -q "docker rm $GONE_ID" <<<"$OUT"'
 check "dry run lists the running stack"   'grep -q "active, left alone: $RUNNING" <<<"$OUT"'
 check "dry run ignores the foreign stack" '! grep -q "$OTHER" <<<"$OUT"'
 
@@ -146,7 +146,7 @@ echo "Real sweep (7-day volume threshold):"
 check "stopped stack: containers removed"     '[ "$(containers $STOPPED)" = 0 ]'
 check "stopped stack: network removed"        '[ -z "$(docker network ls -q --filter label=com.docker.compose.project=$STOPPED)" ]'
 check "stopped stack: young data volume kept" '[ "$(volumes $STOPPED)" = 1 ]'
-check "orphan stack: containers removed"      '[ "$(containers $GONE)" = 0 ]'
+check "missing checkout: containers protected"      '[ "$(containers $GONE)" = 2 ]'
 check "running stack untouched"               '[ "$(containers $RUNNING)" = 2 ] && [ "$(volumes $RUNNING)" = 1 ]'
 check "foreign stack untouched"               '[ "$(containers $OTHER)" = 2 ] && [ "$(volumes $OTHER)" = 2 ]'
 check "running stack listed with stop cmd"    'grep -q "scripts/stack.sh down -p $RUNNING" "$WORK/gc.log"'
@@ -167,7 +167,7 @@ check "dry run leaves existing cleanup record unchanged" 'cmp -s "$WORK/before.j
 echo "Sweep with a 0-day threshold removes idle data volumes:"
 (cd "$ROOT" && MIKE_GC_VOLUME_AGE_DAYS=0 bash "$STACK" gc >"$WORK/gc0.log" 2>&1) || { cat "$WORK/gc0.log"; fail "gc exited non-zero"; }
 check "stopped stack: data volume removed"    '[ "$(volumes $STOPPED)" = 0 ]'
-check "orphan stack: data volume removed"     '[ "$(volumes $GONE)" = 0 ]'
+check "missing checkout: data protected"     '[ "$(volumes $GONE)" = 1 ]'
 check "supabase stack: data volume removed"   '[ "$(volumes $SUPA)" = 0 ]'
 check "running stack volume still kept"       '[ "$(volumes $RUNNING)" = 1 ]'
 check "foreign stack volume still kept"       '[ "$(volumes $OTHER)" = 2 ]'

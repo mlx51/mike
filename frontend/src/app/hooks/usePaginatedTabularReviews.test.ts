@@ -31,6 +31,32 @@ describe("usePaginatedTabularReviews", () => {
         vi.clearAllMocks();
     });
 
+    it("ignores an old failure during a newer select-all and still shows a current failure", async () => {
+        listTabularReviewsMock.mockResolvedValue(Array.from({ length: 31 }, (_, index) => review(`row-${index}`)));
+        const old = Promise.withResolvers<Awaited<ReturnType<typeof listTabularReviewIds>>>();
+        const current = Promise.withResolvers<Awaited<ReturnType<typeof listTabularReviewIds>>>();
+        listTabularReviewIdsMock.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+        const { result } = renderHook(() => usePaginatedTabularReviews({}));
+        await waitFor(() => expect(result.current.loading).toBe(false));
+
+        let older!: Promise<void>;
+        let newer!: Promise<void>;
+        act(() => { older = result.current.selectAllMatching(); });
+        act(() => { newer = result.current.selectAllMatching(); });
+        await act(async () => {
+            old.reject(new Error("old request"));
+            await older;
+        });
+        expect(result.current.loadMoreError).toBeNull();
+        expect(result.current.selectingAll).toBe(true);
+        await act(async () => {
+            current.reject(new Error("current request"));
+            await newer;
+        });
+        expect(result.current.loadMoreError?.message).toBe("current request");
+        expect(result.current.selectingAll).toBe(false);
+    });
+
     it("scopes selected IDs to the current search query", async () => {
         listTabularReviewsMock.mockResolvedValue([review("one")]);
 
@@ -89,6 +115,7 @@ describe("usePaginatedTabularReviews", () => {
         expect(listTabularReviewIdsMock).toHaveBeenCalledWith(undefined, {
             search: "new search",
             scope: "all",
+            signal: expect.any(AbortSignal),
         });
         expect(result.current.selectedReviewIds).toEqual(["matching"]);
     });
@@ -195,6 +222,7 @@ describe("usePaginatedTabularReviews", () => {
         expect(listTabularReviewIdsMock).toHaveBeenCalledWith(undefined, {
             search: undefined,
             scope: "in-project",
+            signal: expect.any(AbortSignal),
         });
         // No extra calls to the full-row endpoint beyond the initial page load.
         expect(listTabularReviewsMock).toHaveBeenCalledTimes(1);

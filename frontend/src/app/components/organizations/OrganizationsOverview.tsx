@@ -19,7 +19,7 @@ import {
   type OrgInvitation,
 } from "@/app/lib/mikeApi";
 import { ORG_ROLE_LABELS } from "@/app/lib/permissions";
-import { userFacingApiError } from "@/app/lib/userFacingError";
+import { reportFault, userFacingApiError } from "@/app/lib/userFacingError";
 import { GlassCardUI, LIQUID_GLASS_SUBTLE_CLASS, PillButtonUI } from "@mike/ui";
 import { DeletedOrganizations } from "./DeletedOrganizations";
 import { CreateOrganizationModal } from "./OrganizationModals";
@@ -65,7 +65,7 @@ export function OrganizationsOverview() {
       setOrgs(orgsResult.value);
       setLoadError(null);
     } else {
-      console.error("Failed to load organizations", orgsResult.reason);
+      reportFault(orgsResult.reason, { operation: "organizations.list" });
       // The invitations half of this same function already routes its
       // failure through userFacingApiError, which shows the server's own
       // wording for a 4xx. A hardcoded sentence here threw that away, so the
@@ -80,7 +80,7 @@ export function OrganizationsOverview() {
       setInvitations(invitationsResult.value);
       setInvitationsError(null);
     } else {
-      console.error("Failed to load invitations", invitationsResult.reason);
+      reportFault(invitationsResult.reason, { operation: "organizations.invitations" });
       setInvitations([]);
       setInvitationsError(
         userFacingApiError(

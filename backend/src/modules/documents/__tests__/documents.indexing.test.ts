@@ -148,7 +148,7 @@ describe("version text extraction", () => {
     const fake = scriptedDb([
       { table: "document_versions", data: version },
       { table: "document_version_texts", op: "update", data: { version_id: "v1" } },
-      { table: "db_jobs", op: "update" },
+      { table: "db_jobs", op: "update", data: [{ id: job.id }] },
       { table: "document_version_texts", op: "update" },
     ]);
     await processClaimedJob(
@@ -176,7 +176,7 @@ describe("version text extraction", () => {
       { table: "document_versions", data: version },
       { table: "document_version_texts", op: "update", data: { version_id: "v1" } },
       { table: "document_version_texts", op: "update", data: [{ version_id: "v1" }] },
-      { table: "db_jobs", op: "update" },
+      { table: "db_jobs", op: "update", data: [{ id: job.id }] },
       { table: "document_version_texts", op: "update" },
     ]);
     await processClaimedJob(
@@ -366,7 +366,7 @@ describe("version text extraction", () => {
       { table: "document_versions", data: version },
       { table: "document_version_texts", op: "update", data: { version_id: "v1" } },
       { table: "document_version_texts", op: "update", data: [{ version_id: "v1" }] },
-      { table: "db_jobs", op: "update" },
+      { table: "db_jobs", op: "update", data: [{ id: job.id }] },
       { table: "document_version_texts", op: "update" },
     ]);
     await processClaimedJob(viaRunner.db, { "document.extract_text": handleDocumentExtractText }, { ...job, status: "running", attempts: 1 }, { "document.extract_text": markDocumentTextFailed });

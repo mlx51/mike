@@ -5,6 +5,7 @@
  * They travel inside the message text as leading Markdown blockquotes, so the
  * model reads an ordinary quoted passage and no wire or storage shape changes:
  *
+ *     <!-- mike:excerpt -->
  *     > the highlighted passage
  *     Note: what the reader said about it
  *
@@ -29,6 +30,7 @@ export const MAX_EXCERPT_LENGTH = 4000;
 /** A long answer in full; beyond this the context is cut, not the passage. */
 export const MAX_EXCERPT_CONTEXT_LENGTH = 20000;
 
+const EXCERPT_MARKER = "<!-- mike:excerpt -->";
 const NOTE_PREFIX = "Note: ";
 const CONTEXT_OPEN = "<source_response>";
 const CONTEXT_CLOSE = "</source_response>";
@@ -91,7 +93,8 @@ function serializeExcerpt(excerpt: MessageExcerpt): string {
         .split("\n")
         .map((line) => (line ? `> ${line}` : ">"))
         .join("\n");
-    return excerpt.note ? `${quoted}\n${NOTE_PREFIX}${excerpt.note}` : quoted;
+    const block = excerpt.note ? `${quoted}\n${NOTE_PREFIX}${excerpt.note}` : quoted;
+    return `${EXCERPT_MARKER}\n${block}`;
 }
 
 /** The message text to send for `body` with `excerpts` quoted above it. */
@@ -118,7 +121,7 @@ export function serializeExcerpts(
 
 /**
  * Splits a message into its leading quoted excerpts and the text after them.
- * A message that does not start with a blockquote comes back unchanged.
+ * Only marked blocks belong to the app. Unmarked Markdown stays in the body.
  * Source-response context is for the model, and is left out of both.
  */
 export function parseExcerpts(rawContent: string): {
@@ -134,7 +137,8 @@ export function parseExcerpts(rawContent: string): {
     const isBlank = (line: string | undefined): boolean =>
         line === undefined || line.trim() === "";
 
-    while (index < lines.length) {
+    while (lines[index] === EXCERPT_MARKER) {
+        index++;
         const quoted: string[] = [];
         for (
             let line = lines[index];

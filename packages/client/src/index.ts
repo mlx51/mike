@@ -17,6 +17,7 @@ export * from "./reportedUpstream";
 export * from "./modelCatalog";
 
 // Uploads
+export * from "./documentUploadValidation";
 export * from "./uploadSessionClient";
 export * from "./settleWithConcurrency";
 export * from "./secureUuid";
@@ -26,6 +27,9 @@ export * from "./messageExcerpts";
 
 // Active workspace: remembering, falling back and switching
 export * from "./workspaceSelection";
+
+// Skill editing
+export * from "./skillPromptAutosave";
 
 // Sentry event hygiene
 export * from "./sentryEvent";

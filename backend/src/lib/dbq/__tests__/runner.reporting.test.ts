@@ -18,7 +18,7 @@ vi.mock("../../observability/sentry", async (importOriginal) => {
 });
 
 import { scrubEvent } from "../../observability/sentry";
-import { diagnosticErrorTags } from "../../observability/sentryPrivacy";
+import { diagnosticErrorTags, diagnosticEvent } from "../../observability/sentryPrivacy";
 import { createDbJobClaimGate, createDbJobPool, NonRetryableJobError, processClaimedJob } from "../runner";
 /** One claim through the production pool, then wait for the claimed jobs. */
 async function claimAndRun(
@@ -123,6 +123,16 @@ describe("job pool claim failure reporting", () => {
         expect((reported as Error).message).not.toContain("claim_db_jobs");
     });
 
+    it("keeps the claim stack, grouping and database code through scrubbing", async () => {
+        const db = makeDb(async () => ({ data: null, error: { code: "PGRST203" } }));
+        await claimAndRun(db, {});
+        const [error, context] = claimReports()[0];
+        const event = scrubEvent({ ...context }, { originalException: error });
+        expect(diagnosticEvent(event).fingerprint).toEqual(["dbq-claim-failed", "dbq", "PGRST203"]);
+        expect(event?.tags?.error_kind).toBe("dbq.claim_failed");
+        expect(error.stack).toContain("claimDbJobs");
+    });
+
     it("logs the reported Error object, so the console bridge drops its copy", async () => {
         const db = makeDb(async () => ({ data: null, error: MISSING_RPC }));
         await claimAndRun(db, {});
@@ -156,7 +166,7 @@ describe("job pool claim failure reporting", () => {
         expect(ticks).toBeLessThan(20);
         // A compact count line, at most once a minute.
         const lines = consoleWarn.mock.calls.filter(([m]) =>
-            String(m).startsWith("[dbq] claim still failing (Error:PGRST202)"),
+            String(m).startsWith("[dbq] claim still failing (AppError:PGRST202)"),
         );
         expect(lines.length).toBeGreaterThan(0);
         expect(lines.length).toBeLessThanOrEqual(10);
@@ -207,6 +217,21 @@ describe("job pool claim failure reporting", () => {
 });
 
 describe("processClaimedJob console lines", () => {
+    it("owns a failure before persisting the retry", async () => {
+        const db = makeDb(async () => ({ data: [], error: null }));
+        const failure = new Error("handler failed");
+        const builder = db.from();
+        const update = vi.spyOn(db, "from").mockImplementation(() => {
+            expect(bridged(["[job]", failure])).toBeNull();
+            return builder;
+        });
+        await processClaimedJob(db as never, {
+            "test.kind": async () => { throw failure; },
+        }, JOB());
+        expect(update).toHaveBeenCalledOnce();
+        expect(mocks.reportError).toHaveBeenCalledOnce();
+    });
+
     it("logs a failed job with the reported Error, so the bridge files no duplicate (MIKE-BACKEND-G)", async () => {
         const db = makeDb(async () => ({ data: [], error: null }));
         await processClaimedJob(db as never, {

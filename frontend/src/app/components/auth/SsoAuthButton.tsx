@@ -1,5 +1,6 @@
 "use client";
 
+import { loginNext } from "@/app/lib/authRedirects";
 import { Globe } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { PillButtonUI } from "@mike/ui";
@@ -18,7 +19,10 @@ export function SsoAuthButton({ disabled = false }: SsoAuthButtonProps) {
             size="normal"
             className="w-full"
             disabled={disabled}
-            onClick={() => router.push("/login/sso")}
+            onClick={() => {
+                const next = loginNext("");
+                router.push(next ? `/login/sso?next=${encodeURIComponent(next)}` : "/login/sso");
+            }}
         >
             <Globe aria-hidden="true" className="h-4 w-4" />
             Continue with SSO

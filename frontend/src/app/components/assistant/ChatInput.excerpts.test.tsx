@@ -1,3 +1,4 @@
+import { serializeExcerpts } from "@mike/client";
 import { createRef } from "react";
 import {
     act,
@@ -89,7 +90,7 @@ describe("ChatInput excerpts", () => {
         await waitFor(() =>
             expect(onSubmit).toHaveBeenCalledWith(
                 expect.objectContaining({
-                    content: "> Notice is 30 days.\n\nIs that standard?",
+                    content: serializeExcerpts([{ text: "Notice is 30 days." }], "Is that standard?"),
                 }),
             ),
         );
@@ -109,7 +110,7 @@ describe("ChatInput excerpts", () => {
 
         await waitFor(() =>
             expect(onSubmit).toHaveBeenCalledWith(
-                expect.objectContaining({ content: "> Clause 4\nNote: Why?" }),
+                expect.objectContaining({ content: serializeExcerpts([{ text: "Clause 4", note: "Why?" }], "") }),
             ),
         );
     });

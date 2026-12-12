@@ -2,7 +2,6 @@
 
 import { useLatestRef } from "@/app/hooks/useLatestRef";
 import { useMarkdownCheckpoint } from "./message/markdownCheckpoint";
-import { createCitationPreprocessor } from "./message/citationPreprocessor";
 import { TextCardUI } from "@mike/ui";
 import { memo, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, Copy } from "lucide-react";
@@ -19,6 +18,7 @@ import { useWorkspacePreferences } from "@/app/hooks/useWorkspacePreferences";
 import { EditCard } from "./EditCard";
 import { PreResponseWrapper } from "./PreResponseWrapper";
 import { ResponseStatus, type StatusState } from "./message/ResponseStatus";
+import { SlowResponseNotice } from "./message/SlowResponseNotice";
 import { DocSearchBlock } from "./message/DocSearchBlock";
 import { WebReadBlock, WebSearchBlock } from "./message/WebActivityBlock";
 import {
@@ -35,7 +35,7 @@ import {
     toolCallLabel,
     withDelegationEvents,
 } from "./message/eventUtils";
-import { preprocessCitations, internalCaseHref } from "./message/citationUtils";
+import { internalCaseHref } from "./message/citationUtils";
 import { useSmoothedReveal } from "./message/useSmoothedReveal";
 import { MarkdownContent } from "./message/MarkdownContent";
 import { currentCitationSteps } from "@/app/lib/citationsRecorded";
@@ -68,6 +68,10 @@ interface Props {
      * a neutral state and the copy button stays hidden.
      */
     awaitingInput?: boolean;
+    /** The model this response was requested from, for the slow-response notice. */
+    modelLabel?: string | null;
+    /** Stops this response so another model can be chosen. */
+    onSwitchModel?: () => void;
     isError?: boolean;
     /** Human-readable error text rendered alongside the red Mike icon. */
     errorMessage?: string;
@@ -142,6 +146,8 @@ function AssistantMessageImpl({
     events,
     isStreaming = false,
     awaitingInput = false,
+    modelLabel,
+    onSwitchModel,
     isError = false,
     errorMessage,
     citations = EMPTY_CITATIONS,
@@ -205,9 +211,7 @@ function AssistantMessageImpl({
             ? "waiting"
             : null;
 
-    // Find the last content event so its raw text can be smoothed before
-    // citation preprocessing — slicing already-preprocessed text would risk
-    // chopping a `§N§` citation token in half.
+    // Smooth the last content event before parsing its Markdown and citations.
     const lastContentIdx = events
         ? events.reduce(
               (last, e, idx) => (e.type === "content" ? idx : last),
@@ -240,18 +244,11 @@ function AssistantMessageImpl({
     );
 
     const {richText, plainTail} = useMarkdownCheckpoint(smoothedLastText, isStreaming && contentIsTail);
-    const processCitations = useMemo(() => createCitationPreprocessor(preprocessCitations), []);
-
-    // Pre-process citations for all content events. Each [N] marker resolves
-    // to exactly one citation (models are instructed to use shared refs
-    // only for cross-page continuations via the [[PAGE_BREAK]] sentinel).
-    const inlineCitationTargets: Citation[] = [];
     const caseCitations = new Map<
         string,
         Extract<AssistantEvent, { type: "case_citation" }>
     >();
     const caseDocuments = new Map<number, PanelDocument>();
-    const processedTexts: string[] = [];
     if (events) {
         for (let i = 0; i < events.length; i++) {
             const event = events[i];
@@ -263,11 +260,6 @@ function AssistantMessageImpl({
                     caseDocuments.set(event.cluster_id, event.document);
                 }
             }
-            processedTexts.push(
-                event.type === "content"
-                    ? processCitations(i, i === lastContentIdx ? richText : event.text, citations, inlineCitationTargets)
-                    : "",
-            );
         }
     }
     const handleOpenCitationSource = (citation: Citation) => {
@@ -994,6 +986,11 @@ function AssistantMessageImpl({
     return (
         <div style={{ minHeight }}>
             <ResponseStatus status={status} />
+            <SlowResponseNotice
+                waiting={status === "active" && !events?.length}
+                modelLabel={modelLabel}
+                onSwitchModel={onSwitchModel}
+            />
             <div className="w-full font-inter relative mt-2">
                 {events && events.length > 0 ? (
                     <div className="flex flex-col gap-4">
@@ -1014,10 +1011,8 @@ function AssistantMessageImpl({
                                     <div key={`c-${g.index}`}>
                                         <MarkdownContent
                                             excerptSource
-                                            text={processedTexts[g.index]}
-                                            inlineCitationTargets={
-                                                inlineCitationTargets
-                                            }
+                                            text={isLastContent ? richText : g.event.text}
+                                            inlineCitationTargets={citations}
                                             caseCitations={caseCitations}
                                             caseDocuments={caseDocuments}
                                             activeCitation={activeCitation}

@@ -104,9 +104,8 @@ export type ZipExportEntry = {
 
 /**
  * Resolve the exportable files behind a zip request: the requested documents
- * plus everything inside the requested project / library folders, filtered to
- * what the caller may read, restricted to versions that still have bytes, and
- * bounded by the document-count and total-size limits.
+ * plus everything inside the requested project / library folders. Refuse an
+ * incomplete selection before streaming, just as the background ZIP job does.
  *
  * Returns entries only — the route streams the archive, because that loop is
  * an HTTP concern (it applies backpressure onto `res`).
@@ -135,6 +134,8 @@ export async function resolveZipExportDocuments(
     if (requestedCountLimit)
         return { ok: false, kind: "limit", detail: requestedCountLimit };
 
+    // Keep unavailable and forbidden selections indistinguishable.
+    const unavailable = { ok: false, kind: "not_found", detail: "No documents found" } as const;
     const rawDocsById = new Map<string, DownloadDocumentRow>();
 
     // Every id list is sent in 50-id batches (a 500-document selection in one
@@ -154,6 +155,7 @@ export async function resolveZipExportDocuments(
     try {
         for (const doc of await documentsWhereIn("id", documentIds))
             rawDocsById.set(doc.id, doc);
+        if (rawDocsById.size !== new Set(documentIds).size) return unavailable;
 
         if (folderIds.length > 0) {
             const [projectRoots, libraryRoots] = await Promise.all([
@@ -172,19 +174,13 @@ export async function resolveZipExportDocuments(
                 ),
             ]);
 
-            const projectIds = [
-                ...new Set(projectRoots.map((folder) => folder.project_id as string)),
-            ];
-            const accessibleProjectIds = new Set(
-                (
-                    await mapWithConcurrency(projectIds, 5, async (projectId) => ({
-                        projectId,
-                        access: await checkProjectAccess(projectId, userId, userEmail, db),
-                    }))
-                )
-                    .filter((result) => result.access.ok)
-                    .map((result) => result.projectId),
+            const selectedRoots = new Set([...projectRoots, ...libraryRoots].map(folder => folder.id));
+            if (selectedRoots.size !== new Set(folderIds).size) return unavailable;
+            const projectIds = [...new Set(projectRoots.map(folder => folder.project_id as string))];
+            const access = await mapWithConcurrency(projectIds, 5, projectId =>
+                checkProjectAccess(projectId, userId, userEmail, db),
             );
+            if (access.some(result => !result.ok)) return unavailable;
             const libraryKinds = [
                 ...new Set(libraryRoots.map((folder) => folder.library_kind as string)),
             ];
@@ -194,7 +190,7 @@ export async function resolveZipExportDocuments(
             // those kinds) instead of reading every folder of every
             // project involved.
             const projectFolderIds: string[] = [];
-            for (const projectId of accessibleProjectIds) {
+            for (const projectId of projectIds) {
                 const roots = projectRoots
                     .filter((folder) => folder.project_id === projectId)
                     .map((folder) => folder.id);
@@ -243,17 +239,10 @@ export async function resolveZipExportDocuments(
     if (resolvedCountLimit)
         return { ok: false, kind: "limit", detail: resolvedCountLimit };
 
-    // Filter to docs the user actually has access to (own + shared-project).
+    const docs = [...rawDocsById.values()];
     const check = createDocumentAccessChecker(userId, userEmail, db);
-    const accessChecks = await mapWithConcurrency(
-        [...rawDocsById.values()], 5, async (d) => ({
-            doc: d,
-            access: await check(d),
-        }),
-    );
-    const docs = accessChecks.filter((x) => x.access.ok).map((x) => x.doc);
-    if (docs.length === 0)
-        return { ok: false, kind: "not_found", detail: "No documents found" };
+    const accessChecks = await mapWithConcurrency(docs, 5, check);
+    if (!docs.length || accessChecks.some(access => !access.ok)) return unavailable;
 
     await attachActiveVersionPaths(db, docs);
     const activeDocs = docs.filter(
@@ -263,8 +252,7 @@ export async function resolveZipExportDocuments(
             storage_path: string;
         } => typeof doc.storage_path === "string" && doc.storage_path.length > 0,
     );
-    if (activeDocs.length === 0)
-        return { ok: false, kind: "not_found", detail: "No files available" };
+    if (activeDocs.length !== docs.length) return unavailable;
 
     // HEAD every object to learn the archive's total size before committing to
     // it; bounded concurrency keeps a large selection from opening one request
@@ -289,8 +277,7 @@ export async function resolveZipExportDocuments(
     } catch (error) {
         return { ok: false, kind: "internal", error };
     }
-    if (sized.length === 0)
-        return { ok: false, kind: "not_found", detail: "No files available" };
+    if (sized.length !== activeDocs.length) return unavailable;
 
     const sizeLimit = zipExportLimitDetail(
         sized.length,

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { RunProgressUpdate } from "../../lib/queue/runProgress";
+import type { CellPosition } from "../../modules/tabular/tabular.cellGrid";
 
 vi.mock("../../lib/supabase", () => ({
     createServerSupabase: vi.fn(),
@@ -53,8 +54,12 @@ type SelectResponse =
 // Minimal chainable Supabase test double. `responses[table].select` feeds
 // select/single reads (a function form can answer per-filter, which the lease's
 // "is this generation idle?" probe needs); update/insert resolve empty and are
-// recorded in `calls`. `rpc` records lease calls in `rpcs`.
-function makeDb(responses: Record<string, { select?: SelectResponse }>) {
+// recorded in `calls`. Claims return the positions stamped by the RPC, while
+// lease operations return a boolean.
+function makeDb(
+    responses: Record<string, { select?: SelectResponse }>,
+    activeGenerationId: string | null = null,
+) {
     const calls: Call[] = [];
     const rpcs: { name: string; args: Record<string, unknown> }[] = [];
     function from(table: string) {
@@ -90,7 +95,7 @@ function makeDb(responses: Record<string, { select?: SelectResponse }>) {
             limit() {
                 return b;
             },
-            single() {
+            maybeSingle() {
                 calls.push({ ...state, filters: { ...state.filters } });
                 return Promise.resolve(resolveRead());
             },
@@ -107,6 +112,18 @@ function makeDb(responses: Record<string, { select?: SelectResponse }>) {
     }
     async function rpc(name: string, args: Record<string, unknown>) {
         rpcs.push({ name, args });
+        if (name === "claim_missing_tabular_cells") {
+            if (args.p_generation_id !== activeGenerationId) {
+                return { data: null, error: { code: "PT409", message: "Review generation changed" } };
+            }
+            const data = (args.p_cells as CellPosition[]).map((position, index) => ({
+                ...position,
+                id: `cell-${index}`,
+                generation_id: args.p_generation_id,
+                status: args.p_generating ? "generating" : "pending",
+            }));
+            return { data, error: null };
+        }
         return { data: true, error: null };
     }
     return { calls, rpcs, from, rpc };
@@ -177,15 +194,21 @@ describe("runExtractionJob", () => {
 
         await runExtractionJob(DATA, { db: db as never, publish });
 
-        // One bulk "generating" insert of both new cells + two "done" updates.
-        const inserts = db.calls.filter((c) => c.op === "insert");
-        expect(inserts).toHaveLength(1);
-        expect((inserts[0].payload as unknown as unknown[])).toHaveLength(2);
-        expect((inserts[0].payload as unknown as unknown[])[0]).toMatchObject({
-            review_id: "rev-1",
-            row_id: "row-1",
-            document_id: "doc-1",
-        });
+        // SQL derives document membership under the review lock. The worker
+        // supplies only the two missing positions in one guarded claim.
+        expect(db.calls.filter((c) => c.op === "insert")).toHaveLength(0);
+        expect(db.rpcs).toEqual([{
+            name: "claim_missing_tabular_cells",
+            args: {
+                p_review_id: "rev-1",
+                p_generation_id: null,
+                p_generating: true,
+                p_cells: [
+                    { row_id: "row-1", column_index: 0 },
+                    { row_id: "row-1", column_index: 1 },
+                ],
+            },
+        }]);
         const doneUpdates = db.calls.filter(
             (c) => c.op === "update" && c.payload?.status === "done",
         );
@@ -228,6 +251,7 @@ describe("runExtractionJob", () => {
         await runExtractionJob(DATA, { db: db as never, publish });
 
         expect(db.calls.filter((c) => c.op === "insert")).toHaveLength(0);
+        expect(db.rpcs).toHaveLength(0);
         // Both existing cells are marked in one update.
         const generatingUpdates = db.calls.filter(
             (c) => c.op === "update" && c.payload?.status === "generating",
@@ -871,7 +895,23 @@ describe("generation lease", () => {
         });
     });
 
-    it("takes no lease action when the job carries no generation id", async () => {
+    it("refuses a stale unleased claim before calling the model", async () => {
+        const db = makeDb({
+            tabular_reviews: { select: { data: { columns_config: COLUMNS, model: "claude-test" } } },
+            tabular_cells: { select: { data: [] } },
+        }, "new-generation");
+        const publish = vi.fn(async () => {});
+
+        await expect(runExtractionJob(DATA, { db: db as never, publish }))
+            .rejects.toThrow("Review generation changed");
+
+        expect(db.rpcs.map((r) => r.name)).toEqual(["claim_missing_tabular_cells"]);
+        expect(queryTabularAllColumns).not.toHaveBeenCalled();
+        expect(db.calls.every((c) => c.op === "select")).toBe(true);
+        expect(publish).not.toHaveBeenCalledWith("rev-1", expect.objectContaining({ status: "done" }));
+    });
+
+    it("claims only the missing position without renewing or finishing a lease", async () => {
         const publish = vi.fn(async () => {});
         const db = makeDb({
             tabular_reviews: {
@@ -879,7 +919,9 @@ describe("generation lease", () => {
                     data: { columns_config: COLUMNS, model: "claude-test" },
                 },
             },
-            tabular_cells: { select: { data: [] } },
+            tabular_cells: {
+                select: { data: [{ id: "c0", column_index: 0, status: "pending", content: null }] },
+            },
         });
         queryTabularAllColumns.mockImplementation(
             async (_m, _f, _t, cols, onResult) => {
@@ -889,7 +931,13 @@ describe("generation lease", () => {
 
         await runExtractionJob(DATA, { db: db as never, publish });
 
-        expect(db.rpcs).toHaveLength(0);
+        expect(db.rpcs).toMatchObject([{
+            name: "claim_missing_tabular_cells",
+            args: {
+                p_generation_id: null,
+                p_cells: [{ row_id: "row-1", column_index: 1 }],
+            },
+        }]);
     });
 });
 

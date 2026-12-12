@@ -146,6 +146,15 @@ describe("playbook content validation", () => {
 });
 
 describe("playbook compilation", () => {
+  it("retries instead of repairing away an incomplete second rule", async () => {
+    const first = { ...content().topics[0].rules[0], sourceRefs: ["P1"] };
+    const whole = { ...content(), topics: [{ ...content().topics[0], rules: [first, { ...first, id: "r2" }] }] };
+    const raw = JSON.stringify(whole);
+    const parsed = await validatePlaybookCompilationWithRetry({
+      raw: raw.slice(0, raw.indexOf('"r2"') + 4), structure: oneParagraph, retry: async () => raw,
+    });
+    expect(parsed.topics[0].rules).toHaveLength(2);
+  });
   it("keeps every rule when imported IDs collide with each other or generated IDs", async () => {
     const rule = { ...content().topics[0].rules[0], sourceRefs: ["P1"] };
     const parsed = await validatePlaybookCompilationWithRetry({
@@ -345,6 +354,13 @@ describe("review finding normalization", () => {
       ...overrides,
     };
   }
+
+  it("keeps different clauses for one rule", () => {
+    const results = normalizeFindings(published, "First clause. Second clause.", [
+      finding({ quote: "First clause." }), finding({ quote: "Second clause." }),
+    ]);
+    expect(results.map((result) => result.quote)).toEqual(["First clause.", "Second clause."]);
+  });
 
   it("keeps a finding that identifies its rule by name instead of id", () => {
     const [first, ...rest] = normalizeFindings(published, "", [finding()]);

@@ -46,7 +46,7 @@ describe("openaiToolName", () => {
         );
         const shortenedForm = longToolName.slice(
             "mcp_legal_data_".length,
-            -"_12345678".length,
+            longToolName.lastIndexOf("_"),
         );
 
         expect(openaiToolName(CONNECTOR, shortenedForm)).not.toBe(longToolName);
@@ -62,13 +62,20 @@ describe("openaiToolName", () => {
         expect(name).toMatch(/^[a-z0-9_]+$/);
     });
 
-    it("leaves a tool name of 30 characters or fewer unchanged", () => {
-        expect(openaiToolName(CONNECTOR, "get_status")).toBe(
-            "mcp_legal_data_get_status_12345678",
-        );
-        expect(openaiToolName(CONNECTOR, "list_indirect_tax_registration")).toBe(
-            "mcp_legal_data_list_indirect_tax_registration_12345678",
-        );
+    it("keeps short tool names readable, even across matching connector id prefixes", () => {
+        const other = { ...CONNECTOR, id: "12345678-aaaa-bbbb-cccc-123456789abc" };
+        const name = openaiToolName(CONNECTOR, "get_status");
+        expect(name).toMatch(/^mcp_legal_data_get_status_[a-f0-9]{16}$/);
+        expect(name).not.toBe(openaiToolName(other, "get_status"));
+    });
+
+    it.each([
+        ["Search-Docs", "search_docs"],
+        ["getUser", "getuser"],
+        ["files/list", "files.list"],
+        ["検索", "ファイル取得"],
+    ])("distinguishes %s and %s independently of the server tool list", (first, second) => {
+        expect(openaiToolName(CONNECTOR, first)).not.toBe(openaiToolName(CONNECTOR, second));
     });
 
     it("returns the same name for the same tool every time", () => {

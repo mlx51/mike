@@ -132,6 +132,8 @@ playbooksRouter.get("/runs/history", async (req, res) => {
         email: res.locals.userEmail,
         limit: Number.isInteger(limit) ? limit : undefined,
         before,
+        beforeId: typeof req.query.before_id === "string" && UUID.test(req.query.before_id)
+          ? req.query.before_id : undefined,
       }),
     );
   } catch (error) {
@@ -718,6 +720,10 @@ playbooksRouter.delete(
 playbooksRouter.put("/:playbookId", async (req, res) => {
   setOperation("playbooks.save");
   try {
+    const expectedUpdatedAt = req.body?.expectedUpdatedAt;
+    if (expectedUpdatedAt !== undefined &&
+        (typeof expectedUpdatedAt !== "string" || !Number.isFinite(Date.parse(expectedUpdatedAt))))
+      throw new PlaybookRequestError("Invalid playbook version.");
     res.json(
       await updatePlaybookContent(
         res.locals.userId as string,
@@ -725,7 +731,7 @@ playbooksRouter.put("/:playbookId", async (req, res) => {
         req.body?.content ?? req.body,
         undefined,
         // Sharing has its own routes below; only visibility rides along.
-        { visibility: req.body?.visibility },
+        { visibility: req.body?.visibility, expectedUpdatedAt },
         res.locals.userEmail,
       ),
     );
@@ -793,6 +799,8 @@ playbooksRouter.get("/:playbookId/runs", async (req, res) => {
         req.params.playbookId,
         undefined,
         res.locals.userEmail,
+        typeof req.query.include === "string" && UUID.test(req.query.include)
+          ? req.query.include : undefined,
       ),
     );
   } catch (error) {

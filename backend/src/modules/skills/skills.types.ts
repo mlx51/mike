@@ -1,4 +1,5 @@
 // skills types — implementation behind the module facade.
+import type { OrgRole } from "../../lib/access";
 import { type ProjectRole } from "../../lib/permissions";
 
 // Unexpected data-access failures travel back to the route as the raw error
@@ -18,6 +19,8 @@ export type SkillRecord = {
   title?: string;
   type?: string;
   prompt_md?: string | null;
+  /** Internal write guard. Overview RPCs omit it, pre-migration rows have null. */
+  prompt_revision_id?: string | null;
   columns_config?: unknown;
   language?: string | null;
   version?: string | null;
@@ -95,7 +98,10 @@ export type SkillAccess =
   | {
       skill: SkillRecord;
       role: ProjectRole;
+      isCreator: boolean;
+      orgRole: OrgRole | null;
       allowEdit: boolean;
+      allowPublish: boolean;
       isOwner: boolean;
     }
   | null;

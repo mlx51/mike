@@ -17,8 +17,8 @@
  */
 import { randomUUID } from "node:crypto";
 import type { NormalizedToolCall, OpenAIToolSchema } from "../../../../lib/llm";
-import { MAX_DOCUMENT_CONTEXT_CHARS, spotlight } from "../contextBuilders";
-import { WORD_EDIT_FORMATS } from "../wordDocumentEdits";
+import { limitWordDocumentContext, spotlight } from "../contextBuilders";
+import { MAX_WORD_PARAGRAPH_CHARS, WORD_EDIT_FORMATS, wordOriginalLimit } from "../wordDocumentEdits";
 import { ACTIVE_WORD_DOCUMENT_LIVE_FILENAME } from "../wordPrompt";
 import { isAbortError } from "../streaming";
 import type { AssistantEvent, ClientToolsAdapter } from "../streaming";
@@ -73,14 +73,6 @@ export interface WordEditRequest {
 }
 
 export const MAX_EDITS_PER_CALL = 50;
-/**
- * 200, not Word's 255-character search ceiling: the canonical edit row this
- * becomes (PUT /word-chat/messages/:id/edits/:blockIndex, and the
- * `<EDITS>` protocol it shares a table with) rejects an original_text longer
- * than 200. An edit the pane could apply but never persist would lose its
- * card on the next reload, so the tool boundary enforces the storage limit.
- */
-const MAX_ORIGINAL_CHARS = 200;
 const MAX_REPLACEMENT_CHARS = 10_000;
 const MAX_REASON_CHARS = 500;
 const MAX_CLIENT_ERROR_CHARS = 500;
@@ -127,13 +119,14 @@ export const WORD_CLIENT_TOOLS: OpenAIToolSchema[] = [
               properties: {
                 original: {
                   type: "string",
-                  maxLength: MAX_ORIGINAL_CHARS,
+                  maxLength: MAX_WORD_PARAGRAPH_CHARS,
                   description:
                     "Exact text copied character-for-character from one " +
                     "contiguous passage in a single paragraph of the active " +
                     "document. Preserve capitalization, punctuation, and " +
                     "spacing. Keep it at most 200 characters and unique in " +
-                    "the document.",
+                    "the document. For a single whole-paragraph deletion " +
+                    "only, quote the entire paragraph up to 10,000 characters.",
                 },
                 replacement: {
                   type: "string",
@@ -392,12 +385,13 @@ export function parseWordEditsInput(
           "cannot match literally. Choose a nearby passage without it.",
       };
     }
-    if (row.original.length > MAX_ORIGINAL_CHARS) {
+    const limit = wordOriginalLimit(row.replacement, row.occurrence, row.formats);
+    if (row.original.length > limit) {
       return {
         ok: false,
         error:
           `edits[${index}].original is ${row.original.length} characters; ` +
-          `keep each original at most ${MAX_ORIGINAL_CHARS}. Use several ` +
+          `keep each original at most ${limit}. Use several ` +
           "smaller, targeted edits instead.",
       };
     }
@@ -862,18 +856,13 @@ export function createWordClientToolsAdapter(params: {
     // Same ceiling as the snapshot path (parseOptionalDocumentContext): the
     // return channel must not become a way to blow the context window with an
     // oversized — or maliciously posted — document body.
-    const truncated = record.document.length > MAX_DOCUMENT_CONTEXT_CHARS;
-    const documentText = truncated
-      ? record.document.slice(0, MAX_DOCUMENT_CONTEXT_CHARS)
-      : record.document;
+    const { text: documentText, notice } = limitWordDocumentContext(record.document);
     // The live body is untrusted document text, exactly like a stored
     // document's body returned by read_document — same spotlight fence.
     params.onCitationText?.(documentText);
     const body = nonce ? spotlight(documentText, nonce) : documentText;
     return {
-      content: truncated
-        ? `${body}\n\n[Document truncated at ${MAX_DOCUMENT_CONTEXT_CHARS} characters.]`
-        : body,
+      content: body + notice,
       events: [readEvent],
     };
   };

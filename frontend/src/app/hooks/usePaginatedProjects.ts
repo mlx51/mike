@@ -1,11 +1,5 @@
-import {
-    useCallback,
-    useEffect,
-    useRef,
-    useState,
-    type Dispatch,
-    type SetStateAction,
-} from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { usePaginatedSelection } from "./usePaginatedSelection";
 import type { Project } from "@/app/components/shared/types";
 import { listProjectIds, listProjectsPage } from "@/app/lib/mikeApi";
 import { appendUniqueRows, paginationError, splitOverfetchedPage } from "@/app/lib/paginatedRows";
@@ -33,13 +27,6 @@ export type ProjectScope =
 
 const PAGE_SIZE = 30;
 
-// Server-side-paginated projects list, cloned from usePaginatedTabularReviews
-// (same shape: limit+1 over-fetch to derive hasMore without a count query,
-// queryKey-scoped selection state so changing filters can't leak stale
-// selection, and a "select all matching" path that fetches ids only once
-// everything visible has already been paged in). There's no shared paginated-
-// list primitive in this codebase yet — cloning matches the existing
-// per-entity convention rather than introducing a generic hook for two users.
 export function usePaginatedProjects(options: {
     search?: string;
     selectionKey?: string;
@@ -57,14 +44,8 @@ export function usePaginatedProjects(options: {
     const [hasMore, setHasMore] = useState(true);
     const [error, setError] = useState<Error | null>(null);
     const [loadMoreError, setLoadMoreError] = useState<Error | null>(null);
-    const [selectingAllRequest, setSelectingAllRequest] = useState(false);
     const [retryVersion, setRetryVersion] = useState(0);
     const requestVersionRef = useRef(0);
-    // Select-all owns its own counter. requestVersionRef tracks the list
-    // query, and a search/scope/sort change bumps it while an ids request is
-    // still in flight — gating the "done" flag on that version left the
-    // header checkbox disabled until the next full reload.
-    const selectAllRequestRef = useRef(0);
     const loadingMoreRef = useRef(false);
     const loadMoreControllerRef = useRef<AbortController | null>(null);
 
@@ -93,40 +74,21 @@ export function usePaginatedProjects(options: {
         sortKey ?? null,
         sortDirection ?? null,
     ]);
-    const [selection, setSelection] = useState<{
-        queryKey: string;
-        ids: string[];
-    }>({ queryKey, ids: [] });
-    const selectedProjectIds =
-        selection.queryKey === queryKey ? selection.ids : [];
-  const setSelectedProjectIds: Dispatch<SetStateAction<string[]>> = useCallback(
-            (value) => {
-                setSelection((current) => {
-        const currentIds = current.queryKey === queryKey ? current.ids : [];
-        const ids = typeof value === "function" ? value(currentIds) : value;
-                    return { queryKey, ids };
-                });
-            },
-            [queryKey],
-        );
-    // Owner lookup for project ids that "select all matching" pulled in but
-    // that haven't been paged into `projects` yet — bulk actions (e.g.
-    // delete) need the owning user_id without fetching each project's full
-    // payload.
-    const [selectAllOwners, setSelectAllOwners] = useState<{
-        queryKey: string;
-        ownerById: Record<string, string>;
-    }>({ queryKey, ownerById: {} });
-    const getProjectOwnerId = useCallback(
-        (id: string): string | undefined => {
-            const loaded = projects.find((project) => project.id === id);
-            if (loaded) return loaded.user_id;
-            return selectAllOwners.queryKey === queryKey
-                ? selectAllOwners.ownerById[id]
-                : undefined;
-        },
-        [projects, selectAllOwners, queryKey],
-    );
+    const {
+        selectedIds: selectedProjectIds,
+        setSelectedIds: setSelectedProjectIds,
+        getOwnerId: getProjectOwnerId,
+        selectAll,
+        selectingAll,
+        cancelSelectAll,
+    } = usePaginatedSelection({
+        rows: projects,
+        hasMore,
+        queryKey,
+        selectionQueryPending,
+        errorMessage: "Unable to select all projects",
+        onError: setLoadMoreError,
+    });
 
     useEffect(() => {
         const requestVersion = ++requestVersionRef.current;
@@ -154,7 +116,7 @@ export function usePaginatedProjects(options: {
         })
             .then((rows) => {
                 if (requestVersion !== requestVersionRef.current) return;
-        const firstPage = splitOverfetchedPage(rows, PAGE_SIZE);
+                const firstPage = splitOverfetchedPage(rows, PAGE_SIZE);
                 setProjects(firstPage.rows);
                 setHasMore(firstPage.hasMore);
             })
@@ -165,7 +127,7 @@ export function usePaginatedProjects(options: {
                 )
                     return;
                 console.error("[projects] failed to load", error);
-        setError(paginationError(error, "Unable to load projects"));
+                setError(paginationError(error, "Unable to load projects"));
                 setHasMore(false);
             })
             .finally(() => {
@@ -178,8 +140,10 @@ export function usePaginatedProjects(options: {
         return () => {
             controller.abort();
             loadMoreControllerRef.current?.abort();
+            cancelSelectAll();
         };
     }, [
+        cancelSelectAll,
         retryVersion,
         scope,
         practiceFilter,
@@ -217,8 +181,8 @@ export function usePaginatedProjects(options: {
             });
             if (requestVersion !== requestVersionRef.current) return;
 
-      const nextPage = splitOverfetchedPage(rows, PAGE_SIZE);
-      setProjects((current) => appendUniqueRows(current, nextPage.rows));
+            const nextPage = splitOverfetchedPage(rows, PAGE_SIZE);
+            setProjects((current) => appendUniqueRows(current, nextPage.rows));
             setHasMore(nextPage.hasMore);
         } catch (error) {
             if (
@@ -226,7 +190,7 @@ export function usePaginatedProjects(options: {
                 requestVersion === requestVersionRef.current
             ) {
                 console.error("[projects] failed to load more", error);
-        setLoadMoreError(paginationError(error, "Unable to load projects"));
+                setLoadMoreError(paginationError(error, "Unable to load projects"));
             }
         } finally {
             if (
@@ -254,67 +218,14 @@ export function usePaginatedProjects(options: {
         setRetryVersion((current) => current + 1);
     }, []);
 
-    // Selects every project matching the current filters, not just the
-    // page(s) already loaded — a plain "select loaded rows" checkbox is
-    // misleading once results span more than one page. Fetches only ids (+
-    // owner), not full project payloads, since that's all a bulk selection
-    // needs.
-    const selectAllMatching = useCallback(async () => {
-        if (selectionQueryPending) return;
-
-        if (!hasMore) {
-            setSelectedProjectIds(projects.map((project) => project.id));
-            return;
-        }
-
-        const requestVersion = requestVersionRef.current;
-        const selectAllRequest = ++selectAllRequestRef.current;
-        setSelectingAllRequest(true);
-        try {
-            const rows = await listProjectIds({
-                search: search || undefined,
-                workspace,
-                scope,
-                practice: practiceFilter || undefined,
-                ownerUserId: ownerUserIdFilter || undefined,
-            });
-            if (requestVersion !== requestVersionRef.current) return;
-
-            setSelectAllOwners({
-                queryKey,
-        ownerById: Object.fromEntries(rows.map((row) => [row.id, row.user_id])),
-            });
-            setSelectedProjectIds(rows.map((row) => row.id));
-        } catch (error) {
-            // Call sites fire this with `void`, so without a catch a failed
-            // id fetch is an unhandled rejection and the checkbox just
-            // silently does nothing. Surface it the way loadMore does.
-            if (requestVersion === requestVersionRef.current) {
-                console.error("[projects] failed to select all matching", error);
-                setLoadMoreError(
-                    paginationError(error, "Unable to select all projects"),
-                );
-            }
-        } finally {
-            // Clear for the request that set the flag, whatever the list
-            // query has moved on to meanwhile. A newer select-all owns the
-            // flag instead.
-            if (selectAllRequest === selectAllRequestRef.current) {
-                setSelectingAllRequest(false);
-            }
-        }
-    }, [
-        hasMore,
-        queryKey,
-        projects,
-        scope,
-        practiceFilter,
-        ownerUserIdFilter,
-        search,
+    const selectAllMatching = useCallback(() => selectAll((signal) => listProjectIds({
+        search: search || undefined,
         workspace,
-        selectionQueryPending,
-        setSelectedProjectIds,
-    ]);
+        scope,
+        practice: practiceFilter || undefined,
+        ownerUserId: ownerUserIdFilter || undefined,
+        signal,
+    })), [ownerUserIdFilter, practiceFilter, scope, search, selectAll, workspace]);
 
     return {
         projects,
@@ -329,7 +240,7 @@ export function usePaginatedProjects(options: {
         selectedProjectIds,
         setSelectedProjectIds,
         selectAllMatching,
-        selectingAll: selectingAllRequest || selectionQueryPending,
+        selectingAll,
         getProjectOwnerId,
     };
 }

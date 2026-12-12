@@ -70,7 +70,7 @@ import {
   isOrgAdmin,
   type OrgRole,
 } from "@/app/lib/permissions";
-import { userFacingApiError } from "@/app/lib/userFacingError";
+import { reportFault, userFacingApiError } from "@/app/lib/userFacingError";
 import { OrganizationDepartedMembers } from "./OrganizationDepartedMembers";
 import { InviteOrganizationMemberModal } from "./OrganizationModals";
 import { useIdSet } from "@/app/hooks/useIdSet";
@@ -230,7 +230,7 @@ export function OrganizationMembers({
       if (invitationsTicket === invitationsRequestRef.current)
         setInvitations(nextInvitations);
     } catch (error) {
-      console.error("Failed to load organization", error);
+      reportFault(error, { operation: "organizations.members" });
       setLoadError(
         userFacingApiError(error, "Could not load this organization."),
       );
@@ -275,7 +275,7 @@ export function OrganizationMembers({
       (result): result is PromiseRejectedResult => result.status === "rejected",
     );
     if (!failure) return;
-    console.error("Failed to refresh organization people", failure.reason);
+    reportFault(failure.reason, { operation: "organizations.members" });
     setActionError(
       userFacingApiError(
         failure.reason,

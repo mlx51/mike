@@ -111,10 +111,8 @@ interface UserProfileContextType {
     /**
      * True when the server did not say which provider keys are configured.
      * Two cases:
-     * - the fetch failed (after a retry) and `profile` holds the local
-     *   fallback. Every field on it is a placeholder, not an answer: apiKeys
-     *   say "nothing configured" and the router model lists are empty only
-     *   because the truth is unknown;
+     * - the fetch failed (after a retry). The previous profile is retained
+     *   for this account, or null if it has never loaded;
      * - the profile loaded but without `apiKeyStatus` (a forked server, or
      *   a proxy or misrouted API URL answering 200 with other JSON). The
      *   profile is real; only its `apiKeys` are placeholders.
@@ -173,28 +171,6 @@ interface UserProfileContextType {
 const UserProfileContext = createContext<UserProfileContextType | undefined>(
     undefined,
 );
-
-function emptyApiKeys(): ApiKeyState {
-    return {
-        claude: { configured: false, source: null },
-        gemini: { configured: false, source: null },
-        openai: { configured: false, source: null },
-        mistral: { configured: false, source: null },
-        openrouter: { configured: false, source: null },
-        vercel: { configured: false, source: null },
-        "opencode-go": { configured: false, source: null },
-        bedrock: { configured: false, source: null },
-        azure: { configured: false, source: null },
-        "azure-foundry": { configured: false, source: null },
-        vertex: { configured: false, source: null },
-        xai: { configured: false, source: null },
-        custom: { configured: false, source: null },
-        courtlistener: { configured: false, source: null },
-        brave: { configured: false, source: null },
-        tavily: { configured: false, source: null },
-        deepseek: { configured: false, source: null },
-    };
-}
 
 /** Normalizes the API profile into client defaults, including nullable photos and provider-key state. */
 function toProfile(data: ApiUserProfile): UserProfile {
@@ -312,51 +288,14 @@ export function UserProfileProvider({ children }: { children: ReactNode }) {
                 error,
             );
             setApiKeysDegraded(true);
-            // The fallback profile below looks like a real, empty account, so
-            // the load has to say that it failed rather than let the user read
-            // placeholders as answers.
+            // Keep this account's last known settings. A failed first read
+            // leaves them unknown until the retry succeeds.
             notifyError(error, {
                 action: "load your profile",
                 dedupeKey: "profile-load",
                 onRetry: () => {
                     void retryRef.current?.reloadProfile();
                 },
-            });
-            // Calculate a default future reset date for fallback
-            const futureResetDate = new Date();
-            futureResetDate.setDate(futureResetDate.getDate() + 30);
-
-            // Set fallback profile data on exception
-            setProfile({
-                displayName: null,
-                organisation: null,
-                jurisdiction: null,
-                practiceSetting: null,
-                professionalTitle: null,
-                practiceAreas: [],
-                onboardingVersion: 0,
-                onboardingComplete: true,
-                passwordSet: false,
-                messageCreditsUsed: 0,
-                creditsResetDate: futureResetDate.toISOString(),
-                creditsRemaining: 999999, // temporarily unlimited
-                tier: "Free",
-                titleModel: null,
-                tabularModel: null,
-                memoryCuratorModel: null,
-                subagentModel: null,
-                subagentReasoning: null,
-                lastSelectedChatModel: null,
-                lastSelectedReasoningLevel: "high",
-                mfaOnLogin: false,
-                courtlistenerBulkData: false,
-                quickActionsVisible: true,
-                responseDetailsVisible: false,
-                ...routerProfileLists({}),
-                darkMode: false,
-                projectMemoryDefault: true,
-                apiKeys: emptyApiKeys(),
-                apiKeySettings: {},
             });
         } finally {
             setLoading(false);
@@ -380,18 +319,21 @@ export function UserProfileProvider({ children }: { children: ReactNode }) {
     }, [isAuthenticated, userId]);
 
     useEffect(() => {
+        setProfile(null);
+        setApiKeysDegraded(false);
         if (isAuthenticated && userId) {
             setLoading(true);
             loadProfile();
         } else {
-            setProfile(null);
             setLoading(false);
         }
     }, [isAuthenticated, userId, loadProfile]);
 
     useEffect(() => {
-        applyDarkMode(profile?.darkMode === true);
-    }, [profile?.darkMode]);
+        if (!isAuthenticated || profile?.darkMode !== undefined) {
+            applyDarkMode(profile?.darkMode === true);
+        }
+    }, [isAuthenticated, profile?.darkMode]);
 
     /** Persists a photo change before publishing the returned value to every profile consumer. */
     const updateProfilePhoto = useCallback(async (photo: string | null) => {
@@ -791,11 +733,13 @@ export function UserProfileProvider({ children }: { children: ReactNode }) {
         [user],
     );
 
+    const hasProfile = profile !== null;
     const reloadProfile = useCallback(async () => {
         if (userId) {
+            if (!hasProfile) setLoading(true);
             await loadProfile();
         }
-    }, [userId, loadProfile]);
+    }, [userId, loadProfile, hasProfile]);
 
     const incrementMessageCredits = useCallback(async (): Promise<boolean> => {
         if (!user || !profile) {

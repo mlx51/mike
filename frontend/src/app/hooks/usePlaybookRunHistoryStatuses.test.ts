@@ -65,3 +65,17 @@ describe("usePlaybookRunHistoryStatuses", () => {
         expect(result.current.statuses).toEqual({ a: "loading" });
     });
 });
+
+it("polls every running review and does not refresh the list while all are running", async () => {
+    const runs = Array.from({ length: 105 }, (_, i) => run(String(i), "running"));
+    const changed = vi.fn();
+    const unsubscribe = subscribePlaybookRunChanges(changed);
+    vi.mocked(getPlaybookRunStatuses).mockImplementation(async (ids) =>
+        ids.map((id) => ({ id, status: "running", completedAt: null })));
+    const { result } = renderHook(() => usePlaybookRunHistoryStatuses(runs, null));
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    expect(result.current.statuses["104"]).toBe("loading");
+    expect(getPlaybookRunStatuses).toHaveBeenCalledTimes(2);
+    expect(changed).not.toHaveBeenCalled();
+    unsubscribe();
+});

@@ -1,13 +1,14 @@
 "use client";
 
+import { createUploadDocumentHandler, collectUploadOutcomes } from "@mike/client";
+import { appendMissingById, missingById } from "@/app/lib/idCollections";
+
 import { useWorkspaceIdentity } from "@/app/hooks/useWorkspaceIdentity";
 
 import { useEffect, useRef, useState } from "react";
 import { Upload, Loader2 } from "lucide-react";
 import { NoticeCardUI } from "@mike/ui";
 import {
-    UploadBatchError,
-    failedUploadMessage,
     uploadStandaloneDocuments,
     uploadProjectDocuments,
     addDocumentToProject,
@@ -25,7 +26,7 @@ import {
     partitionSupportedDocumentFiles,
 } from "@/app/lib/documentUploadValidation";
 import { useRemountPersistentState } from "@/app/hooks/useRemountPersistentState";
-import { notifyError, userFacingApiError } from "@/app/lib/userFacingError";
+import { reportUploadFault, notifyError, userFacingApiError } from "@/app/lib/userFacingError";
 import {
     settleBulkRequests,
     type BulkRequestOutcome,
@@ -315,18 +316,13 @@ function AddDocumentsModalForWorkspace({
             })),
         );
         setUploading(true);
-        const addUploadedDocument = (document: Document) => {
-            setExtraUploadedDocs((current) =>
-                current.some((existing) => existing.id === document.id)
-                    ? current
-                    : [document, ...current],
-            );
-            setSelectedDocuments((current) =>
-                current.some((existing) => existing.id === document.id)
-                    ? current
-                    : [...current, document],
-            );
-        };
+        const addUploadedDocuments = createUploadDocumentHandler<Document>((documents) => {
+            setExtraUploadedDocs((current) => {
+                const additions = missingById(current, documents);
+                return additions.length ? [...additions.reverse(), ...current] : current;
+            });
+            setSelectedDocuments((current) => appendMissingById(current, documents));
+        });
         const handleProgress = (progress: UploadProgress<Document>) => {
             if (progress.status === "completed" || progress.status === "error") {
                 setUploadingFiles((current) =>
@@ -336,47 +332,29 @@ function AddDocumentsModalForWorkspace({
                 );
             }
             if (progress.status === "completed" && progress.result) {
-                addUploadedDocument(progress.result);
+                addUploadedDocuments([progress.result]);
             }
         };
         try {
-            const outcomes = projectId
-                ? await uploadProjectDocuments(
-                      projectId,
-                      uploadInputs,
-                      { onProgress: handleProgress },
-                  )
-                : await uploadStandaloneDocuments(
-                      uploadInputs,
-                      { onProgress: handleProgress },
-                      workspace,
-                  );
-            const uploaded = outcomes.flatMap((outcome) =>
-                outcome.status === "completed" && outcome.result
-                    ? [outcome.result]
-                    : [],
+            const options = { onProgress: handleProgress };
+            const { uploaded, failureMessage } = await collectUploadOutcomes(
+                projectId
+                    ? uploadProjectDocuments(projectId, uploadInputs, options)
+                    : uploadStandaloneDocuments(uploadInputs, options, workspace),
             );
-            const failedCount = outcomes.length - uploaded.length;
-            if (failedCount > 0) {
+            if (failureMessage) {
                 setUploadWarning((current) =>
-                    [
-                        current,
-                        failedUploadMessage(outcomes),
-                    ]
-                        .filter(Boolean)
-                        .join(" "),
+                    [current, failureMessage].filter(Boolean).join(" "),
                 );
             }
-            uploaded.forEach(addUploadedDocument);
+            addUploadedDocuments(uploaded);
         } catch (err) {
-            console.error("Upload failed:", err);
+            reportUploadFault(err);
             setUploadWarning(
-                err instanceof UploadBatchError
-                    ? failedUploadMessage(err.outcomes)
-                    : userFacingApiError(
-                          err,
-                          "Documents could not be uploaded. Please try again.",
-                      ),
+                userFacingApiError(
+                    err,
+                    "Documents could not be uploaded. Please try again.",
+                ),
             );
         } finally {
             setUploading(false);

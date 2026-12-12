@@ -71,7 +71,7 @@ export function reasoningLevelsForModel(
               .replace(/^(vertex\/[^@]+)@/, "$1-");
     // Astra, Sol 6.1, and current Fable/Opus cannot disable thinking.
     if (
-        /(?:^|\/)(?:gpt-6-astra|gpt-6\.1-sol|claude-fable-5-1|claude-opus-5-5)(?:$|-)/.test(
+        /(?:^|\/)(?:gpt-6-astra|gpt-6\.[12]-sol|claude-fable-5[-.]1|claude-opus-5[-.]5)(?:$|-)/.test(
             catalogId,
         )
     ) {
@@ -79,11 +79,15 @@ export function reasoningLevelsForModel(
             ? STANDARD_REASONING_LEVELS.filter((level) => level !== "none")
             : ALWAYS_REASONING_LEVELS;
     }
-    if (/(?:^|\/)gpt-(?:5\.6|6(?:\.1)?)(?:-|$)/.test(catalogId)) {
+    if (/(?:^|\/)gpt-(?:5\.6|6(?:\.[12])?)(?:-|$)/.test(catalogId)) {
         return REASONING_LEVELS;
     }
     if (/(?:^|\/)mistral-(?:large-4|medium-3-5|small-2603)$/.test(catalogId)) {
         return ["none", "high"];
+    }
+    // Gemini 3 thinks at "none" all the same and has no level above "high".
+    if (/(?:^|\/)gemini-3[.-]/.test(catalogId)) {
+        return ["low", "medium", "high"];
     }
     return STANDARD_REASONING_LEVELS;
 }

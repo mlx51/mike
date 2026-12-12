@@ -1,3 +1,4 @@
+import type { SkillPromptRevision } from "@mike/contracts";
 import type { AssistantEvent as WireAssistantEvent } from "@mike/contracts";
 /** API contracts used by the Word task pane. */
 
@@ -14,6 +15,8 @@ export interface Project {
   cm_number: string | null;
   created_at: string;
   document_count?: number;
+  /** Flat filename matches returned by directory-search. */
+  documents?: Document[];
 }
 
 export interface Document {
@@ -55,12 +58,12 @@ export interface ActiveWordTurn {
   assistant_message_id: string;
 }
 
-/** A document read the model completed during an assistant turn. */
+/** A document read attempted during an assistant turn. */
 export interface DocumentReadActivity {
   filename: string;
   /** Stable for stored documents; absent for the request-scoped active document. */
   documentId?: string;
-  status: "reading" | "read";
+  status: "reading" | "read" | "interrupted";
 }
 
 export type WordThinkingEvent = {
@@ -163,6 +166,8 @@ export interface WordCitation {
 export type { WordEditResolutionStatus } from "@mike/contracts";
 
 export interface Message {
+  interrupted?: boolean;
+  canRetry?: boolean;
   id?: string;
   role: "user" | "assistant";
   content: string;
@@ -178,7 +183,7 @@ export interface Message {
   citations?: WordCitation[];
 }
 
-export interface Skill {
+export interface Skill extends SkillPromptRevision {
   id: string;
   metadata: {
     title: string;
@@ -245,11 +250,12 @@ export type ApiKeyProvider =
   | "deepseek";
 
 /**
- * GET /user/api-keys: whether each provider has a usable key (false for a
- * key that is saved but switched off), where it came from, and whether a
- * saved key is switched on.
+ * GET /user/api-keys, or an organization's effective status: whether each
+ * provider has a usable key (false for a key that is saved but switched
+ * off), where it came from ("org" for one the organization holds), and
+ * whether a saved key is switched on.
  */
 export type ApiKeyStatus = Record<ApiKeyProvider, boolean> & {
-  sources?: Partial<Record<ApiKeyProvider, "user" | "env" | null>>;
+  sources?: Partial<Record<ApiKeyProvider, "user" | "org" | "env" | null>>;
   enabled?: Partial<Record<ApiKeyProvider, boolean>>;
 };

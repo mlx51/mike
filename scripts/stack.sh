@@ -15,8 +15,7 @@
 #
 # What `gc` removes — only resources it can attribute to this repository:
 #   1. Fully stopped Compose projects whose compose file is this repo's
-#      docker-compose.yml (or whose checkout directory no longer exists and
-#      whose project name starts with "mike"): containers + network go
+#      docker-compose.yml: containers + network go
 #      (non-forced `docker rm`); named volumes are kept until the
 #      project has been idle for MIKE_GC_VOLUME_AGE_DAYS (default 7).
 #   2. Fully stopped Supabase CLI stacks for this checkout's project_id
@@ -107,7 +106,6 @@ list_compose_containers() {
 
 # Classify a compose project. Prints one of:
 #   mike      — this repo's docker-compose.yml, checkout still exists
-#   orphan    — checkout directory is gone and the name looks like ours
 #   supabase  — Supabase CLI stack (handled separately)
 #   other     — not ours; never touched
 classify_project() {
@@ -116,11 +114,8 @@ classify_project() {
     if [ -z "$config" ]; then echo other; return; fi
     # config_files may list several paths separated by commas; use the first.
     local first=${config%%,*}
-    if [ -e "$first" ]; then
-        if is_mike_compose_file "$first"; then echo mike; else echo other; fi
-    else
-        case "$project" in mike*) echo orphan;; *) echo other;; esac
-    fi
+    # A project name alone cannot establish ownership of a deleted checkout.
+    if [ -f "$first" ] && is_mike_compose_file "$first"; then echo mike; else echo other; fi
 }
 
 supabase_allowed() {

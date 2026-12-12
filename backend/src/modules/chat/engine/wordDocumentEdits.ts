@@ -21,6 +21,16 @@ interface ContentPart {
 
 const COMPLETE_JSON_EDITS = /<EDITS>\s*([\s\S]*?)\s*<\/EDITS>/gi;
 
+// Only a single paragraph deletion is verified against paragraph.text.
+// Every other original must fit a literal Word search.
+export const MAX_WORD_PARAGRAPH_CHARS = 10_000;
+
+export function wordOriginalLimit(replacement: unknown, occurrence: unknown, formats: unknown) {
+  return replacement === "" && occurrence !== "all" && !(Array.isArray(formats) && formats.length)
+    ? MAX_WORD_PARAGRAPH_CHARS
+    : 200;
+}
+
 export const WORD_EDIT_FORMATS: ReadonlySet<string> = new Set([
   "bold",
   "italic",
@@ -35,16 +45,16 @@ function cleanProse(value: string): string {
 }
 
 function parseJsonEdit(
-  value: unknown,
+  value: string,
   blockIndex: number,
 ): ParsedWordDocumentEdit | null {
-  let candidate = value;
-  if (typeof value === "string") {
-    try {
-      candidate = JSON.parse(value);
-    } catch {
-      return null;
-    }
+  let candidate: unknown;
+  try {
+    candidate = JSON.parse(value);
+    // Some legacy responses encode individual rows as JSON strings.
+    if (typeof candidate === "string") candidate = JSON.parse(candidate);
+  } catch {
+    return null;
   }
   if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
     return null;
@@ -53,7 +63,7 @@ function parseJsonEdit(
   if (row.type !== "edit_data" || row.kind !== "edit") return null;
   const originalText =
     typeof row.deleted_text === "string" ? row.deleted_text : "";
-  if (!originalText.trim() || originalText.length > 200) return null;
+  if (!originalText.trim() || originalText.length > wordOriginalLimit(row.inserted_text, row.occurrence, row.formats)) return null;
 
   const hasReplacement = Object.prototype.hasOwnProperty.call(
     row,
@@ -117,7 +127,7 @@ function parseToolEditBlock(
   }
   const originalText =
     typeof event.original_text === "string" ? event.original_text : "";
-  if (!originalText.trim() || originalText.length > 200) return null;
+  if (!originalText.trim() || originalText.length > wordOriginalLimit(event.replacement_text, event.occurrence, event.formats)) return null;
   const replacementText =
     typeof event.replacement_text === "string" ? event.replacement_text : "";
   const formats = Array.isArray(event.formats)
@@ -140,6 +150,38 @@ function parseToolEditBlock(
 }
 
 /**
+ * A broken row must not erase its neighbours. Keep the streamed ordinals
+ * by splitting only at top-level delimiters and parsing each row strictly.
+ * Never guess how to repair a model's proposed legal text.
+ */
+function editRows(source: string): string[] {
+  // COMPLETE_JSON_EDITS consumes surrounding whitespace. Never look for
+  // a nested array inside an invalid wrapper.
+  if (!source.startsWith("[")) return [""];
+  const rows: string[] = [];
+  let start = 1;
+  let depth = 0;
+  let quoted = false;
+  for (let i = start; i < source.length; i++) {
+    const char = source[i];
+    if (quoted && char === "\\") { i++; continue; }
+    if (char === '"') { quoted = !quoted; continue; }
+    if (quoted) continue;
+    if (depth === 0 && (char === "," || char === "]")) {
+      const row = source.slice(start, i).trim();
+      // Empty interior rows occupy an ordinal. A trailing comma does not.
+      if (row || char === ",") rows.push(row);
+      if (char === "]") return rows;
+      start = i + 1;
+    } else if (char === "{" || char === "[") depth++;
+    else if (char === "}" || char === "]") depth--;
+  }
+  return [...rows, ""];
+}
+
+const SKIPPED_EDIT_NOTICE = "Some proposed Word changes could not be read. Review the change cards before relying on this answer.";
+
+/**
  * Split completed Word edit protocol out of assistant content while retaining
  * the exact event position at which every edit appeared.
  *
@@ -155,7 +197,6 @@ export function projectWordDocumentEditEvents(events: unknown[]): {
 } {
   const parts: ContentPart[] = [];
   const edits: ParsedWordDocumentEdit[] = [];
-  const seenOriginals = new Set<string>();
   const seenBlockIndexes = new Set<number>();
   let blockIndex = 0;
 
@@ -197,27 +238,20 @@ export function projectWordDocumentEditEvents(events: unknown[]): {
       if (prose) {
         parts.push({ kind: "content", text: prose, sourceEvent: event });
       }
-      let rows: unknown = null;
-      try {
-        rows = JSON.parse(match[1] ?? "");
-      } catch {
-        rows = null;
-      }
-      if (Array.isArray(rows)) {
-        for (const row of rows) {
-          const parsed = parseJsonEdit(row, blockIndex);
-          if (
-            parsed &&
-            !seenOriginals.has(parsed.originalText) &&
-            !seenBlockIndexes.has(blockIndex)
-          ) {
-            seenOriginals.add(parsed.originalText);
-            seenBlockIndexes.add(blockIndex);
-            edits.push(parsed);
-            parts.push({ kind: "edit", blockIndex, sourceEvent: event });
-          }
-          blockIndex += 1;
+      let skipped = false;
+      for (const row of editRows(match[1] ?? "")) {
+        const parsed = parseJsonEdit(row, blockIndex);
+        if (parsed && !seenBlockIndexes.has(blockIndex)) {
+          seenBlockIndexes.add(blockIndex);
+          edits.push(parsed);
+          parts.push({ kind: "edit", blockIndex, sourceEvent: event });
+        } else {
+          skipped = true;
         }
+        blockIndex += 1;
+      }
+      if (skipped) {
+        parts.push({ kind: "content", text: SKIPPED_EDIT_NOTICE, sourceEvent: event });
       }
       cursor = matcher.lastIndex;
     }
@@ -241,10 +275,14 @@ export async function persistWordDocumentEdits(args: {
   const projection = projectWordDocumentEditEvents(args.events);
   if (projection.edits.length === 0) {
     return {
-      events: args.events.filter(
-        (event): event is Record<string, unknown> =>
-          !!event && typeof event === "object" && !Array.isArray(event),
-      ),
+      events: projection.parts.some(part => part.text === SKIPPED_EDIT_NOTICE)
+        ? projection.parts.map(part => part.text === undefined
+          ? part.sourceEvent
+          : { ...part.sourceEvent, text: part.text })
+        : args.events.filter(
+            (event): event is Record<string, unknown> =>
+              !!event && typeof event === "object" && !Array.isArray(event),
+          ),
       edits: [],
     };
   }

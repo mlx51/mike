@@ -1417,7 +1417,7 @@ describe("organization provider keys", () => {
     const SECRET = "sk-org-secret-value";
     // Keys exported in the developer's shell (or CI) sit under every owner;
     // these cases are about the organization's and the member's.
-    const ENV_KEYS = ["OPENAI_API_KEY", "MISTRAL_API_KEY"];
+    const ENV_KEYS = ["OPENAI_API_KEY", "MISTRAL_API_KEY", "USER_API_KEYS_ENCRYPTION_SECRET"];
     const savedEnv: Record<string, string | undefined> = {};
 
     afterEach(() => {
@@ -1428,11 +1428,11 @@ describe("organization provider keys", () => {
     });
 
     beforeEach(() => {
-        process.env.USER_API_KEYS_ENCRYPTION_SECRET = "test-secret";
         for (const name of ENV_KEYS) {
             savedEnv[name] = process.env[name];
             delete process.env[name];
         }
+        process.env.USER_API_KEYS_ENCRYPTION_SECRET = "test-secret";
         tables.org_api_keys = [];
         tables.user_api_keys = [];
         tables.org_router_models = [];
@@ -1451,6 +1451,24 @@ describe("organization provider keys", () => {
             .put(`/orgs/org-1/api-keys/${provider}`)
             .set(...AUTH)
             .send(body);
+
+    it("reports unavailable key storage without writing a key or audit record", async () => {
+        delete process.env.USER_API_KEYS_ENCRYPTION_SECRET;
+        const res = await saveKey();
+        expect(res.status).toBe(503);
+        expect(res.body.code).toBe("api_keys_unavailable");
+        expect(JSON.stringify(res.body)).not.toContain(SECRET);
+        expect(tables.org_api_keys).toEqual([]);
+        expect(tables.audit_events).toEqual([]);
+    });
+
+    it("preserves schema errors when writing an organization key", async () => {
+        writeErrors.org_api_keys = { code: "42P01", message: "private schema details" };
+        const res = await saveKey();
+        expect(res.status).toBe(503);
+        expect(res.body.code).toBe("schema_out_of_date");
+        expect(JSON.stringify(res.body)).not.toContain("private schema details");
+    });
 
     it("lets an owner save a key and never sends it back", async () => {
         const res = await saveKey();

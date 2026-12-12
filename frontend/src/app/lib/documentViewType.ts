@@ -20,20 +20,16 @@ function documentTypeToken(
   const normalized = (value ?? "").trim().toLowerCase();
   if (!normalized) return "other";
 
-  if (normalized.includes("spreadsheet") || normalized.includes("ms-excel")) {
-    return "spreadsheet";
+  if (normalized.startsWith("application/")) {
+    if (normalized.includes("spreadsheet") || normalized.includes("ms-excel")) return "spreadsheet";
+    if (normalized.includes("wordprocessing")) return "docx";
+    if (normalized.includes("msword")) return "doc";
+    if (normalized.includes("presentation") || normalized.includes("powerpoint")) return "presentation";
+    if (normalized.split(";", 1)[0] === "application/pdf") return "pdf";
   }
-  if (normalized.includes("wordprocessing") || normalized.includes("msword")) {
-    return normalized.includes("openxml") ? "docx" : "doc";
-  }
-  if (normalized.includes("presentation")) return "presentation";
-  if (normalized === "application/pdf") return "pdf";
 
-  const withoutQuery = normalized.split(/[?#]/, 1)[0];
-  const token = withoutQuery.includes(".")
-    ? (withoutQuery.split(".").pop() ?? "")
-    : withoutQuery;
-
+  const token = normalized;
+  if (token === "spreadsheet" || token === "presentation") return token;
   if (token === "xlsx" || token === "xlsm" || token === "xls") {
     return "spreadsheet";
   }
@@ -55,23 +51,11 @@ export function resolveDocumentViewType({
   legacyDocViewType = "pdf",
   preferPdfForWord = false,
 }: ResolveDocumentViewTypeOptions): DocumentViewType {
-  const fileTypeToken = documentTypeToken(fileType);
-  const filenameToken = documentTypeToken(filename);
-
-  if (fileTypeToken === "spreadsheet" || filenameToken === "spreadsheet") {
-    return "spreadsheet";
-  }
-
-  const wordToken =
-    fileTypeToken === "doc" || fileTypeToken === "docx"
-      ? fileTypeToken
-      : filenameToken === "doc" || filenameToken === "docx"
-        ? filenameToken
-        : null;
-  if (wordToken) {
-    if (preferPdfForWord) return "pdf";
-    return wordToken === "doc" ? legacyDocViewType : "docx";
-  }
-
-  return "pdf";
+  const stored = documentTypeToken(fileType);
+  const extension = filename?.split(/[?#]/, 1)[0].match(/\.([^./]+)$/)?.[1];
+  const token = stored === "other" ? documentTypeToken(extension) : stored;
+  if (token === "spreadsheet") return "spreadsheet";
+  if (preferPdfForWord) return "pdf";
+  if (token === "doc") return legacyDocViewType;
+  return token === "docx" ? "docx" : "pdf";
 }

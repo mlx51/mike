@@ -33,11 +33,7 @@ import {
     resolveStandaloneOrgId,
 } from "../../lib/access";
 import { teamOrgIdOf } from "../../lib/personalOrgs";
-import {
-    DOCUMENT_WORKSPACE_MISMATCH_CODE,
-    CHAT_ATTACHMENT_WORKSPACE_MISMATCH_DETAIL,
-    findNewAttachmentsOutsideWorkspace,
-} from "../../lib/documentWorkspace";
+import { validateChatAttachments } from "../../lib/documentWorkspace";
 import { hasDirectContentGrants } from "../../lib/contentAccess";
 import { can } from "../../lib/permissions";
 import { resolveEffectiveReasoningLevel } from "../../lib/modelSelection";
@@ -139,7 +135,7 @@ export async function prepareChatStream(
     // [http/internal-error] correlation log.
     | { ok: false; internal: true; error: unknown }
 > {
-    const { userId, userEmail, messages } = args;
+    const { userId, userEmail } = args;
     let chatId = args.chatId;
     let chatTitle: string | null = null;
     let chatModel: string | null = null;
@@ -281,6 +277,8 @@ export async function prepareChatStream(
     // A chat is built from documents in its own workspace. Checked before
     // anything is written, so a refused first message leaves no empty chat
     // behind.
+    let messages: ChatMessage[];
+    let lastUser: ChatMessage | undefined;
     try {
         let workspaceOrgId = contentOrgId;
         if (chatId && resolvedProjectId) {
@@ -294,18 +292,15 @@ export async function prepareChatStream(
             workspaceOrgId = projectOrg.orgId;
             contentOrgId = projectOrg.orgId;
         }
-        const outside = await findNewAttachmentsOutsideWorkspace(db, {
-            messages,
+        const attachments = await validateChatAttachments(db, {
+            userId,
+            userEmail,
+            messages: args.messages,
             chatId,
             orgId: workspaceOrgId,
         });
-        if (outside.length > 0)
-            return {
-                ok: false,
-                status: 400,
-                code: DOCUMENT_WORKSPACE_MISMATCH_CODE,
-                detail: CHAT_ATTACHMENT_WORKSPACE_MISMATCH_DETAIL,
-            };
+        if (!attachments.ok) return attachments;
+        ({ documentMessages: messages, lastUser } = attachments);
     } catch (error) {
         return { ok: false, internal: true, error };
     }
@@ -396,7 +391,6 @@ export async function prepareChatStream(
 
     devLog("[chat/stream] resolved chatId", chatId);
 
-    const lastUser = [...messages].reverse().find((m) => m.role === "user");
     let completedTurnPersisted = true;
     let memoryTurn: MemoryConversationTurn | null = null;
     let approvalEvents: McpToolEvent[] = [];
@@ -549,7 +543,7 @@ export async function prepareChatStream(
             recordForUser,
         );
 
-        const skillStore = await buildSkillStore(userId, userEmail, db, contentOrgId);
+        const skillStore = await buildSkillStore(userId, userEmail, db, contentOrgId, lastUser?.skill?.id);
 
         return {
             ok: true,

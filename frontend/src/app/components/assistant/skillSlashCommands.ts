@@ -25,12 +25,14 @@ export function matchingSlashSkills(
     );
 }
 
+/** null means the exact command is ambiguous and needs an explicit choice. */
 export function exactSlashSkill(
     skills: Skill[],
     query: string,
-): Skill | undefined {
+): Skill | null | undefined {
     const normalized = query.toLowerCase();
-    return skills.find(
+    const matches = skills.filter(
         (skill) => skillSlashCommand(skill) === normalized,
     );
+    return matches.length > 1 ? null : matches[0];
 }

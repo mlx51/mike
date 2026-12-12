@@ -2,6 +2,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
+import { withoutMarkdownNode } from "../assistant/message/messageStyles";
+import { cellMarkdownComponents } from "./tabularMarkdown";
 import remarkGfm from "remark-gfm";
 import { AlertCircle, Expand } from "lucide-react";
 import type { ColumnConfig, TabularCell as TCell } from "../shared/types";
@@ -85,35 +87,9 @@ function CellMarkdown({
         <ReactMarkdown
             remarkPlugins={[remarkGfm]}
             components={{
-                p: ({ node, ...props }) =>
-                    inline ? (
-                        <span {...props} />
-                    ) : (
-                        <p className="mb-1 last:mb-0 leading-relaxed" {...props} />
-                    ),
-                ul: ({ node, ...props }) => (
-                    <ul className="list-disc pl-4 space-y-0.5" {...props} />
-                ),
-                ol: ({ node, ...props }) => (
-                    <ol className="list-decimal pl-4 space-y-0.5" {...props} />
-                ),
-                li: ({ node, ...props }) => <li {...props} />,
-                strong: ({ node, ...props }) => (
-                    <strong className="font-semibold" {...props} />
-                ),
-                em: ({ node, ...props }) => <em className="italic" {...props} />,
-                a: ({ node, href, children, ...props }) => (
-                    <a
-                        href={href}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-blue-600 hover:text-blue-700 underline"
-                        {...props}
-                    >
-                        {children}
-                    </a>
-                ),
-                code: ({ node, children, ...props }) => {
+                ...cellMarkdownComponents("cell", inline),
+                code: (codeProps) => {
+                    const { children, ...props } = withoutMarkdownNode(codeProps);
                     const t = String(children);
                     const citMatch = t.match(/^§c(\d+)§$/);
                     if (citMatch) {

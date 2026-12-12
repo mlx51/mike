@@ -2,7 +2,7 @@
 // delete, and the tamper-evident export manifest.
 
 import { chunkArray } from "../../lib/arrays";
-import { queryFailureCause, selectAllByKey, selectInBatches } from "../../lib/batchedQuery";
+import { queryFailureCause, selectAllByKey, selectAllPages, selectInBatches } from "../../lib/batchedQuery";
 import {
   attachActiveVersionPaths,
   attachLatestVersionNumbers,
@@ -108,12 +108,26 @@ export async function getProjectsOverview(
       }
     : { p_user_id: userId, p_user_email: normalizedUserEmail ?? null };
 
-  const { data, error } = await db.rpc("get_projects_overview", rpcArgs);
-  if (error) return { ok: false, error };
+  let data: ProjectParticipationRow[];
+  if (filters) {
+    const page = await db.rpc("get_projects_overview", rpcArgs);
+    if (page.error) return { ok: false, error: page.error };
+    data = page.data ?? [];
+  } else {
+    try {
+      data = await selectAllPages<ProjectParticipationRow>("project picker", (_, limit, offset) =>
+        db.rpc("get_projects_overview", rpcArgs)
+          .order("created_at", { ascending: false }).order("id")
+          .range(offset, offset + limit - 1),
+      );
+    } catch (error) {
+      return { ok: false, error: queryFailureCause(error) };
+    }
+  }
 
   // The unpaginated RPC has no workspace argument. Narrow its authorized
   // rows here, before membership checks and document/metadata enrichment.
-  let visibleProjects = ((data ?? []) as ProjectParticipationRow[]).filter(
+  let visibleProjects = data.filter(
     project => workspaceMatches(args.workspace ?? filters?.workspace, project.org_id),
   );
   if (args.participatingOnly && !participationInSql) {
@@ -361,7 +375,7 @@ export async function listProjectIds(
     args;
 
   const ids: { id: string; user_id: string }[] = [];
-  let offset = 0;
+  let afterId: string | null = null;
   for (let page = 0; page < PROJECT_IDS_MAX_PAGES; page++) {
     const rpcArgs = buildProjectIdsOverviewRpcArgs({
       userId,
@@ -371,18 +385,18 @@ export async function listProjectIds(
       practice,
       ownerUserId,
       workspace,
-      pagination: { limit: PROJECT_IDS_PAGE_SIZE, offset },
+      pagination: { limit: PROJECT_IDS_PAGE_SIZE, afterId },
     });
-    const { data, error } = await db.rpc("get_project_ids_overview", rpcArgs);
+    const { data, error } = await db.rpc("get_project_ids_overview_after", rpcArgs);
     if (error) return { ok: false, error };
 
     const rows = (data ?? []) as { id: string; user_id: string }[];
-    if (rows.length === 0) break;
+    if (rows.length === 0) return { ok: true, ids };
     ids.push(...rows);
-    offset += rows.length;
+    afterId = rows[rows.length - 1].id;
   }
 
-  return { ok: true, ids };
+  return { ok: false, error: new Error("Project ID scan exceeded its page limit") };
 }
 
 export type CreateProjectResult =
@@ -443,8 +457,12 @@ export async function createProject(
     };
   const visibility = requestedVisibility.visibility ?? "private";
 
-  const resolvedMemoryEnabled =
-    memory_enabled ?? (await projectMemoryDefaultFor(db, userId));
+  let resolvedMemoryEnabled: boolean;
+  try {
+    resolvedMemoryEnabled = memory_enabled ?? (await projectMemoryDefaultFor(db, userId));
+  } catch (error) {
+    return { ok: false, kind: "db_error", error };
+  }
   // The explicit opt-in/out and the project row are one transaction. A crash
   // can never leave an opted-out project without its fail-closed setting.
   const { data: created, error } = await db.rpc("create_project_with_memory", {

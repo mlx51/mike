@@ -379,3 +379,40 @@ test("persisted cloud failures and cancellations both refresh history", async ({
     )
     .toBe(2);
 });
+
+test("cloud history shows a checkpoint and retries the original question with a fresh key", async ({
+  addin,
+  page,
+}) => {
+  await mockPaginatedHistory(page, 1, []);
+  await page.route("**/word-chat/chat-1?*", async (route) => {
+    await route.fulfill({
+      json: {
+        chat: { ...makeChats(1)[0], model: "gemini-3.1-pro-preview", reasoning_level: "medium" },
+        messages: [
+          { id: "user", role: "user", content: "Summarize the notice period" },
+          {
+            id: "assistant",
+            role: "assistant",
+            content: [{ type: "content", text: "The notice period is 30 days." }],
+            status: "interrupted",
+            can_retry: true,
+          },
+        ],
+      },
+    });
+  });
+  await addin.mockChatStream(["The complete answer."], { chatId: "chat-1" });
+  await addin.gotoTaskpane({ token: TOKEN });
+  await addin.expectAuthedShell();
+  await page.getByRole("button", { name: "Chat history" }).click();
+  await page.getByRole("menuitem", { name: /Chat 1/ }).click();
+  await expect(page.getByText("The notice period is 30 days.")).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "Interrupted" })).toBeVisible();
+  const sent = page.waitForRequest("**/word-chat");
+  await page.getByRole("button", { name: "Retry", exact: true }).click();
+  const body = (await sent).postDataJSON();
+  expect(body.request_key).toMatch(/^[a-f0-9-]{36}$/i);
+  expect(body.messages.at(-1).content).toBe("Summarize the notice period");
+  expect(body.storage).toBe("cloud");
+});

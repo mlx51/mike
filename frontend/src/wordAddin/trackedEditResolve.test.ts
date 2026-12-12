@@ -8,11 +8,13 @@
  * its revision is still pending, and a sync runs its queued commands in
  * order, failing at the first one that touches a stale proxy.
  */
+import { renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../../word-addin/src/taskpane/lib/errorReporting", () => ({ reportWordFailure: vi.fn() }));
 
-import { resolveTrackedEdits, restoreTrackedEdits } from "../../../word-addin/src/taskpane/hooks/useWordDoc";
+import { resolveTrackedEdits, restoreTrackedEdits, selectDocumentText, useWordDoc, validateTrackedEdit } from "../../../word-addin/src/taskpane/hooks/useWordDoc";
+import { stripStructuralMarkers, stripMatchingMarker } from "../../../word-addin/src/taskpane/lib/documentMarkdown";
 import { bookmarkNameForEdit } from "../../../word-addin/src/taskpane/lib/wordEditAnchors";
 
 type State = "pending" | "accept" | "reject";
@@ -150,6 +152,49 @@ async function restore(descriptors: { stableEditId: string; edit: { original: st
 }
 
 afterEach(() => vi.unstubAllGlobals());
+
+describe("locating Word passages", () => {
+    function stubSearch(items: unknown[]) {
+        const search = vi.fn(() => ({ items, load() {} }));
+        const context = { document: { body: { search } }, sync: async () => {} };
+        vi.stubGlobal("Word", { run: (run: (ctx: typeof context) => unknown) => run(context) });
+        return search;
+    }
+
+    it("strips combined clause labels consistently without removing honorifics", () => {
+        const quoted = "4.2(b) Payment";
+        expect(stripStructuralMarkers(quoted)).toBe("Payment");
+        expect(stripMatchingMarker(quoted, "4.2(b) New terms")).toBe("New terms");
+        expect(stripStructuralMarkers("Mr. Smith")).toBeNull();
+    });
+
+    it("does not select the first occurrence of an ambiguous citation", async () => {
+        const select = vi.fn();
+        stubSearch([{ select }, { select }]);
+        expect(await selectDocumentText("The Seller shall indemnify")).toBe("ambiguous");
+        expect(select).not.toHaveBeenCalled();
+    });
+
+    it("checks only overlapping revisions when Word returns siblings too", async () => {
+        const change = (value: string) => ({
+            getRange: () => ({ compareLocationWith: () => ({ value }) }),
+            accept: vi.fn(),
+        });
+        const sibling = change("Before");
+        const overlap = change("OverlapsAfter");
+        const revisions = [sibling];
+        const search = stubSearch([{ getTrackedChanges: () => ({ items: revisions, load() {} }) }]);
+        const edit = { original: "Bank", replacement: "Lender", occurrence: "all" as const };
+        expect(await validateTrackedEdit(edit)).toMatchObject({ status: "ready" });
+        revisions.push(overlap);
+        expect(await validateTrackedEdit(edit)).toMatchObject({ reason: "pre-existing-revisions" });
+        const { result } = renderHook(() => useWordDoc());
+        expect(await result.current.acceptPendingRevisionsForEdit(edit)).toEqual({ accepted: 1 });
+        expect(search).toHaveBeenLastCalledWith("Bank", { matchCase: true, matchWholeWord: true });
+        expect(sibling.accept).not.toHaveBeenCalled();
+        expect(overlap.accept).toHaveBeenCalledOnce();
+    });
+});
 
 describe("bulk tracked-edit resolution", () => {
     it.each([

@@ -47,12 +47,10 @@ function stripTrailingBreaks(text: string): string {
   return text.replace(/[\r\n\v]+$/g, "");
 }
 
-/** "1." / "a)" style labels render as themselves; bullet glyphs become "-". */
-function listMarker(listString: string | undefined): string {
-  if (listString && /^[0-9A-Za-z]{1,4}[.)]$/.test(listString)) {
-    return listString;
-  }
-  return "-";
+/** Preserve Word's numbering, including nested and named legal clauses. */
+export function listMarker(listString: string): string {
+  const label = listString.trim();
+  return /[\p{L}\p{N}]/u.test(label) ? label : "-";
 }
 
 function renderTable(values: string[][]): string[] {
@@ -88,7 +86,7 @@ export function renderDocumentMarkdown(blocks: DocumentBlock[]): string {
     const headingLevel = block.styleBuiltIn
       ? HEADING_LEVEL_BY_STYLE[block.styleBuiltIn]
       : undefined;
-    if (headingLevel !== undefined && text.trim()) {
+    if (headingLevel !== undefined && block.listString === undefined && text.trim()) {
       lines.push(`${"#".repeat(headingLevel)} ${text}`);
       continue;
     }
@@ -102,31 +100,26 @@ export function renderDocumentMarkdown(blocks: DocumentBlock[]): string {
   return lines.join("\n");
 }
 
-/**
- * Undo the renderer's structural markers from a model-quoted passage.
- *
- * The prompt tells the model that heading marks, list markers, and table
- * pipes are annotations, not document text — but a model quoting a heading
- * line sometimes copies them anyway. This strips exactly what
- * renderDocumentMarkdown adds (leading indent + one heading/list marker, or
- * single-cell pipe framing) so callers can retry a failed verbatim search.
- * Returns null when nothing was stripped, so callers never re-search the
- * same string.
- */
+// Only retry recognisable structural labels. In particular, "Mr." and
+// other abbreviations are document text, not alphabetic list numbers.
+const STRUCTURAL_MARKER = /^\s*(?:#{1,6}|[-*•]|(?:Article|Section)\s+\d+(?:\.\d+)*\.?|\d+(?:\.\d+)+(?:\.|\([a-z0-9]+\))?|(?:\d+|[a-z]|[ivxlcdm]+)[.)]|\((?:\d+|[a-z]|[ivxlcdm]+)\)) /i;
+
+/** A quoted list label must agree with Word's automatic numbering. */
+export function quotedListMarker(quoted: string): string | null {
+  const marker = STRUCTURAL_MARKER.exec(quoted)?.[0].trim();
+  return marker && !marker.startsWith("#") ? listMarker(marker) : null;
+}
+
 export function stripStructuralMarkers(quoted: string): string | null {
-  let text = quoted;
-  const framedCell = /^\s*\|(.*)\|\s*$/.exec(text)?.[1];
-  if (framedCell !== undefined && !framedCell.includes("|")) {
-    // "| cell text |" — a single-cell quote. Multi-cell quotes span cell
-    // boundaries and are unlocatable regardless.
-    text = framedCell.trim();
-  }
-  const unindented = text.replace(/^\s+/, "");
-  // At most ONE marker layer: the renderer never stacks a heading mark and a
-  // list marker on the same line, so stripping both in sequence would eat
-  // document text (e.g. "# 1. Introduction" → "Introduction" when the "1."
-  // is a manually typed number that IS in the document).
-  const marker = /^(?:#{1,6} |[-*] |[0-9A-Za-z]{1,4}[.)] )/.exec(unindented);
-  text = marker ? unindented.slice(marker[0].length) : unindented;
-  return text === quoted ? null : text;
+  const cell = /^\s*\|([^|]*)\|\s*$/.exec(quoted)?.[1];
+  if (cell !== undefined) return cell.trim();
+  const marker = STRUCTURAL_MARKER.exec(quoted)?.[0];
+  return marker ? quoted.slice(marker.length) : null;
+}
+
+/** Only remove the same marker the failed search proved to be synthetic. */
+export function stripMatchingMarker(original: string, replacement: string): string {
+  const marker = STRUCTURAL_MARKER.exec(original)?.[0]?.trimStart();
+  if (!marker || !replacement.trimStart().startsWith(marker)) return replacement;
+  return replacement.trimStart().slice(marker.length) || replacement;
 }

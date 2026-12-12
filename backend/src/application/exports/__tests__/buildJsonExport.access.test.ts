@@ -57,7 +57,13 @@ function fixtures(): Record<string, Row[]> {
         chats,
         chat_messages: chats.map((row) => ({ id: `message-${row.id}`, chat_id: row.id })),
         tabular_reviews: reviews,
-        tabular_cells: reviews.map((row) => ({ id: `cell-${row.id}`, review_id: row.id })),
+        tabular_review_rows: reviews.map((row, i) => ({
+            id: `row-${row.id}`, review_id: row.id, row_type: "document", document_id: documents[i].id,
+        })),
+        tabular_review_row_sources: reviews.map((row, i) => ({
+            row_id: `row-${row.id}`, document_id: documents[i].id, sort_index: 0,
+        })),
+        tabular_cells: reviews.map(row => ({ id: `cell-${row.id}`, review_id: row.id, row_id: `row-${row.id}` })),
         tabular_review_chats: [
             ...reviews.map((row) => resource(`thread-${row.id}`, { review_id: row.id })),
             resource("orphan-thread", { review_id: "missing-review" }),
@@ -115,6 +121,52 @@ describe("exports enforce current read access", () => {
         expect(ids(firm.tabular_cells)).toEqual(["cell-review-current"]);
         expect(ids(firm.tabular_review_chats.chats)).toEqual(["thread-review-current"]);
         expect(ids(firm.tabular_review_chats.messages)).toEqual(["message-review-current"]);
+    });
+
+    it("omits hidden grid rows and their chat history across export formats", async () => {
+        const tables = fixtures();
+        const chatId = "thread-review-personal";
+        tables.tabular_review_rows[0].document_id = "document-denied";
+        tables.tabular_review_row_sources[0].document_id = "document-denied";
+        tables.tabular_review_chat_messages.push({
+            id: "question", chat_id: chatId, role: "user", source_document_ids: ["document-denied"],
+        });
+        const { db } = makeExportDb(tables);
+        const account = await buildUserAccountExport(db, userId, email, null);
+        const reviews = await buildUserTabularReviewsExport(db, userId, email, null);
+        const chats = await buildUserChatsExport(db, userId, email, null);
+        for (const result of [account, reviews, chats]) {
+            expect(result.tabular_review_chats).toEqual({ chats: [], messages: [] });
+        }
+        expect(account.tabular_cells).toEqual([]);
+        expect(reviews.tabular_cells).toEqual([]);
+    });
+
+    it("omits cells with a missing source link even when the row retains a readable document id", async () => {
+        const tables = fixtures();
+        tables.tabular_review_row_sources = tables.tabular_review_row_sources.filter(source => source.row_id !== "row-review-personal");
+        const { db } = makeExportDb(tables);
+        const account = await buildUserAccountExport(db, userId, email, null);
+        expect(ids(account.documents)).toEqual(["document-personal"]);
+        expect(account.tabular_cells).toEqual([]);
+        const reviews = await buildUserTabularReviewsExport(db, userId, email, null);
+        expect(reviews.tabular_cells).toEqual([]);
+    });
+
+    it("keeps a hidden folder's extracted content private after its last document is deleted", async () => {
+        const tables = fixtures();
+        const review_id = "review-current";
+        const row_id = "folder-row";
+        tables.tabular_review_rows.push({ id: row_id, review_id, row_type: "folder", document_id: null });
+        tables.tabular_review_row_sources.push({ row_id, document_id: "document-denied", sort_index: 0 });
+        tables.tabular_cells.push({ id: "old-extract", review_id, row_id, document_id: null, content: "Private" });
+        const { db } = makeExportDb(tables);
+        const exported = async () => ids((await buildUserTabularReviewsExport(db, userId, email, "current-org")).tabular_cells);
+        expect(await exported()).toEqual(["cell-review-current"]);
+        // ON DELETE CASCADE removes the source link, but the folder cell has no direct document_id.
+        tables.documents = tables.documents.filter(row => row.id !== "document-denied");
+        tables.tabular_review_row_sources = tables.tabular_review_row_sources.filter(source => source.document_id !== "document-denied");
+        expect(await exported()).toEqual(["cell-review-current"]);
     });
 
     it("leaves the account itself to the Personal export", async () => {

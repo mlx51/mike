@@ -44,6 +44,7 @@ import {
 } from "../../lib/queue/runProgress";
 import { type UsageContext, type UserApiKeys } from "../../lib/llm";
 import { providerFailureKind, providerFailureStatus } from "../../lib/llm/providerErrors";
+import { claimMissingCells, type CellPosition } from "./tabular.cellGrid";
 import { AppError } from "../../lib/appError";
 import { reportError } from "../../lib/observability/sentry";
 import { extractRowColumns, finalizeCell } from "./tabular.extractRow";
@@ -136,7 +137,7 @@ export async function claimCellsForGeneration(args: {
 }): Promise<void> {
     const { db, reviewId, generationId, columns, rows, cellMap } = args;
     const existingIds: string[] = [];
-    const inserts: Record<string, unknown>[] = [];
+    const missing: CellPosition[] = [];
     for (const row of rows) {
         for (const col of columns) {
             const cell = cellMap.get(cellKey(row.id, col.index));
@@ -144,14 +145,7 @@ export async function claimCellsForGeneration(args: {
             if (cell?.id) {
                 existingIds.push(cell.id as string);
             } else {
-                inserts.push({
-                    review_id: reviewId,
-                    row_id: row.id,
-                    document_id: row.document_id,
-                    column_index: col.index,
-                    status: "pending",
-                    generation_id: generationId,
-                });
+                missing.push({ row_id: row.id, column_index: col.index });
             }
         }
     }
@@ -161,17 +155,10 @@ export async function claimCellsForGeneration(args: {
             .update({ generation_id: generationId })
             .in("id", batch),
     );
-    if (inserts.length) {
-        const { data, error } = await db
-            .from("tabular_cells")
-            .insert(inserts)
-            .select("id, row_id, column_index, status, content, generation_id");
-        if (error) throw new Error(error.message);
-        for (const cell of (data ?? []) as Record<string, unknown>[])
-            cellMap.set(
-                cellKey(cell.row_id as string, cell.column_index as number),
-                cell,
-            );
+    if (missing.length) {
+        const claimed = await claimMissingCells(db, reviewId, generationId, missing, "pending");
+        for (const cell of claimed)
+            cellMap.set(cellKey(cell.row_id, cell.column_index), cell);
     }
 }
 
